@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/htcondor/cedar/addresses"
@@ -22,18 +23,23 @@ func requesterIdentity(c *cedarserver.Conn) string {
 }
 
 func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
+	ctx, rt := s.traceRequest(ctx, OpRequest, c)
+	defer rt.end(TraceError) // every path below that does not report its own outcome
 	s.log.Info("CCB_REQUEST received", "remote", c.RemoteAddr)
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
+		rt.end(TraceBadRequest)
 		s.log.Warn("request: reading ad failed", "remote", c.RemoteAddr, "error", err)
 		return fmt.Errorf("request: reading ad: %w", err)
 	}
 
 	if err := s.authorize(c, ccb.CommandRequest); err != nil {
+		rt.end(TraceDenied)
 		s.log.Warn("request denied", "remote", c.RemoteAddr, "error", err)
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
 	if err := s.limits.take(ctx, kindRequest, s.maxWait(), s.limits.endpointOf(c.Stream.GetConnection())); err != nil {
+		rt.end(TraceLimited)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 
@@ -48,11 +54,13 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 	route := ccb.AdString(ad, ccb.AttrCCBRoute)
 
 	if connectID == "" || returnAddr == "" {
+		rt.end(TraceBadRequest)
 		return s.replyFailure(ctx, c, "request missing ClaimId or MyAddress")
 	}
 
 	targetID, ok := parseTargetID(targetContact)
 	if !ok {
+		rt.end(TraceBadRequest)
 		return s.replyFailure(ctx, c, fmt.Sprintf("bad target CCBID %q", targetContact))
 	}
 	s.mu.Lock()
@@ -66,10 +74,14 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 		if ct, rest, ok := s.resolveCarrierHop(targetID, route); ok {
 			s.log.Info("collapsed carrier hop", "carrier", targetID, "ccbid", ct.id, "route", rest)
 			t, route = ct, rest
+			rt.result().CarrierHop = true
 		} else {
+			rt.result().CCBID = targetID
+			rt.end(TraceNoTarget)
 			return s.replyFailure(ctx, c, fmt.Sprintf("no target registered for ccbid %d", targetID))
 		}
 	}
+	rt.target(t)
 
 	// Decide mode: the requester is private (and needs proxying) if it asked
 	// for streaming, if the return address is itself CCB-routed, or if there is a
@@ -87,19 +99,24 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 			originalRequester: requesterIdentity(c),
 			priorHop:          s.proxyAddrSinful(),
 		}
-		return s.handleProxyRequest(ctx, c, t, connectID, name, rc)
+		rt.result().Mode = ModeProxy
+		rt.result().RouteHops = len(strings.Fields(route))
+		return s.handleProxyRequest(ctx, c, t, connectID, name, rc, rt)
 	}
-	return s.handleStandardRequest(ctx, c, t, connectID, returnAddr, name)
+	rt.result().Mode = ModeStandard
+	return s.handleStandardRequest(ctx, c, t, connectID, returnAddr, name, rt)
 }
 
 // handleStandardRequest forwards a direct reverse-connect request to the target
 // and relays the target's result to the requester.
-func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, returnAddr, name string) error {
+func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, returnAddr, name string, rt *requestTrace) error {
 	endTarget, err := s.beginTargetRequest(ctx, t)
 	if err != nil {
+		rt.end(TraceLimited)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer endTarget()
+	rt.result().TargetPending = t.pending.Load()
 
 	s.mu.Lock()
 	s.nextReq++
@@ -121,19 +138,30 @@ func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn,
 		ccb.AttrName:      name,
 	})
 	if err := t.write(ctx, fwd); err != nil {
+		rt.end(TraceForwardFailed)
 		return s.replyFailure(ctx, c, "failed to forward request to target")
 	}
 	s.log.Info("forwarded standard request", "ccbid", t.id, "request", reqID, "return", returnAddr)
+	forwarded := time.Now()
 
 	select {
 	case res := <-req.replyCh:
+		rt.result().Await = time.Since(forwarded)
 		if res.success {
-			return s.replySuccess(ctx, c, false)
+			err := s.replySuccess(ctx, c, false)
+			if err == nil {
+				rt.end(TraceOK)
+			}
+			return err
 		}
+		rt.end(TraceTargetFailed)
 		return s.replyFailure(ctx, c, res.errMsg)
 	case <-time.After(s.cfg.RequestTimeout):
+		rt.result().Await = time.Since(forwarded)
+		rt.end(TraceTimeout)
 		return s.replyFailure(ctx, c, "timed out waiting for target to connect")
 	case <-ctx.Done():
+		rt.end(TraceCancelled)
 		return ctx.Err()
 	}
 }

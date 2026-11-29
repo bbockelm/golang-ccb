@@ -115,23 +115,29 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 // while the requester runs a full end-to-end CEDAR handshake to the real target
 // through the relay (the broker never holds the end-to-end keys).
 func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) error {
+	ctx, rt := s.traceRequest(ctx, OpProxyConnect, c)
+	defer rt.end(TraceError) // every path below that does not report its own outcome
 	if err := s.authorize(c, ccb.CommandProxyConnect); err != nil {
+		rt.end(TraceDenied)
 		s.log.Warn("proxy-connect denied", "remote", c.RemoteAddr, "error", err)
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
 	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
+		rt.end(TraceLimited)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	// Hold the requester's side of the splice caps before dialing, so a
 	// refused relay costs no connection to the target.
 	releaseSplice, err := s.limits.acquire(kindSplices, reqEp)
 	if err != nil {
+		rt.end(TraceLimited)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer func() { releaseSplice() }()
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
+		rt.end(TraceBadRequest)
 		return fmt.Errorf("proxy-connect: reading ad: %w", err)
 	}
 
@@ -139,6 +145,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	connectID := ccb.AdString(ad, ccb.AttrClaimID)
 	name := ccb.AdString(ad, ccb.AttrName)
 	if target == "" || connectID == "" {
+		rt.end(TraceBadRequest)
 		return s.replyFailure(ctx, c, "proxy-connect missing MyAddress or ClaimId")
 	}
 
@@ -156,8 +163,17 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// (enforcing loopback refusal + allow-list), an inside CCB forwards one hop to
 	// its next-hop CCB with TTL-1 (§4.3). Any failure is reported to the requester
 	// and closes.
+	_, direct := s.outbound.(*tcpDirectTransport)
+	if direct {
+		rt.result().Transport = TransportDirect
+	} else {
+		rt.result().Transport = TransportNextHop
+	}
+	dialStart := time.Now()
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
+	rt.result().Dial = time.Since(dialStart)
 	if err != nil {
+		rt.end(TraceUnreachable)
 		s.log.Warn("proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
 			"via", s.outbound.describe(), "error", err)
 		return s.replyFailure(ctx, c, err.Error())
@@ -168,7 +184,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// the relay. A forwarding broker's connection goes to its next hop, not
 	// the target; the exit that dials accounts for the target.
 	eps := []endpoint{reqEp}
-	if _, direct := s.outbound.(*tcpDirectTransport); direct {
+	if direct {
 		eps = append(eps, s.limits.endpointFor(targetConn.RemoteAddr()))
 		// Trade the requester-only hold for one covering both ends, so a
 		// splice whose ends share a class counts once there. Released first:
@@ -177,6 +193,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		both, err := s.limits.acquire(kindSplices, eps...)
 		if err != nil {
 			_ = targetConn.Close()
+			rt.end(TraceLimited)
 			return s.replyFailure(ctx, c, err.Error())
 		}
 		releaseSplice = both
@@ -189,9 +206,11 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		_ = targetConn.Close()
 		return err
 	}
+	rt.end(TraceOK)
 	s.log.Info("proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
-	st := spliceConns(c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
+	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect},
+		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
 	// A relay that only ever logs its start cannot be used to tell a transport
 	// failure from an application one. The counterpart carries how much crossed
 	// in each direction, how long it lasted, and why it stopped.

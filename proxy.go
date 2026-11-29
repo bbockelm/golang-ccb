@@ -44,8 +44,8 @@ type routeContext struct {
 // handleProxyRequest services a client-facing streaming-mode CCB_REQUEST: register a
 // rendezvous keyed by connectID, ask the target to reverse-connect to the broker
 // itself (forwarding rc so it recurses when there are more hops), reply, and splice.
-func (s *Server) handleProxyRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, name string, rc routeContext) error {
-	return s.proxyRelay(ctx, c.Stream.GetConnection(), c.Stream, t, connectID, name, rc)
+func (s *Server) handleProxyRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, name string, rc routeContext, rt *requestTrace) error {
+	return s.proxyRelay(ctx, c.Stream.GetConnection(), c.Stream, t, connectID, name, rc, rt)
 }
 
 // proxyRelay is the shared core: set up a rendezvous with t, forward the route/audit
@@ -53,13 +53,21 @@ func (s *Server) handleProxyRequest(ctx context.Context, c *cedarserver.Conn, t 
 // replyStream != nil (the client-facing hop) it answers the requester before
 // splicing; when nil (an intermediate relay hop) it only splices, because the outer
 // broker already answered the client.
-func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replyStream *stream.Stream, t *target, connectID, name string, rc routeContext) error {
+//
+// rt is the request's trace, ended when the requester has been answered (or the
+// hop is ready to splice), before the relay itself.
+func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replyStream *stream.Stream, t *target, connectID, name string, rc routeContext, rt *requestTrace) error {
+	op := OpRequest
+	if replyStream == nil {
+		op = OpInboundRelay
+	}
 	// Both ends count against the relay caps and share the bandwidth limits:
 	// a splice ties up the broker for both networks it joins. Checked before
 	// the target is asked to connect, so a refused relay costs it nothing.
 	reqEp := s.limits.endpointOf(requesterConn)
 	releaseSplice, err := s.limits.acquire(kindSplices, reqEp, t.ep)
 	if err != nil {
+		rt.end(TraceLimited)
 		return s.proxyFail(ctx, replyStream, requesterConn, err.Error())
 	}
 	defer releaseSplice()
@@ -70,10 +78,12 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 	if rc.route == "" {
 		endTarget, err = s.beginTargetRequest(ctx, t)
 		if err != nil {
+			rt.end(TraceLimited)
 			return s.proxyFail(ctx, replyStream, requesterConn, err.Error())
 		}
 	}
 	defer endTarget()
+	rt.result().TargetPending = t.pending.Load()
 
 	s.mu.Lock()
 	s.nextReq++
@@ -87,6 +97,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 	}
 	if _, exists := s.proxies[connectID]; exists {
 		s.mu.Unlock()
+		rt.end(TraceBadRequest)
 		return s.proxyFail(ctx, replyStream, requesterConn, "duplicate connect id")
 	}
 	s.proxies[connectID] = sess
@@ -125,13 +136,16 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 		_ = fwd.Set(ccb.AttrCCBPriorHop, rc.priorHop)
 	}
 	if err := t.write(ctx, fwd); err != nil {
+		rt.end(TraceForwardFailed)
 		return s.proxyFail(ctx, replyStream, requesterConn, "failed to forward proxy request to target")
 	}
 	s.log.Info("forwarded proxy request", "ccbid", t.id, "request", reqID, "route", rc.route)
+	forwarded := time.Now()
 
 	select {
 	case targetConn := <-sess.targetCh:
 		endTarget()
+		rt.result().Await = time.Since(forwarded)
 		if replyStream != nil {
 			// Tell the requester the connection will be proxied on this socket, then
 			// replay a reverse-connect hello (its accept logic validates
@@ -151,8 +165,10 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 			}
 		}
 		// Splice raw bytes until either side closes.
+		rt.end(TraceOK)
 		s.log.Info("proxy splice established", "ccbid", t.id, "request", reqID)
-		st := spliceConns(sess.requesterConn, targetConn, s.limits.bandwidthFor(reqEp, t.ep)...)
+		st := s.splice(ctx, TracedRelay{Op: op, CCBID: t.id},
+			sess.requesterConn, targetConn, s.limits.bandwidthFor(reqEp, t.ep)...)
 		args := append([]any{"ccbid", t.id, "request", reqID}, st.LogArgs()...)
 		if st.OK() {
 			s.log.Info("proxy splice closed", args...)
@@ -162,8 +178,11 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 		close(sess.done)
 		return cedarserver.KeepOpen()
 	case <-time.After(s.cfg.RequestTimeout):
+		rt.result().Await = time.Since(forwarded)
+		rt.end(TraceTimeout)
 		return s.proxyFail(ctx, replyStream, requesterConn, "timed out waiting for target to reverse-connect for proxy")
 	case <-ctx.Done():
+		rt.end(TraceCancelled)
 		return ctx.Err()
 	}
 }
@@ -191,9 +210,12 @@ func (s *Server) proxyFail(ctx context.Context, replyStream *stream.Stream, requ
 // head and splice it to `upstream`, forwarding the rest of the route so deeper hops
 // recurse. It never replies (the outer broker already answered the client).
 func (s *Server) startInboundRelay(ctx context.Context, upstream net.Conn, meta ccb.InboundMeta) {
+	ctx, rt := s.traceRequest(ctx, OpInboundRelay, nil)
+	defer rt.end(TraceError) // every path below that does not report its own outcome
 	head, tail := splitRoute(meta.Route)
 	targetID, ok := parseTargetID(head)
 	if head == "" || !ok {
+		rt.end(TraceBadRequest)
 		s.log.Warn("inbound relay: bad or empty route", "route", meta.Route)
 		_ = upstream.Close()
 		return
@@ -202,11 +224,16 @@ func (s *Server) startInboundRelay(ctx context.Context, upstream net.Conn, meta 
 	t := s.targets[targetID]
 	s.mu.Unlock()
 	if t == nil {
+		rt.result().CCBID = targetID
+		rt.end(TraceNoTarget)
 		s.log.Warn("inbound relay: no registrant for next-hop ccbid; dropping",
 			"ccbid", targetID, "orig", meta.OriginalRequester)
 		_ = upstream.Close()
 		return
 	}
+	rt.target(t)
+	rt.result().Mode = ModeProxy
+	rt.result().RouteHops = len(strings.Fields(tail))
 	connectID, err := ccb.GenerateConnectID()
 	if err != nil {
 		_ = upstream.Close()
@@ -220,7 +247,7 @@ func (s *Server) startInboundRelay(ctx context.Context, upstream net.Conn, meta 
 		priorHop:          s.proxyAddrSinful(),    // we are now the prior hop
 	}
 	// nil replyStream: a relay hop only splices (the outer broker answered the client).
-	_ = s.proxyRelay(ctx, upstream, nil, t, connectID, "inbound-relay", rc)
+	_ = s.proxyRelay(ctx, upstream, nil, t, connectID, "inbound-relay", rc, rt)
 }
 
 // splitRoute splits a whitespace-separated route "id0 id1 ... idN" into head (id0)
