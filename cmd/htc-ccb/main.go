@@ -283,6 +283,12 @@ func run() error {
 		dialControl = ccbserver.RefuseLocalAddresses
 	}
 
+	// OpenTelemetry tracing, off unless CCB_OTEL_ENDPOINT is set. Read after
+	// daemon.New dropped privileges: the token file is opened as root through
+	// droppriv, which needs root only in the saved set.
+	traceHooks, stopTracing := startTracing(cfg, log)
+	defer stopTracing()
+
 	srv, az, err := newBroker(d, ccbserver.Config{
 		PublicAddress:           pub,
 		Security:                sec,
@@ -315,6 +321,7 @@ func run() error {
 		CarrierSSH:              cc.ssh,
 		OperatorWait:            cc.operatorWait,
 		DialControl:             dialControl,
+		Tracing:                 traceHooks,
 		Logger:                  d.Slog(),
 	})
 	if err != nil {

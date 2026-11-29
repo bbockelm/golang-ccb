@@ -1,0 +1,364 @@
+package ccbserver
+
+import (
+	"context"
+	"net"
+	"time"
+
+	cedarserver "github.com/htcondor/cedar/server"
+	"golang.org/x/time/rate"
+)
+
+// Tracing hooks: what the broker reports about each operation, for an embedder
+// to record as spans.
+//
+// The broker does not import a tracing library. It calls these hooks at its
+// span points with typed descriptions of the work, and the embedder (the
+// htc-ccb daemon's tracing package, or a host that embeds the broker) turns
+// them into spans. This is the pattern dbrpc's ServeOptions.TraceRequest uses.
+//
+// The descriptions never carry a connect id (ClaimId, a secret the target must
+// present), an address, or an error message, which can quote either: spans are
+// exported off the host. Peer is passed for the embedder's trust decision and
+// must not be recorded.
+//
+// See docs/design/TRACING.md for the span plan and the trust model.
+
+// Tracing holds the hooks. A nil *Tracing, or a nil field, skips that span point
+// at the cost of one comparison.
+type Tracing struct {
+	// Request is called when the broker starts serving a request: a
+	// CCB_REQUEST, a CCB_PROXY_CONNECT, or a relay hop forwarded down this
+	// broker's upstream registration. It returns the context the rest of the
+	// request runs under (so a Relay span is its child) and a function the
+	// broker calls once, when the request is answered -- before any relay that
+	// follows, which can last as long as the connection it carries.
+	//
+	// A nil returned context keeps ctx; a nil function records nothing.
+	Request func(ctx context.Context, r TracedRequest) (context.Context, func(RequestResult))
+
+	// Relay is called when a splice starts, with the context Request
+	// returned, and returns a function called once when the splice ends.
+	Relay func(ctx context.Context, r TracedRelay) func(RelayResult)
+
+	// Register is called when a CCB_REGISTER arrives, and returns a function
+	// called once when the registration is answered. The persistent
+	// connection that follows is not part of it: it lives for days, and a
+	// span is exported only when it ends.
+	Register func(ctx context.Context, r TracedRegister) func(RegisterResult)
+}
+
+// The operations a TracedRequest or TracedRelay names.
+const (
+	OpRequest      = "CCB_REQUEST"
+	OpProxyConnect = "CCB_PROXY_CONNECT"
+	// OpInboundRelay is a recursive inbound tunnel hop: the upstream broker
+	// forwarded a request down this broker's registration, and this broker
+	// relays it to the next hop. It arrives on no command of its own.
+	OpInboundRelay = "inbound_relay"
+)
+
+// TracedRequest describes a request as it starts.
+type TracedRequest struct {
+	// Op is OpRequest, OpProxyConnect or OpInboundRelay.
+	Op string
+	// Peer is the identity the requester is authorized as, or "" for an
+	// inbound relay hop (whose requester authenticated to another broker).
+	// For the embedder's trust decision only; never record it.
+	Peer string
+	// Authenticated reports that the requester authenticated to this broker.
+	Authenticated bool
+}
+
+// TraceOutcome is how a traced operation ended.
+type TraceOutcome uint8
+
+const (
+	// TraceOK is an operation that did what was asked.
+	TraceOK TraceOutcome = iota
+	// TraceError is a failure not named below: a write to the requester or
+	// the target that failed, an internal error.
+	TraceError
+	// TraceBadRequest is a request the broker could not read or act on: an
+	// unreadable ad, a missing attribute, a malformed ccbid.
+	TraceBadRequest
+	// TraceDenied is a request the authorization policy refused.
+	TraceDenied
+	// TraceLimited is a request a rate limit or cap refused.
+	TraceLimited
+	// TraceNoTarget is a request for a ccbid nothing is registered under.
+	TraceNoTarget
+	// TraceForwardFailed is a request the broker could not write to the
+	// target's registration connection.
+	TraceForwardFailed
+	// TraceTargetFailed is a request the target reported it could not
+	// complete: its reverse connect failed.
+	TraceTargetFailed
+	// TraceTimeout is a request whose target did not answer, or did not
+	// connect back, within the request timeout.
+	TraceTimeout
+	// TraceUnreachable is an outbound proxy request whose target, or next
+	// hop, could not be reached.
+	TraceUnreachable
+	// TraceNotReady is a registration an inside broker refused because it
+	// has no tunnel contact to nest the registrant's under yet.
+	TraceNotReady
+	// TraceCancelled is an operation abandoned because its context ended: the
+	// broker is shutting down.
+	TraceCancelled
+)
+
+func (o TraceOutcome) String() string {
+	switch o {
+	case TraceOK:
+		return "ok"
+	case TraceError:
+		return "error"
+	case TraceBadRequest:
+		return "bad_request"
+	case TraceDenied:
+		return "denied"
+	case TraceLimited:
+		return "limited"
+	case TraceNoTarget:
+		return "no_target"
+	case TraceForwardFailed:
+		return "forward_failed"
+	case TraceTargetFailed:
+		return "target_failed"
+	case TraceTimeout:
+		return "timeout"
+	case TraceUnreachable:
+		return "unreachable"
+	case TraceNotReady:
+		return "not_ready"
+	case TraceCancelled:
+		return "cancelled"
+	}
+	return "unknown"
+}
+
+// The ways a broker serves a request, for RequestResult.Mode.
+const (
+	// ModeStandard asks the target to connect back to the requester
+	// directly; the broker sees only the target's result report.
+	ModeStandard = "standard"
+	// ModeProxy asks the target to connect back to the broker, which
+	// splices it to the requester.
+	ModeProxy = "proxy"
+)
+
+// The ways an outbound proxy reaches its target, for RequestResult.Transport.
+const (
+	TransportDirect  = "direct"
+	TransportNextHop = "next_hop"
+)
+
+// RequestResult is what a request did. Fields that do not apply to the
+// request's Op, or that it did not reach, are zero.
+type RequestResult struct {
+	Outcome TraceOutcome
+
+	// Mode is ModeStandard or ModeProxy, once decided.
+	Mode string
+	// CCBID is the target's ccbid, once resolved.
+	CCBID uint64
+	// RouteHops counts the downstream hops beyond the target, for a request
+	// through a recursive tunnel.
+	RouteHops int
+	// CarrierHop reports a request that named a carrier's id and was
+	// collapsed onto the target behind it.
+	CarrierHop bool
+
+	// TargetCarrier reports a target that registered over a carrier.
+	TargetCarrier bool
+	// TargetAge is how long the target had been registered when the request
+	// was forwarded to it, and TargetIdle how long since it last sent the
+	// broker anything (a heartbeat or a result). A long idle time on a
+	// request that timed out points at a dead registration.
+	TargetAge  time.Duration
+	TargetIdle time.Duration
+	// TargetPending counts the requests outstanding to the target, this one
+	// included, when it was forwarded.
+	TargetPending int64
+
+	// Await is how long the broker waited, after forwarding, for the target's
+	// result (standard) or its reverse connection (proxy).
+	Await time.Duration
+
+	// Transport is TransportDirect or TransportNextHop, for an outbound
+	// proxy request, and Dial how long reaching the target took.
+	Transport string
+	Dial      time.Duration
+}
+
+// TracedRelay describes a splice as it starts.
+type TracedRelay struct {
+	// Op is the operation the relay serves (see TracedRequest.Op).
+	Op string
+	// CCBID is the target's ccbid, or 0 for an outbound proxy relay.
+	CCBID uint64
+}
+
+// RelayResult is how a splice ended; see spliceStats.
+type RelayResult struct {
+	BytesToTarget    int64
+	BytesToRequester int64
+	Duration         time.Duration
+	// Outcome is TraceOK for a clean close, TraceError for a copy error, and
+	// TraceTimeout for a relay cut short by the drain grace.
+	Outcome TraceOutcome
+	// NoHalfClose reports a transport that could not propagate a half-close.
+	NoHalfClose bool
+}
+
+// TracedRegister describes a registration as it starts.
+type TracedRegister struct {
+	// Peer and Authenticated are as for TracedRequest.
+	Peer          string
+	Authenticated bool
+}
+
+// RegisterResult is what a registration did.
+type RegisterResult struct {
+	Outcome TraceOutcome
+	// CCBID is the ccbid assigned, and Reconnect reports that it was a prior
+	// one the target reclaimed.
+	CCBID     uint64
+	Reconnect bool
+	// Carrier reports a target that registered over a carrier.
+	Carrier bool
+	// TunnelWait is how long an inside broker held the registration waiting
+	// for its own upstream registration.
+	TunnelWait time.Duration
+}
+
+// requestTrace accumulates one request's RequestResult. A nil *requestTrace is
+// an untraced request, and every method is a no-op on it. It is used from the
+// request's own goroutine only.
+type requestTrace struct {
+	finish func(RequestResult)
+	res    RequestResult
+	done   bool
+}
+
+// traceRequest starts tracing a request, returning the context to serve it
+// under and its trace (nil when untraced).
+func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Conn) (context.Context, *requestTrace) {
+	tr := s.cfg.Tracing
+	if tr == nil || tr.Request == nil {
+		return ctx, nil
+	}
+	r := TracedRequest{Op: op}
+	if c != nil {
+		r.Peer = c.AuthorizationUser()
+		r.Authenticated = r.Peer != cedarserver.UnauthenticatedFQU
+	}
+	nctx, finish := tr.Request(ctx, r)
+	if nctx == nil {
+		nctx = ctx
+	}
+	if finish == nil {
+		return nctx, nil
+	}
+	return nctx, &requestTrace{finish: finish}
+}
+
+// end reports the request with outcome o. Only the first call has an effect,
+// so a deferred end(TraceError) covers every path that did not report.
+func (rt *requestTrace) end(o TraceOutcome) {
+	if rt == nil || rt.done {
+		return
+	}
+	rt.done = true
+	rt.res.Outcome = o
+	rt.finish(rt.res)
+}
+
+// target records the target the request was resolved to.
+func (rt *requestTrace) target(t *target) {
+	if rt == nil || t == nil {
+		return
+	}
+	now := time.Now()
+	rt.res.CCBID = t.id
+	rt.res.TargetCarrier = t.carrierID != 0
+	if reg := t.registeredAt; !reg.IsZero() {
+		rt.res.TargetAge = now.Sub(reg)
+	}
+	if heard := t.lastHeard.Load(); heard != 0 {
+		rt.res.TargetIdle = now.Sub(time.Unix(0, heard))
+	}
+}
+
+// result exposes the RequestResult for the caller to fill in fields specific
+// to its path. It returns a scratch value when untraced, so callers need no
+// nil check.
+func (rt *requestTrace) result() *RequestResult {
+	if rt == nil {
+		return &RequestResult{}
+	}
+	return &rt.res
+}
+
+// splice runs spliceConns, reporting it to the Relay hook when one is set.
+func (s *Server) splice(ctx context.Context, r TracedRelay, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	var finish func(RelayResult)
+	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
+		finish = tr.Relay(ctx, r)
+	}
+	st := spliceConns(c1, c2, lims...)
+	if finish != nil {
+		res := RelayResult{
+			BytesToTarget:    st.ToTarget,
+			BytesToRequester: st.ToRequester,
+			Duration:         st.Duration,
+			NoHalfClose:      st.NoHalfClose,
+		}
+		switch {
+		case st.Err != nil:
+			res.Outcome = TraceError
+		case st.Truncated:
+			res.Outcome = TraceTimeout
+		}
+		finish(res)
+	}
+	return st
+}
+
+// registerTrace accumulates one registration's RegisterResult; nil is
+// untraced, as for requestTrace.
+type registerTrace struct {
+	finish func(RegisterResult)
+	res    RegisterResult
+	done   bool
+}
+
+func (s *Server) traceRegister(ctx context.Context, c *cedarserver.Conn) *registerTrace {
+	tr := s.cfg.Tracing
+	if tr == nil || tr.Register == nil {
+		return nil
+	}
+	peer := c.AuthorizationUser()
+	finish := tr.Register(ctx, TracedRegister{Peer: peer, Authenticated: peer != cedarserver.UnauthenticatedFQU})
+	if finish == nil {
+		return nil
+	}
+	return &registerTrace{finish: finish}
+}
+
+func (rt *registerTrace) end(o TraceOutcome) {
+	if rt == nil || rt.done {
+		return
+	}
+	rt.done = true
+	rt.res.Outcome = o
+	rt.finish(rt.res)
+}
+
+func (rt *registerTrace) result() *RegisterResult {
+	if rt == nil {
+		return &RegisterResult{}
+	}
+	return &rt.res
+}

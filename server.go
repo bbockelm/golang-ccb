@@ -262,6 +262,10 @@ type Config struct {
 	// replaces it while the server runs.
 	Limits Limits
 
+	// Tracing, if set, is called at the broker's span points (see trace.go).
+	// Nil traces nothing.
+	Tracing *Tracing
+
 	// Logger is used for operational logging (default slog.Default()).
 	Logger *slog.Logger
 }
@@ -412,6 +416,12 @@ type target struct {
 	ep      endpoint
 	lim     atomic.Pointer[targetLimits]
 	pending atomic.Int64
+
+	// registeredAt is when the target registered, and lastHeard when it last
+	// sent anything (UnixNano), for the request traces' view of how healthy
+	// the registration a request is forwarded down looks.
+	registeredAt time.Time
+	lastHeard    atomic.Int64
 }
 
 func (t *target) write(ctx context.Context, ad *classad.ClassAd) error {
@@ -703,7 +713,10 @@ func peerIP(remoteAddr string) net.IP {
 // handleRegister handles CCB_REGISTER: assign a ccbid, reply, then service the
 // persistent connection (result reports + heartbeats) until it drops.
 func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error {
+	rt := s.traceRegister(ctx, c)
+	defer rt.end(TraceError) // every path below that does not report its own outcome
 	if err := s.authorize(c, ccb.CommandRegister); err != nil {
+		rt.end(TraceDenied)
 		s.log.Warn("register denied", "remote", c.RemoteAddr, "error", err)
 		return err
 	}
@@ -712,16 +725,19 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	conn := c.Stream.GetConnection()
 	ep := s.limits.endpointOf(conn)
 	if err := s.limits.take(ctx, kindRegister, s.maxWait(), ep); err != nil {
+		rt.end(TraceLimited)
 		return fmt.Errorf("register: %w", err)
 	}
 	releaseReg, err := s.limits.acquire(kindRegistrations, ep)
 	if err != nil {
+		rt.end(TraceLimited)
 		return fmt.Errorf("register: %w", err)
 	}
 	defer releaseReg()
 
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
+		rt.end(TraceBadRequest)
 		return fmt.Errorf("register: reading ad: %w", err)
 	}
 	name := ccb.AdString(ad, ccb.AttrName)
@@ -737,9 +753,12 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	// already accepted.
 	if s.cfg.Upstream != nil {
 		wctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+		waitStart := time.Now()
 		err := s.WaitTunnelReady(wctx)
 		cancel()
+		rt.result().TunnelWait = time.Since(waitStart)
 		if err != nil {
+			rt.end(TraceNotReady)
 			s.log.Warn("register refused: this inside CCB is not tunnel-ready, so the contact would not nest",
 				"name", name, "remote", c.RemoteAddr, "waited", s.cfg.RequestTimeout, "error", err)
 			return fmt.Errorf("register: inside CCB not tunnel-ready after %s: %w", s.cfg.RequestTimeout, err)
@@ -747,11 +766,13 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	}
 
 	t := &target{
-		name:   name,
-		stream: c.Stream,
-		conn:   conn,
-		ep:     ep,
+		name:         name,
+		stream:       c.Stream,
+		conn:         conn,
+		ep:           ep,
+		registeredAt: time.Now(),
 	}
+	t.lastHeard.Store(t.registeredAt.UnixNano())
 	t.lim.Store(s.limits.targetLimitsFor(ep))
 	if cid, ok := s.carrierOf(t.conn); ok {
 		t.carrierID = cid
@@ -817,10 +838,13 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		ccb.AttrClaimID:      t.cookie,
 		ccb.AttrCCBStreaming: true,
 	})
+	rr := rt.result()
+	rr.CCBID, rr.Reconnect, rr.Carrier = t.id, reused, t.carrierID != 0
 	if err := t.write(ctx, reply); err != nil {
 		s.removeTarget(t.id)
 		return fmt.Errorf("register: reply: %w", err)
 	}
+	rt.end(TraceOK)
 	s.log.Info("target registered", "ccbid", contact, "name", name)
 
 	// Service the persistent socket until it drops.
@@ -857,6 +881,7 @@ func (s *Server) serveTarget(ctx context.Context, t *target) {
 			}
 			return
 		}
+		t.lastHeard.Store(time.Now().UnixNano())
 		if cmd, ok := ccb.AdInt(ad, ccb.AttrCommand); ok && int(cmd) == ccb.CommandAlive {
 			// Echo heartbeat.
 			_ = t.write(ctx, ccb.NewAd(map[string]any{ccb.AttrCommand: ccb.CommandAlive}))

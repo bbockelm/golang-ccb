@@ -18,6 +18,7 @@ reads HTCondor configuration and wires it up.
 | `carrier.go`, `carrier_check.go`, `wscarrier_auth.go` | carrier wiring, the `-carrier-check` diagnostic, bearer-token verification |
 | `sqlitestore.go` | reconnect + session persistence (`modernc.org/sqlite`, cgo-free) |
 | `cmd/htc-ccb/` | the daemon: flags, config, `condor_master` integration |
+| `trace.go`, `tracing/` | tracing hooks in the broker (no OpenTelemetry import), and the OpenTelemetry adapter and exporter the daemon uses; `-tags notracing` builds the daemon without it. See [design/TRACING.md](design/TRACING.md) |
 | `transport/carrier/` | yamux multiplexing over one byte pipe — what turns a single tunnel into many connections |
 | `transport/wscarrier/` | the WebSocket carrier, including HTTP `CONNECT` through a site proxy |
 | `transport/fstun/` | the filesystem carrier |
