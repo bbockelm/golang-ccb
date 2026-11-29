@@ -788,12 +788,12 @@ func assertPrivate(t *testing.T, spans []sdktrace.ReadOnlySpan, secrets ...strin
 			if !allowedSpanAttrs[string(kv.Key)] {
 				t.Errorf("%s carries attribute %s, which is not on the allowed list", s.Name(), kv.Key)
 			}
-			texts = append(texts, kv.Value.Emit())
+			texts = append(texts, kv.Value.String())
 		}
 		for _, e := range s.Events() {
 			texts = append(texts, e.Name)
 			for _, kv := range e.Attributes {
-				texts = append(texts, kv.Value.Emit())
+				texts = append(texts, kv.Value.String())
 			}
 		}
 		for _, txt := range texts {
