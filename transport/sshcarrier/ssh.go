@@ -561,10 +561,11 @@ func startSession(client *ssh.Client, cfg Config, addr string, log *slog.Logger)
 	}
 
 	r := &remote{
-		label: addr + " " + cfg.Command,
-		tail:  newTail(orInt(cfg.StderrLines, DefaultStderrLines)),
-		log:   log,
-		done:  make(chan struct{}),
+		label:      addr + " " + cfg.Command,
+		tail:       newTail(orInt(cfg.StderrLines, DefaultStderrLines)),
+		log:        log,
+		done:       make(chan struct{}),
+		stderrDone: make(chan struct{}),
 	}
 	go r.drainStderr(stderr)
 
@@ -606,10 +607,22 @@ type remote struct {
 	done    chan struct{}
 	mu      sync.Mutex
 	exitErr error
+	// stderrDone closes when drainStderr has read the command's stderr to its
+	// end. done waits for it, so a caller that sees the exit also sees
+	// everything the command wrote before exiting.
+	stderrDone chan struct{}
 }
 
 func (r *remote) wait(sess *ssh.Session) {
 	err := sess.Wait()
+	// The exit status and the end of stderr come from the same channel close,
+	// but the drain runs on its own goroutine: without this, a command's last
+	// words could still be in flight when Stderr is read after a clean EOF.
+	// Bounded, in case the far side keeps stderr open past its exit.
+	select {
+	case <-r.stderrDone:
+	case <-time.After(settleGrace):
+	}
 	r.mu.Lock()
 	r.exitErr = err
 	r.mu.Unlock()
@@ -638,6 +651,7 @@ func (r *remote) exited() (error, bool) {
 }
 
 func (r *remote) drainStderr(rd interface{ Read([]byte) (int, error) }) {
+	defer close(r.stderrDone)
 	sc := bufio.NewScanner(newReader(rd))
 	sc.Buffer(make([]byte, 0, 4096), 4<<10)
 	for sc.Scan() {
