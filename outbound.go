@@ -86,6 +86,21 @@ type nextHopTransport struct {
 	dial    ccb.BrokerDialer // non-nil ⇒ reach the next hop over a carrier, not TCP
 }
 
+// nextHopSecurity is the security config for the CCB_PROXY_CONNECT handshake
+// to the next-hop broker. With tracing on it sends the broker's own
+// ccb.proxy_connect span in that handshake (Tracing.Inject), so the next
+// broker's span is its child; cedar sends only a valid, sampled context. sec
+// is copied, not changed: the caller may share it, and a TraceContext the
+// caller set itself is kept.
+func nextHopSecurity(sec *security.SecurityConfig, tr *Tracing) *security.SecurityConfig {
+	if sec == nil || tr == nil || tr.Inject == nil || sec.TraceContext != nil {
+		return sec
+	}
+	cp := *sec
+	cp.TraceContext = tr.Inject
+	return &cp
+}
+
 func (t *nextHopTransport) describe() string { return "next-hop " + t.broker }
 
 func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) (net.Conn, error) {
@@ -207,6 +222,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return err
 	}
 	rt.end(TraceOK)
+	c.FinishTrace() // the handler returns only when the relay closes
 	s.log.Info("proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
 	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect},

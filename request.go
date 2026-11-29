@@ -137,6 +137,7 @@ func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn,
 		ccb.AttrRequestID: fmt.Sprintf("%d", reqID),
 		ccb.AttrName:      name,
 	})
+	s.injectTraceParent(ctx, fwd)
 	if err := t.write(ctx, fwd); err != nil {
 		rt.end(TraceForwardFailed)
 		return s.replyFailure(ctx, c, "failed to forward request to target")

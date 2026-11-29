@@ -54,14 +54,23 @@ func (s *Server) startUpstream(ctx context.Context) {
 	if s.carrier != nil && isCarrier(up.BrokerAddr) {
 		upDial = s.carrier.dial
 	}
+	var traceRC func(context.Context, ccb.TracedReverseConnect) func(ccb.ReverseConnectResult)
+	if s.cfg.Tracing != nil {
+		traceRC = s.cfg.Tracing.ReverseConnect
+	}
 	lis := ccb.NewListener(ccb.ListenerConfig{
-		BrokerAddr:        up.BrokerAddr,
-		Security:          up.Security,
-		Name:              "ccb-inside " + s.cfg.PublicAddress,
-		HeartbeatInterval: up.HeartbeatInterval,
-		Dial:              upDial,
-		DialControl:       s.cfg.DialControl,
+		TraceReverseConnect: traceRC,
+		BrokerAddr:          up.BrokerAddr,
+		Security:            up.Security,
+		Name:                "ccb-inside " + s.cfg.PublicAddress,
+		HeartbeatInterval:   up.HeartbeatInterval,
+		Dial:                upDial,
+		DialControl:         s.cfg.DialControl,
 		Handler: func(conn net.Conn, meta ccb.InboundMeta) {
+			// The upstream broker may have forwarded its own span with the
+			// request (CCBTraceParent). It came over the registration this
+			// broker chose to make, so it is the parent of a relay hop when
+			// that connection is encrypted, and a link otherwise.
 			// A forwarded inbound rendezvous arrived over our upstream registration.
 			// If it carries a route, the outer broker is asking us -- as a trusted
 			// downstream CCB -- to relay to the next hop directly (recursive inbound
@@ -71,14 +80,18 @@ func (s *Server) startUpstream(ctx context.Context) {
 			if meta.Route != "" {
 				s.limits.trust(conn)
 				defer s.limits.untrust(conn)
-				s.startInboundRelay(ctx, conn, meta)
+				s.startInboundRelay(s.remoteTrace(ctx, meta.Trace, meta.TraceProtected), conn, meta)
 				return
 			}
 			// A connection the upstream broker forwarded down our own
 			// registration: that broker applied its limits to whoever asked.
+			//
+			// The client's CCB_REQUEST that follows runs its own handshake,
+			// whose trace context is the command's parent. The upstream
+			// broker's span is only a link on it, never a second parent.
 			s.limits.trust(conn)
 			defer s.limits.untrust(conn)
-			_ = s.srv.ServeConn(ctx, conn)
+			_ = s.srv.ServeConn(s.remoteTrace(ctx, meta.Trace, false), conn)
 		},
 	})
 	s.upstream = lis
