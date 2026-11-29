@@ -60,11 +60,15 @@ type Config struct {
 	// OnError, when set, receives the SDK's errors in place of OpenTelemetry's
 	// default handler, which writes to stderr.
 	OnError func(error)
+	// TrustedPeers are the identities whose trace context the broker's
+	// command spans take as their parent (see TrustedPeers).
+	TrustedPeers []string
 }
 
 // Provider is a running TracerProvider exporting to an OTLP/HTTP collector.
 type Provider struct {
-	tp *sdktrace.TracerProvider
+	tp      *sdktrace.TracerProvider
+	trusted []string
 	// TracesURL is the URL spans are posted to.
 	TracesURL string
 }
@@ -129,7 +133,7 @@ func Start(ctx context.Context, cfg Config) (*Provider, error) {
 		otel.SetErrorHandler(otel.ErrorHandlerFunc(cfg.OnError))
 	}
 	otel.SetTracerProvider(tp)
-	return &Provider{tp: tp, TracesURL: tracesURL}, nil
+	return &Provider{tp: tp, trusted: cfg.TrustedPeers, TracesURL: tracesURL}, nil
 }
 
 func resourceAttrs(cfg Config) []attribute.KeyValue {
@@ -147,8 +151,9 @@ func resourceAttrs(cfg Config) []attribute.KeyValue {
 	return attrs
 }
 
-// Hooks returns the broker hooks for this provider.
-func (p *Provider) Hooks() *ccbserver.Tracing { return Hooks(p.tp) }
+// Hooks returns the broker hooks for this provider, trusting the identities
+// in Config.TrustedPeers.
+func (p *Provider) Hooks() *ccbserver.Tracing { return Hooks(p.tp, TrustedPeers(p.trusted...)) }
 
 // Shutdown flushes batched spans and stops the exporter. ctx bounds the wait.
 func (p *Provider) Shutdown(ctx context.Context) error { return p.tp.Shutdown(ctx) }
@@ -159,21 +164,37 @@ var rpcSystem = attribute.String("rpc.system", "htcondor_cedar")
 // Hooks returns a ccbserver.Tracing recording the broker's span points as
 // spans from tp:
 //
-//   - ccb.request, ccb.proxy_connect, ccb.inbound_relay: a server span per
-//     request, ended when the requester is answered;
+//   - a server span per CEDAR command the broker serves, named for the
+//     command (CCB_REQUEST, CCB_REGISTER, ...; see CommandHook), where the
+//     caller's trace context is honoured or linked;
+//   - ccb.request, ccb.proxy_connect, ccb.inbound_relay: a span per request,
+//     ended when the requester is answered. It is an internal span, the child
+//     of its command's, or a server span when nothing in this process started
+//     it (an inbound relay hop, or a host whose command server is untraced);
 //   - ccb.relay: the splice that follows, a child of its request that
 //     outlives it, ended when the relayed connection closes;
-//   - ccb.register: a server span per registration, ended at its reply.
+//   - ccb.register: a span per registration, ended at its reply, kinded as
+//     ccb.request is;
+//   - ccb.reverse_connect: an inside broker's reverse connection for a request
+//     its upstream broker forwarded (see ReverseConnectHook).
+//
+// The broker forwards its own request span to the target (CCBTraceParent) and
+// to a next-hop broker (the CCB_PROXY_CONNECT handshake) through Inject.
 //
 // Each span is a child of the span its context carries, if any; otherwise it
 // starts a trace, which the sampler records at its ratio.
-func Hooks(tp trace.TracerProvider) *ccbserver.Tracing {
+func Hooks(tp trace.TracerProvider, opts ...Option) *ccbserver.Tracing {
 	tracer := tp.Tracer(tracerName)
+	o := buildOptions(opts)
 	return &ccbserver.Tracing{
+		Command:        commandHook(tracer, o),
+		Inject:         Inject,
+		Remote:         Remote,
+		ReverseConnect: reverseConnectHook(tracer),
 		Request: func(ctx context.Context, r ccbserver.TracedRequest) (context.Context, func(ccbserver.RequestResult)) {
-			ctx, span := tracer.Start(ctx, requestSpanName(r.Op),
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(rpcSystem, attribute.String("rpc.method", r.Op)))
+			ctx, startOpts := operationStart(ctx)
+			ctx, span := tracer.Start(ctx, requestSpanName(r.Op), append(startOpts,
+				trace.WithAttributes(rpcSystem, attribute.String("rpc.method", r.Op)))...)
 			if !span.IsRecording() {
 				return ctx, func(ccbserver.RequestResult) { span.End() }
 			}
@@ -190,15 +211,33 @@ func Hooks(tp trace.TracerProvider) *ccbserver.Tracing {
 			return func(res ccbserver.RelayResult) { finishRelay(span, res) }
 		},
 		Register: func(ctx context.Context, _ ccbserver.TracedRegister) func(ccbserver.RegisterResult) {
-			_, span := tracer.Start(ctx, "ccb.register",
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(rpcSystem, attribute.String("rpc.method", "CCB_REGISTER")))
+			ctx, startOpts := operationStart(ctx)
+			_, span := tracer.Start(ctx, "ccb.register", append(startOpts,
+				trace.WithAttributes(rpcSystem, attribute.String("rpc.method", "CCB_REGISTER")))...)
 			if !span.IsRecording() {
 				return func(ccbserver.RegisterResult) { span.End() }
 			}
 			return func(res ccbserver.RegisterResult) { finishRegister(span, res) }
 		},
 	}
+}
+
+// operationStart is how a request or registration span starts: an internal
+// span under the command span this process started for it, or a server span
+// when it is the first span here (no command hook ran, or the request arrived
+// with no command: an inbound relay hop). A link Remote left on ctx is taken,
+// and the span then roots a trace of its own.
+func operationStart(ctx context.Context) (context.Context, []trace.SpanStartOption) {
+	ctx, links := takeLink(ctx)
+	kind := trace.SpanKindServer
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && !sc.IsRemote() {
+		kind = trace.SpanKindInternal
+	}
+	opts := []trace.SpanStartOption{trace.WithSpanKind(kind)}
+	if len(links) > 0 {
+		opts = append(opts, trace.WithNewRoot(), trace.WithLinks(links...))
+	}
+	return ctx, opts
 }
 
 func requestSpanName(op string) string {

@@ -263,7 +263,8 @@ type Config struct {
 	Limits Limits
 
 	// Tracing, if set, is called at the broker's span points (see trace.go).
-	// Nil traces nothing.
+	// Nil traces nothing. Its Command hook is installed on the command server
+	// New creates; a host calling RegisterOn installs its own.
 	Tracing *Tracing
 
 	// Logger is used for operational logging (default slog.Default()).
@@ -515,7 +516,7 @@ func New(cfg Config) (*Server, error) {
 		}
 		nt := &nextHopTransport{
 			broker:  cfg.OutboundNextHop,
-			sec:     cfg.OutboundNextHopSecurity,
+			sec:     nextHopSecurity(cfg.OutboundNextHopSecurity, cfg.Tracing),
 			timeout: cfg.RequestTimeout,
 		}
 		if cc != nil && isCarrier(cfg.OutboundNextHop) {
@@ -537,6 +538,9 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
+	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
+		s.srv.TraceCommand = cfg.Tracing.Command
+	}
 	s.RegisterOn(s.srv)
 	return s, nil
 }
@@ -845,6 +849,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		return fmt.Errorf("register: reply: %w", err)
 	}
 	rt.end(TraceOK)
+	// The command is answered; the registration it opened lives for days, and
+	// a span is exported only when it ends.
+	c.FinishTrace()
 	s.log.Info("target registered", "ccbid", contact, "name", name)
 
 	// Service the persistent socket until it drops.

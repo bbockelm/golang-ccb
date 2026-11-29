@@ -45,20 +45,24 @@ type routeContext struct {
 // rendezvous keyed by connectID, ask the target to reverse-connect to the broker
 // itself (forwarding rc so it recurses when there are more hops), reply, and splice.
 func (s *Server) handleProxyRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, name string, rc routeContext, rt *requestTrace) error {
-	return s.proxyRelay(ctx, c.Stream.GetConnection(), c.Stream, t, connectID, name, rc, rt)
+	return s.proxyRelay(ctx, c.Stream.GetConnection(), c, t, connectID, name, rc, rt)
 }
 
 // proxyRelay is the shared core: set up a rendezvous with t, forward the route/audit
 // so t recurses when rc.route is non-empty, and splice the requester to t. When
-// replyStream != nil (the client-facing hop) it answers the requester before
-// splicing; when nil (an intermediate relay hop) it only splices, because the outer
-// broker already answered the client.
+// cmd != nil (the client-facing hop, whose CCB_REQUEST arrived as cmd) it answers
+// the requester before splicing; when nil (an intermediate relay hop) it only
+// splices, because the outer broker already answered the client.
 //
 // rt is the request's trace, ended when the requester has been answered (or the
-// hop is ready to splice), before the relay itself.
-func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replyStream *stream.Stream, t *target, connectID, name string, rc routeContext, rt *requestTrace) error {
+// hop is ready to splice), before the relay itself. cmd's own trace ends then
+// too (FinishTrace): the handler does not return until the relay closes.
+func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *cedarserver.Conn, t *target, connectID, name string, rc routeContext, rt *requestTrace) error {
 	op := OpRequest
-	if replyStream == nil {
+	var replyStream *stream.Stream
+	if cmd != nil {
+		replyStream = cmd.Stream
+	} else {
 		op = OpInboundRelay
 	}
 	// Both ends count against the relay caps and share the bandwidth limits:
@@ -135,6 +139,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 	if rc.priorHop != "" {
 		_ = fwd.Set(ccb.AttrCCBPriorHop, rc.priorHop)
 	}
+	s.injectTraceParent(ctx, fwd)
 	if err := t.write(ctx, fwd); err != nil {
 		rt.end(TraceForwardFailed)
 		return s.proxyFail(ctx, replyStream, requesterConn, "failed to forward proxy request to target")
@@ -164,8 +169,12 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, replySt
 				return err
 			}
 		}
-		// Splice raw bytes until either side closes.
+		// Splice raw bytes until either side closes. The request, and the
+		// command that carried it, are done; the relay is a span of its own.
 		rt.end(TraceOK)
+		if cmd != nil {
+			cmd.FinishTrace()
+		}
 		s.log.Info("proxy splice established", "ccbid", t.id, "request", reqID)
 		st := s.splice(ctx, TracedRelay{Op: op, CCBID: t.id},
 			sess.requesterConn, targetConn, s.limits.bandwidthFor(reqEp, t.ep)...)
@@ -283,6 +292,8 @@ func (s *Server) handleReverseConnect(ctx context.Context, c *cedarserver.Conn) 
 	default:
 		return fmt.Errorf("reverse-connect: proxy session already satisfied")
 	}
+	// The hop is delivered; what follows is the relay's, not this command's.
+	c.FinishTrace()
 	select {
 	case <-sess.done:
 	case <-ctx.Done():

@@ -179,6 +179,7 @@ func TestTraceProxyRequestAndRelay(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	started := time.Now() // the relay cannot start before this
 	conn, err := ccb.Dial(ctx, contactsFor(t, contact), ccb.DialOptions{
 		Security:         plaintextSec(),
 		ProxyReturnAddr:  "<10.9.8.7:0?ccbid=" + contact + ">",
@@ -201,12 +202,17 @@ func TestTraceProxyRequestAndRelay(t *testing.T) {
 		t.Errorf("request result = %+v, want ok, proxy, ccbid %d, no route", res, id)
 	}
 
+	// Hold the relay open for a known time, so its reported duration can be
+	// checked against what the client saw.
+	const hold = 150 * time.Millisecond
+	time.Sleep(hold)
 	conn.Close()
 	select {
 	case <-rec.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("relay was not reported finished after the connection closed")
 	}
+	elapsed := time.Since(started)
 	snap := rec.snapshot()
 	if len(snap.relays) != 1 || snap.relays[0] != (TracedRelay{Op: OpRequest, CCBID: id}) {
 		t.Fatalf("relays = %+v, want one for ccbid %d", snap.relays, id)
@@ -217,8 +223,14 @@ func TestTraceProxyRequestAndRelay(t *testing.T) {
 	rr := snap.relayRes[0]
 	// The echo is 4 bytes each way; the broker also replays the target's
 	// reverse-connect hello to the requester, which the relay does not count.
-	if rr.BytesToTarget != 4 || rr.BytesToRequester < 4 || rr.Duration <= 0 {
-		t.Errorf("relay result = %+v, want 4 bytes to the target and at least 4 back", rr)
+	if rr.BytesToTarget != 4 || rr.BytesToRequester != 4 {
+		t.Errorf("relay result = %+v, want the 4-byte echo each way", rr)
+	}
+	if rr.Duration < hold || rr.Duration > elapsed {
+		t.Errorf("relay duration = %v, want between the %v the client held it and the %v since it dialed", rr.Duration, hold, elapsed)
+	}
+	if rr.Outcome != TraceOK || rr.NoHalfClose {
+		t.Errorf("relay result = %+v, want a clean close", rr)
 	}
 }
 

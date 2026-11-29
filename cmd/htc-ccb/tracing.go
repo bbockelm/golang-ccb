@@ -31,6 +31,12 @@ const tracingShutdownTimeout = 5 * time.Second
 // caller sampled, which needs a caller that can send one (see
 // docs/design/TRACING.md).
 //
+// CCB_OTEL_TRUSTED_PEERS lists the identities (user@domain, *@domain, or *)
+// whose CEDAR trace context the broker takes as the parent of its span for a
+// command, when the peer also authenticated over an encrypted session. Empty,
+// the default, honours no caller's context as a parent: each becomes a link
+// on a trace the broker roots at its own ratio.
+//
 // CCB_OTEL_TOKEN_FILE names a file holding the collector's bearer token, read
 // once here, as root (tracing.ReadTokenFile). A file that fails its checks
 // leaves tracing off rather than exporting without the credential the
@@ -60,12 +66,14 @@ func startTracing(cfg *config.Config, log *logging.Logger) (*ccbserver.Tracing, 
 			return nil, stop
 		}
 	}
+	trusted := tokenList(configString(cfg, "CCB_OTEL_TRUSTED_PEERS", ""))
 	p, err := tracing.Start(context.Background(), tracing.Config{
 		Endpoint:       endpoint,
 		SampleRatio:    ratio,
 		Token:          token,
 		ServiceVersion: buildVersion(),
 		HostName:       configString(cfg, "FULL_HOSTNAME", ""),
+		TrustedPeers:   trusted,
 		OnError: func(err error) {
 			log.Warn(logging.DestinationGeneral, "tracing export error", "error", err.Error())
 		},
@@ -76,7 +84,8 @@ func startTracing(cfg *config.Config, log *logging.Logger) (*ccbserver.Tracing, 
 		return nil, stop
 	}
 	log.Info(logging.DestinationGeneral, "OpenTelemetry tracing enabled",
-		"export", p.TracesURL, "sample_ratio", ratio, "bearer_token", token != "")
+		"export", p.TracesURL, "sample_ratio", ratio, "bearer_token", token != "",
+		"trusted_peers", len(trusted))
 	if token != "" && strings.HasPrefix(p.TracesURL, "http://") {
 		log.Warn(logging.DestinationGeneral, "CCB_OTEL_TOKEN_FILE is set but the endpoint is http://: the bearer token is sent unencrypted",
 			"export", p.TracesURL)

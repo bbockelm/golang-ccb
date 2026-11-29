@@ -5,6 +5,9 @@ import (
 	"net"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/ccb"
+	"github.com/htcondor/cedar/rpctrace"
 	cedarserver "github.com/htcondor/cedar/server"
 	"golang.org/x/time/rate"
 )
@@ -46,6 +49,37 @@ type Tracing struct {
 	// connection that follows is not part of it: it lives for days, and a
 	// span is exported only when it ends.
 	Register func(ctx context.Context, r TracedRegister) func(RegisterResult)
+
+	// Command is installed as the TraceCommand hook of the cedar command
+	// server New creates, so every command the broker serves gets a span for
+	// its handshake and dispatch, and the span points above run under it: a
+	// Request or Register span is the child of its command's span. It is
+	// where the trust decision for a caller's trace context is made, once
+	// per command (see cedarserver.Server.TraceCommand). A host that calls
+	// RegisterOn with its own command server installs its own hook there;
+	// the broker does not touch a server it did not create.
+	Command func(ctx context.Context, cmd cedarserver.TracedCommand) (context.Context, func(cedarserver.TraceResult))
+
+	// Inject reports the span context ctx carries, so the broker can send its
+	// own span onward: as the CCBTraceParent of a request it forwards to a
+	// target, and in the security handshake of a CCB_PROXY_CONNECT to its
+	// next-hop broker. Only a valid, sampled context is ever sent. Nil sends
+	// nothing.
+	Inject func(ctx context.Context) (rpctrace.TraceContext, bool)
+
+	// Remote returns ctx carrying t, a trace context that reached the broker
+	// outside a command handshake: the CCBTraceParent another broker forwarded
+	// down this inside broker's upstream registration. With trusted it is the
+	// parent of the next span started under the returned context; otherwise
+	// that span roots a trace of its own and links to t. Nil ignores t.
+	Remote func(ctx context.Context, t rpctrace.TraceContext, trusted bool) context.Context
+
+	// ReverseConnect is installed as the TraceReverseConnect hook of an inside
+	// broker's upstream registration (cedar's ccb.Listener), so the reverse
+	// connection it makes when the upstream broker forwards a request to it
+	// is a span. A Go target that registers with a broker installs the same
+	// kind of hook on its own Listener.
+	ReverseConnect func(ctx context.Context, r ccb.TracedReverseConnect) func(ccb.ReverseConnectResult)
 }
 
 // The operations a TracedRequest or TracedRelay names.
@@ -231,6 +265,35 @@ type RegisterResult struct {
 	// TunnelWait is how long an inside broker held the registration waiting
 	// for its own upstream registration.
 	TunnelWait time.Duration
+}
+
+// injectTraceParent writes the span context ctx carries into fwd, a request
+// the broker is about to forward to a target, as ccb.AttrCCBTraceParent: the
+// broker's own span, never the context the requester sent (Tracing.Inject sees
+// the span the Request hook started). It writes nothing when tracing is off or
+// the span is not sampled, so an untraced request is byte-for-byte what it was.
+func (s *Server) injectTraceParent(ctx context.Context, fwd *classad.ClassAd) {
+	tr := s.cfg.Tracing
+	if tr == nil || tr.Inject == nil {
+		return
+	}
+	if t, ok := tr.Inject(ctx); ok {
+		ccb.SetTraceParent(fwd, t)
+	}
+}
+
+// remoteTrace returns ctx carrying a trace context that arrived outside a
+// handshake, through Tracing.Remote; ctx unchanged when there is none or no
+// hook.
+func (s *Server) remoteTrace(ctx context.Context, t rpctrace.TraceContext, trusted bool) context.Context {
+	tr := s.cfg.Tracing
+	if tr == nil || tr.Remote == nil || !t.IsValid() {
+		return ctx
+	}
+	if nctx := tr.Remote(ctx, t, trusted); nctx != nil {
+		return nctx
+	}
+	return ctx
 }
 
 // requestTrace accumulates one request's RequestResult. A nil *requestTrace is
