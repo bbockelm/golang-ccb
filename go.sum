@@ -40,10 +40,10 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
 github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
-github.com/htcondor/cedar v0.7.21 h1:F+MVTKeKEwYRt/KQoNCZ8NWSCyB8XUZSms3udfIb788=
-github.com/htcondor/cedar v0.7.21/go.mod h1:OUzqzi4ZRLpN0MYEYAcoWwzns1DcuazM4PnZL0zLAGk=
-github.com/htcondor/golang-htcondor v0.30.0 h1:rDkgGnhkFMvQuhraqPotpb6SHWcnKVzZoRzMYj+oQ8c=
-github.com/htcondor/golang-htcondor v0.30.0/go.mod h1:TzqKupBjDMZqDogJtfK3QdFNXclBcJy2Y7xvF+ceRsM=
+github.com/htcondor/cedar v0.7.22 h1:NLF1pX9gjW5m0E6GxcVNfzMRLFKVADX/QRJjgHzI1lM=
+github.com/htcondor/cedar v0.7.22/go.mod h1:OUzqzi4ZRLpN0MYEYAcoWwzns1DcuazM4PnZL0zLAGk=
+github.com/htcondor/golang-htcondor v0.31.0 h1:VXaypT/jSpDp0KvbKa/VW44S4x8Uhz0U1UQpw6tv9S0=
+github.com/htcondor/golang-htcondor v0.31.0/go.mod h1:BmZF+DNbiYFoDPaKj8S3zXofxya/rKY/elKWwMvw9aU=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
 github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
 github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=
