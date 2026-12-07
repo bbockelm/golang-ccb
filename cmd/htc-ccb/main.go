@@ -457,6 +457,8 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 
 // serveBroker starts srv's background work and serves its command socket on
 // every listener until d shuts down, logging each command the policy refuses.
+// When the daemon keeps an audit journal (CCB_AUDIT_LOG), the server's
+// security events are recorded in it and it is served over AUDIT_READ.
 //
 // A tunneling broker verifies its carrier BEFORE serving, because
 // ServeListeners reports the daemon ready to condor_master (DC_SET_READY) as
@@ -466,6 +468,11 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, az *daemon.Authz, lns ...net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// az.Serve installs the audit hook on the command server and registers
+	// AUDIT_READ on it, so it runs before StartBackground: the carrier
+	// listener and the upstream registration serve connections on the same
+	// command server, and must not race that setup or miss the journal.
+	serve := az.Serve(srv.CommandServer(), d.Slog())
 	srv.StartBackground(ctx)
 
 	// A broker whose carrier can never be re-established has no way back to the
@@ -483,7 +490,7 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	}()
 
 	awaitCarrierReady(ctx, d, srv)
-	return d.ServeListeners(ctx, az.Serve(srv.CommandServer(), d.Slog()), lns...)
+	return d.ServeListeners(ctx, serve, lns...)
 }
 
 // awaitCarrierReady verifies the carrier and waits for the tunnel before the
