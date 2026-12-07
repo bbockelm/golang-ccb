@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/htcondor/cedar/message"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/cedar/version"
+	"github.com/htcondor/golang-htcondor/audit"
 	"github.com/htcondor/golang-htcondor/authz"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
@@ -261,5 +263,48 @@ func TestPolicyReloadWithoutRestart(t *testing.T) {
 	}
 	if b.request(b.as("alice@pool")) {
 		t.Fatal("CCB_REQUEST as alice@pool ran after reconfig dropped her, want refused")
+	}
+}
+
+// TestAuditJournalOverAuditRead: with a journal configured, a command the
+// broker refuses is recorded in it, and a DAEMON identity reads it back over
+// AUDIT_READ; a READ identity is refused the read.
+func TestAuditJournalOverAuditRead(t *testing.T) {
+	b := startTestBroker(t, map[string]string{
+		"LOG":                  t.TempDir(),
+		"AUDIT_FLUSH_INTERVAL": "0",
+		"ALLOW_READ":           "*",
+		"ALLOW_DAEMON":         "reader@pool",
+	})
+	if b.reconfig(b.as("mallory@pool")) {
+		t.Fatal("DC_RECONFIG as mallory@pool ran, want refused")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	errFound := errors.New("found")
+	err := audit.ReadRemote(ctx, b.addr, b.as("reader@pool"), audit.ReadRequest{FromSeq: 1, Follow: true}, audit.ReadCallbacks{
+		Line: func(raw []byte) error {
+			ad, err := audit.ParseLine(raw)
+			if err != nil {
+				return err
+			}
+			typ, _ := ad.EvaluateAttrString(audit.AttrType)
+			cmd, _ := ad.EvaluateAttrInt(audit.AttrCommand)
+			user, _ := ad.EvaluateAttrString(audit.AttrUser)
+			if typ == "authz.denied" && cmd == commands.DC_RECONFIG && user == "mallory@pool" {
+				return errFound
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, errFound) {
+		t.Fatalf("reading the journal over AUDIT_READ: %v; want the refused DC_RECONFIG", err)
+	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := audit.ReadRemote(ctx, b.addr, b.as("alice@pool"), audit.ReadRequest{FromSeq: 1}, audit.ReadCallbacks{}); err == nil {
+		t.Fatal("AUDIT_READ as alice@pool (READ) succeeded, want refused")
 	}
 }
