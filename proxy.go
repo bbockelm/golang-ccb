@@ -282,6 +282,10 @@ func (s *Server) handleReverseConnect(ctx context.Context, c *cedarserver.Conn) 
 	sess := s.proxies[connectID]
 	s.mu.Unlock()
 	if sess == nil {
+		// A late answer to a timed-out request is legitimate; repeated misses
+		// look like guessing connect ids.
+		s.limits.rep.score(s.limits.endpointOf(c.Stream.GetConnection()),
+			penalty{track: trackProbe, reason: reasonUnknownReverse, weight: 1})
 		return fmt.Errorf("reverse-connect: no pending proxy session for connect id")
 	}
 

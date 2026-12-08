@@ -159,6 +159,8 @@ so this protects the daemons in `203.0.113.0/24` from every requester.
 CCB_LIMIT_ENABLE = false
 ```
 
+This turns source lockouts off too.
+
 ## What limits do not do
 
 Limits decide how often and how much. They never decide **who**: refusing a
@@ -167,12 +169,199 @@ as the collector's CCB does. A refused registration is retried by the
 daemon's CCB client, and a refused request fails that one connection attempt.
 Neither changes a daemon's CCB contact.
 
+## Source lockouts
+
+Rate limits treat a connection that fails the same as one that succeeds. On
+top of them, htc-ccb scores each source by what it does wrong and, once the
+score is high enough, refuses that source's connections for a while, longer
+each time it comes back.
+
+Lockouts are in **observe** mode by default: the broker scores, logs and
+journals what it would lock out, and refuses nothing. Read the "would be
+locked out" lines for a while, then set `CCB_LIMIT_BAN_MODE = enforce`.
+
+### What is scored
+
+A source has two scores, the **probe** track and the **auth** track, with
+their own thresholds and lockout lengths.
+
+**Probe track**: connections that never spoke CEDAR. Nothing HTCondor ships
+does any of these, so the lockouts are long.
+
+| Event | Score |
+|---|---|
+| Sent bytes that are not a CEDAR frame (an HTTP request, a TLS ClientHello, an SSH banner) | 5 |
+| Held the connection until the handshake deadline without sending a byte | 2 |
+| Sent part of a CEDAR frame, then stalled until the deadline or failed | 1 |
+| Sent a command the broker has no handler for, without a security handshake | 1 |
+| Sent `CCB_REVERSE_CONNECT` for a request the broker is not waiting on | 1 |
+| Closed before sending a byte | `CCB_LIMIT_PROBE_WEIGHT_EMPTY`, default 0 |
+
+**Auth track**: CEDAR peers that failed security. In an HTCondor pool this is
+nearly always a misconfiguration (an expired token, a rotated signing key, a
+missing `ALLOW_DAEMON` entry), so the lockouts are short.
+
+| Event | Score |
+|---|---|
+| Credential rejected (`auth_failed`), key exchange failed, resumed session's key did not match | 2 |
+| Authenticated, but not authorized for the command (`level_not_granted`, `outside_limits`) | 2 |
+| No common authentication or encryption method, policy mismatch, no credential offered, client gave up | 1 |
+| Session lacks the security the command requires; unknown command after the handshake | 1 |
+| Connection failed or hit the deadline after the command was read | 1 |
+| Resumed a session the broker no longer has (`session_not_found`) | 0 |
+
+`session_not_found` is what every client gets once after a broker restart.
+
+These never score:
+
+- a refusal by the rate limits, the pending caps, or a lockout;
+- a command handler failing, a request timing out, a target that cannot be
+  reached;
+- the broker shutting down or reconfiguring;
+- connections over a carrier, connections an inside broker receives through
+  its upstream registration, and loopback unless `CCB_LIMIT_LOOPBACK` is set.
+  Carrier connections count toward their class's total in the log, and are
+  never locked out.
+
+A connection that is cut off part-way through its handshake, or that stalls
+after part of a frame, does not score while the broker is saturated: while
+more than half of its pending-connection allowance is in use, or for a minute
+after the source hit its `CCB_LIMIT_MAX_PENDING` cap. A connection that sent
+nothing at all still scores.
+
+### Thresholds and lockout lengths
+
+Each score is a bucket that drains by one every `PENALTY_DECAY` seconds. When
+it reaches `PENALTY_BURST`, the source is locked out and the bucket empties.
+
+| Track | Burst | Decay | Tolerated indefinitely | First lockout | Longest lockout |
+|---|---|---|---|---|---|
+| probe | 20 | 60 s | one non-CEDAR probe every 5 minutes | 10 minutes | 24 hours |
+| auth | 60 | 10 s | 3 rejected credentials a minute | 1 minute | 15 minutes |
+
+Each lockout lasts twice as long as the last, up to the longest. A source's
+lockout count is forgotten after `CCB_LIMIT_BAN_MEMORY` (24 hours) without
+one. A whole site whose tokens have expired is locked out for 1, 2, 4, 8, then
+15 minutes at a time, and is back within 15 minutes of fixing them.
+
+A lockout refuses new connections at accept, before anything is read; they
+cost neither a handshake nor a pending slot, and retrying never makes a
+lockout longer. Connections and registrations the source already holds are
+left alone. A lockout always ends on its own.
+
+### Vouching
+
+A source behind a NAT is many daemons. A source is **vouched for**, and never
+locked out, while it:
+
+- holds a CCB registration, or held one within `CCB_LIMIT_VOUCH_TIME`
+  (1 hour); or
+- ran a command within `CCB_LIMIT_VOUCH_TIME` as an authenticated identity:
+  not anonymous, not unmapped, not `CLAIMTOBE`, and at a level above `READ`.
+
+A command at `READ` never vouches, since many pools grant `READ` to anyone.
+
+A vouched source is still scored and rate limited. When its score reaches
+the threshold, the broker logs `source would be locked out, but is vouched
+for` at most once an hour per source.
+
+### Health checks
+
+Load-balancer and Kubernetes `tcpSocket` health checks connect and close
+without sending a byte. That scores 0 by default, so a broker never locks out
+its own health checker. The cost is that a plain connect scan is never
+locked out either. To score it, set `CCB_LIMIT_PROBE_WEIGHT_EMPTY`, and put
+the health checkers' addresses in a class with
+`CCB_LIMIT_<CLASS>_PROBE_BAN = false`.
+
+### Classes
+
+Lockouts use the rate limits' classes and source prefixes. Every lockout knob
+except `CCB_LIMIT_BAN_MODE`, `CCB_LIMIT_BAN_MEMORY` and
+`CCB_LIMIT_MAX_BANNED_SOURCES` can be set per class, and a class takes the
+default class's value for any it does not set. There are no class-wide or
+broker-wide lockouts.
+
+```
+CCB_LIMIT_BAN_MODE = enforce
+CCB_LIMIT_CLASSES = CAMPUS
+
+# Never lock out campus over credentials; probes still count.
+CCB_LIMIT_CAMPUS_NETWORKS = 10.0.0.0/8
+CCB_LIMIT_CAMPUS_AUTH_BAN = false
+```
+
+A reconfig keeps scores, lockout counts and lockouts. A lockout lifts at once
+if its source is now exempt or in a class with that track off: to unlock a
+source, put it in such a class and run `condor_reconfig`.
+
+When more sources are being scored than `CCB_LIMIT_MAX_TRACKED_SOURCES`, a
+new source is not scored and so never locked out; it is counted in the log.
+Past `CCB_LIMIT_MAX_BANNED_SOURCES` lockouts at once, a new lockout is logged
+and not enforced.
+
+### Logs
+
+| Message | Level | When |
+|---|---|---|
+| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. |
+| `source would be locked out (observe mode)` | Warn | The same, in observe mode. |
+| `source lockout ended` | Info | A lockout ends, with how many connections it refused. |
+| `source lockout lifted by reconfig` | Info | A reconfig lifted it. |
+| `source would be locked out, but is vouched for` | Warn | At most hourly per source. |
+| `rate limit refusals` with `scope=locked-out` | Warn | Every minute: lockout refusals by track, with the most-refused sources. |
+| `lockout scores` | Info | Every minute with scoring: the score added per class and track. |
+
+The wording of log messages may change between releases. Automation should
+read the audit journal.
+
+### The audit journal
+
+With `CCB_AUDIT_LOG` set, each lockout is recorded in the audit journal, one
+record when it starts and one when it ends however many connections it
+refuses. These records are not rate limited and are in the journal's hash
+chain.
+
+| `Type` | When | Fields |
+|---|---|---|
+| `app.ccb.lockout.start` | A lockout starts. | `Subject`: the source (an address or prefix). `Peer`: the address that earned it. `Reason`: `probe` or `auth`. `Outcome`: `enforced`, or `observed` in observe mode. `Details`: `Class`, `Duration` and `Until` (seconds), `Strike`, `Mode`, `Reasons` (count per reason, e.g. `auth_failed`), and `Methods` (auth) or `Fingerprints` (probe: `tls`, `http`, `ssh`, `other`). |
+| `app.ccb.lockout.end` | A lockout ends. | As above, with `Details.Refused`: the connections it refused, or would have refused in observe mode. |
+| `app.ccb.lockout.lifted` | A reconfig lifted a lockout. | `Actor`: `daemon`. `Details.Cause`: `exempt`, `track_off` or `mode_off`, and `Refused`. |
+| `app.ccb.lockout.vouched` | A vouched source reached its threshold. At most hourly per source. | `Details`: `Class`, `Registrations` (held now), `LastVouch`, `Reasons`. |
+
+A site that wants the kernel to drop locked-out sources can point fail2ban
+at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
+`Peer` or `Subject` and `Details.Duration`.
+
+### Lockout knobs
+
+| Knob | Scope | Default | Meaning |
+|---|---|---|---|
+| `CCB_LIMIT_BAN_MODE` | | `observe` | `enforce`, `observe` or `off`. |
+| `CCB_LIMIT_PROBE_BAN` | class | `true` | `false` turns the probe track off. |
+| `CCB_LIMIT_AUTH_BAN` | class | `true` | `false` turns the auth track off. |
+| `CCB_LIMIT_PROBE_PENALTY_BURST` | class | 20 | Probe score that locks a source out. |
+| `CCB_LIMIT_PROBE_PENALTY_DECAY` | class | 60 | Seconds for the probe score to drain by one. |
+| `CCB_LIMIT_AUTH_PENALTY_BURST` | class | 60 | Auth score that locks a source out. |
+| `CCB_LIMIT_AUTH_PENALTY_DECAY` | class | 10 | Seconds for the auth score to drain by one. |
+| `CCB_LIMIT_PROBE_BAN_TIME` | class | 600 | Seconds the first probe lockout lasts. |
+| `CCB_LIMIT_PROBE_MAX_BAN_TIME` | class | 86400 | Longest probe lockout, in seconds. |
+| `CCB_LIMIT_AUTH_BAN_TIME` | class | 60 | Seconds the first auth lockout lasts. |
+| `CCB_LIMIT_AUTH_MAX_BAN_TIME` | class | 900 | Longest auth lockout, in seconds. |
+| `CCB_LIMIT_PROBE_WEIGHT_EMPTY` | class | 0 | Probe score of a connection closed before sending a byte. |
+| `CCB_LIMIT_VOUCH_TIME` | class | 3600 | Seconds a registration or an authenticated command vouches for its source after it ends. 0 turns vouching off. |
+| `CCB_LIMIT_BAN_MEMORY` | | 86400 | Seconds a source's lockout count is remembered after its last lockout. |
+| `CCB_LIMIT_MAX_BANNED_SOURCES` | | 100000 | Lockouts held at once. |
+
+`PROBE`, `AUTH`, `BAN` and `VOUCH` cannot be class names.
+
 ## Knob reference
 
 Knobs marked *class* can also be set per class as
 `CCB_LIMIT_<CLASS>_<rest>`, for example `CCB_LIMIT_OFFSITE_REQUEST_RATE`. A
 class name must not make a knob name ambiguous: a class called `TARGET` would
 read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
+`DEFAULT`, `PROBE`, `AUTH`, `BAN` and `VOUCH` are reserved.
 
 | Knob | Scope | Meaning |
 |---|---|---|
@@ -208,7 +397,9 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_SOURCE_PREFIX_V4`, `_V6` | class | Bits of address that make one source. Default 32 and 64. |
 | `CCB_LIMIT_MAX_WAIT` | | Seconds an operation over its rate may queue. Default 5. |
 | `CCB_LIMIT_LOOPBACK` | | `true` limits loopback sources too. |
-| `CCB_LIMIT_MAX_TRACKED_SOURCES` | | Per-source buckets kept per limit; beyond it, new sources share one bucket per class. Default 100000. |
+| `CCB_LIMIT_MAX_TRACKED_SOURCES` | | Per-source buckets kept per limit; beyond it, new sources share one bucket per class. Also the most sources scored for lockouts. Default 100000. |
+
+The lockout knobs are listed under [Lockout knobs](#lockout-knobs).
 
 Per-source buckets that have refilled are forgotten every minute, so a
 broker contacted once by many addresses does not keep them all. A reconfig

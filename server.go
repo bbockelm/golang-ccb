@@ -23,10 +23,12 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
+	cedaraudit "github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/cedar/stream"
+	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 )
@@ -262,6 +264,11 @@ type Config struct {
 	// replaces it while the server runs.
 	Limits Limits
 
+	// LockoutJournal, if set, records each source lockout (app.ccb.lockout.*
+	// application events). A daemon passes its audit journal; a nil
+	// *audit.Journal records nothing.
+	LockoutJournal audit.AppRecorder
+
 	// Tracing, if set, is called at the broker's span points (see trace.go).
 	// Nil traces nothing. Its Command hook is installed on the command server
 	// New creates; a host calling RegisterOn installs its own.
@@ -467,6 +474,9 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.LockoutJournal != nil {
+		lim.rep.setJournal(cfg.LockoutJournal)
+	}
 	s := &Server{
 		limits:           lim,
 		cfg:              cfg,
@@ -538,6 +548,7 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
+	lim.rep.setSaturated(pendingSaturated(s.srv))
 	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}
@@ -602,6 +613,15 @@ func (s *Server) StartBackground(ctx context.Context) {
 }
 
 func (s *Server) startBackground(ctx context.Context) {
+	// Lockout scoring reads the command server's audit events. It goes in
+	// front of whatever hook is there already (a daemon's audit journal), so
+	// what the journal keeps or drops does not change what is scored, and it
+	// is installed before anything is served.
+	next := s.srv.Audit
+	if next == nil && s.srv.SecurityConfig != nil {
+		next = s.srv.SecurityConfig.Audit
+	}
+	s.srv.Audit = s.AuditHook(next)
 	go s.limits.run(ctx, time.Minute)
 	if s.cfg.ReconnectStore != nil {
 		go s.sweepLoop(ctx)
@@ -849,6 +869,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		return fmt.Errorf("register: reply: %w", err)
 	}
 	rt.end(TraceOK)
+	// A source holding a registration is never locked out: it is vouched for
+	// while the registration lives and for a while after.
+	defer s.limits.rep.registered(ep)()
 	// The command is answered; the registration it opened lives for days, and
 	// a span is exported only when it ends.
 	c.FinishTrace()
@@ -1005,6 +1028,20 @@ func parseContactID(contact string) (uint64, bool) {
 // its socket.
 func (s *Server) AdmitConnection(conn net.Conn) (func(), error) {
 	return s.limits.admitConn(conn)
+}
+
+// AuditHook returns a cedar audit hook that scores each event for source
+// lockouts and then passes it to next (which may be nil). StartBackground
+// installs it on the server's own command server; a host serving the CCB
+// commands on its own server (RegisterOn) installs it there, along with
+// AdmitConnection, to have lockouts on its socket.
+func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
+	return func(ctx context.Context, e cedaraudit.Event) {
+		s.limits.rep.observe(ctx, s.limits, e)
+		if next != nil {
+			next(ctx, e)
+		}
+	}
 }
 
 // SetLimits replaces the rate-limit policy while the server runs, as a
