@@ -184,6 +184,11 @@ type countKey struct {
 type limiter struct {
 	log *slog.Logger
 
+	// reconfig makes installing a policy in the limiter and in reputation
+	// one step, so two concurrent reconfigs cannot leave each with a
+	// different one.
+	reconfig sync.Mutex
+
 	mu      sync.Mutex
 	pol     *policy
 	buckets map[bucketKey]*bucket
@@ -222,6 +227,8 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 // held (registrations, splices, pending connections) carry over, so a cap
 // lowered by a reconfig applies to what already exists.
 func (l *limiter) setPolicy(p *policy) {
+	l.reconfig.Lock()
+	defer l.reconfig.Unlock()
 	l.mu.Lock()
 	l.pol = p
 	l.buckets = map[bucketKey]*bucket{}

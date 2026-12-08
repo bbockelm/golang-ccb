@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/htcondor/cedar/audit"
+	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 )
 
@@ -22,6 +23,10 @@ const (
 
 	reasonWentAway = "went_away" // the connection failed after the command was read
 )
+
+// unknownReversePenalty scores a CCB_REVERSE_CONNECT naming no request the
+// broker is waiting on. cedar does not see it; the handler scores it.
+var unknownReversePenalty = penalty{track: trackProbe, reason: reasonUnknownReverse, weight: 1, saturable: true}
 
 // penaltyFor maps an audit event to what it scores. Every scored event is
 // here, so the weights are in one place. Success, refusals by the broker's
@@ -154,8 +159,10 @@ func realIdentity(user, method string) bool {
 	if user == "" {
 		return false
 	}
-	name, domain, _ := strings.Cut(user, "@")
-	return !strings.EqualFold(domain, "unmapped") && !strings.EqualFold(name, "anonymous")
+	// HTCondor splits an identity at its last '@': alice@example.org@unmapped
+	// is an unmapped one.
+	name, domain := security.SplitFQU(user)
+	return !strings.EqualFold(domain, security.UnmappedDomain) && !strings.EqualFold(name, "anonymous")
 }
 
 // eventEndpoint is the peer an event is about, as the limiter sees it. The

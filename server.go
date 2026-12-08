@@ -369,6 +369,9 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+	// setLimits serializes SetLimits, so the policy and the per-target
+	// limits derived from it always come from the same reconfig.
+	setLimits sync.Mutex
 
 	// Inbound tunneling (Config.Upstream). tunnelContact is this inside CCB's own
 	// contact via the upstream ("<outside>#<id>"), used as the broker prefix when
@@ -569,7 +572,8 @@ func New(cfg Config) (*Server, error) {
 // Authorizer, to authorize per command. CCB_REGISTER accepts DAEMON or any
 // ADVERTISE_* level (matching the C++ ccb_server); CCB_REQUEST needs READ.
 // CCB_REVERSE_CONNECT is raw (no security handshake), so it is registered with
-// HandleRaw regardless of the host server's policy.
+// HandleRaw regardless of the host server's policy. For source lockouts on
+// the host's socket, install AdmitConnection and AuditHook there too.
 func (s *Server) RegisterOn(cs *cedarserver.Server) {
 	cs.Handle(ccb.CommandRegister, s.handleRegister,
 		"DAEMON", "ADVERTISE_STARTD", "ADVERTISE_SCHEDD", "ADVERTISE_MASTER")
@@ -1034,7 +1038,9 @@ func (s *Server) AdmitConnection(conn net.Conn) (func(), error) {
 // lockouts and then passes it to next (which may be nil). StartBackground
 // installs it on the server's own command server; a host serving the CCB
 // commands on its own server (RegisterOn) installs it there, along with
-// AdmitConnection, to have lockouts on its socket.
+// AdmitConnection, to have lockouts on its socket. Whether the broker is
+// saturated, which excuses handshakes cut off part-way, is judged by the
+// pending connections of the server's own command server, not the host's.
 func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
 	return func(ctx context.Context, e cedaraudit.Event) {
 		s.limits.rep.observe(ctx, s.limits, e)
@@ -1053,6 +1059,8 @@ func (s *Server) SetLimits(l Limits) error {
 	if err != nil {
 		return err
 	}
+	s.setLimits.Lock()
+	defer s.setLimits.Unlock()
 	s.limits.setPolicy(p)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))

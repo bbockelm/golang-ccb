@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"strings"
@@ -355,6 +356,8 @@ func TestVouches(t *testing.T) {
 		{"unauthenticated user", with(func(e *audit.Event) { e.User = "unauthenticated@unmapped" }), false},
 		{"empty user", with(func(e *audit.Event) { e.User = "" }), false},
 		{"anonymous user", with(func(e *audit.Event) { e.User = "anonymous@pool.example" }), false},
+		{"unmapped, with an '@' in the name", with(func(e *audit.Event) { e.User = "alice@example.org@unmapped" }), false},
+		{"'@' in the name, mapped", with(func(e *audit.Event) { e.User = "alice@example.org@pool.example" }), true},
 		{"CLAIMTOBE", with(func(e *audit.Event) { e.AuthMethod = "CLAIMTOBE" }), false},
 		{"ANONYMOUS method", with(func(e *audit.Event) { e.AuthMethod = "ANONYMOUS" }), false},
 		{"NONE method", with(func(e *audit.Event) { e.AuthMethod = "NONE" }), false},
@@ -851,4 +854,220 @@ func TestDefaultIsObserve(t *testing.T) {
 	if err != nil || l.BanMode != BanObserve {
 		t.Errorf("default ban mode %q (%v), want observe", l.BanMode, err)
 	}
+}
+
+func v6Fail(ip string) audit.Event {
+	e := authFail(ip)
+	e.Peer = "[" + ip + "]:40000"
+	return e
+}
+
+// TestLockoutsAreJudgedWithinTheirClass: a source's score, lockout and
+// vouching belong to its class. An address in a class of its own is not
+// refused, scored or vouched for by a neighbour in another class that masks
+// to the same prefix.
+func TestLockoutsAreJudgedWithinTheirClass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := lockoutLimits(BanEnforce)
+		off := l.Default
+		off.ProbeLockout.Enabled, off.AuthLockout.Enabled = false, false
+		l.Classes = []NetworkClass{
+			{Name: "HEALTH", Networks: []netip.Prefix{netip.MustParsePrefix("2001:db8::5/128")}, Limits: off},
+			{Name: "OWN", Networks: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::5/128")}, Limits: l.Default},
+		}
+		lm, j, _ := newRepLimiter(t, l)
+		feed(lm, v6Fail("2001:db8::1"), 30)
+		if admitted(lm, "2001:db8::1") {
+			t.Fatal("setup: the DEFAULT source was not locked out")
+		}
+		if !admitted(lm, "2001:db8::5") {
+			t.Error("an address in a class with its tracks off was refused by a DEFAULT neighbour's lockout")
+		}
+		if s := j.of(recordLockoutStart); len(s) != 1 || s[0].Subject != "2001:db8::/64" || s[0].Details["Class"] != defaultClassName {
+			t.Errorf("start records %+v", s)
+		}
+
+		// A registration in OWN does not vouch for its DEFAULT neighbour, and
+		// the neighbour's failures do not count against OWN.
+		defer lm.rep.registered(ep("2001:db8:1::5"))()
+		feed(lm, v6Fail("2001:db8:1::1"), 30)
+		if admitted(lm, "2001:db8:1::1") {
+			t.Error("a registration in another class vouched for a DEFAULT source")
+		}
+		if !admitted(lm, "2001:db8:1::5") {
+			t.Error("a DEFAULT source's lockout refused an address in OWN")
+		}
+	})
+}
+
+// TestReconfigWideningPrefixMergesLockouts: two lockouts that a wider prefix
+// puts on one source become one, the longer, and the other is recorded as
+// lifted, so every start still has an end.
+func TestReconfigWideningPrefixMergesLockouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := lockoutLimits(BanEnforce)
+		lm, j, _ := newRepLimiter(t, l)
+		feed(lm, v6Fail("2001:db8:0:1::1"), 30)
+		time.Sleep(30 * time.Second)
+		feed(lm, v6Fail("2001:db8:0:2::1"), 30)
+		next := l
+		next.Default.SourcePrefixV6 = 48
+		p, err := compilePolicy(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lm.setPolicy(p)
+		if n := lm.rep.lockoutCount(); n != 1 {
+			t.Fatalf("%d lockouts after widening the prefix, want 1", n)
+		}
+		lifted := j.of(recordLockoutLifted)
+		if len(lifted) != 1 || lifted[0].Subject != "2001:db8:0:1::/64" || lifted[0].Details["Cause"] != "rekeyed" {
+			t.Errorf("lifted records %+v, want the shorter lockout, rekeyed", lifted)
+		}
+		if admitted(lm, "2001:db8:0:3::1") {
+			t.Error("the merged lockout does not cover the wider source")
+		}
+		time.Sleep(31 * time.Second) // past the first lockout's minute, within the second's
+		if admitted(lm, "2001:db8:0:3::1") {
+			t.Error("the merged lockout kept the shorter of the two")
+		}
+		time.Sleep(time.Minute)
+		lm.rep.sweep(time.Now())
+		starts, closed := len(j.of(recordLockoutStart)), len(j.of(recordLockoutEnd))+len(lifted)
+		if starts != 2 || closed != 2 {
+			t.Errorf("%d starts and %d ends or lifts, want 2 and 2", starts, closed)
+		}
+	})
+}
+
+// TestReconfigMovesSourceState: a reconfig that changes a source's key
+// takes its registrations, vouching and strikes to the new key, and a
+// registration released after it releases the new one.
+func TestReconfigMovesSourceState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := lockoutLimits(BanEnforce)
+		lm, j, _ := newRepLimiter(t, l)
+		release := lm.rep.registered(ep("198.51.100.7"))
+		feed(lm, authFail("203.0.113.1"), 30) // strike 1
+		time.Sleep(time.Minute)
+
+		next := l
+		next.Default.SourcePrefixV4 = 24
+		p, err := compilePolicy(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lm.setPolicy(p)
+
+		feed(lm, authFail("198.51.100.7"), 30)
+		if !admitted(lm, "198.51.100.7") {
+			t.Error("a source with a live registration was locked out after its key changed")
+		}
+		feed(lm, authFail("203.0.113.9"), 30)
+		s := j.of(recordLockoutStart)
+		if got := detailInt(t, s[len(s)-1], "Strike"); got != 2 || s[len(s)-1].Subject != "203.0.113.0/24" {
+			t.Errorf("the lockout after the reconfig is strike %d on %s, want 2 on 203.0.113.0/24", got, s[len(s)-1].Subject)
+		}
+
+		// Releasing the registration ends its vouching an hour later; a
+		// release that missed the moved entry would vouch forever.
+		release()
+		time.Sleep(time.Hour + time.Minute)
+		feed(lm, authFail("198.51.100.7"), 30)
+		if admitted(lm, "198.51.100.7") {
+			t.Error("the registration's release did not reach the source's new key")
+		}
+	})
+}
+
+// TestModeSwitchAppliesToLiveLockouts: switching to enforce enforces a
+// lockout observed before it, at once; switching to observe stops enforcing
+// one; and an end record reports the mode in force when it ended.
+func TestModeSwitchAppliesToLiveLockouts(t *testing.T) {
+	setMode := func(t *testing.T, lm *limiter, m BanMode) {
+		l := lm.policy().limits
+		l.BanMode = m
+		p, err := compilePolicy(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lm.setPolicy(p)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		lm, j, _ := newRepLimiter(t, lockoutLimits(BanObserve))
+		feed(lm, rawUnknown("203.0.113.1"), 20)
+		setMode(t, lm, BanEnforce)
+		if admitted(lm, "203.0.113.1") {
+			t.Error("an observed lockout was not enforced after switching to enforce")
+		}
+		time.Sleep(10 * time.Minute)
+		lm.rep.sweep(time.Now())
+		if e := j.of(recordLockoutEnd); len(e) != 1 || e[0].Outcome != "enforced" || e[0].Details["Mode"] != "enforce" {
+			t.Errorf("end records %+v, want enforced", e)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		lm, j, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
+		feed(lm, rawUnknown("203.0.113.1"), 20)
+		setMode(t, lm, BanObserve)
+		if !admitted(lm, "203.0.113.1") {
+			t.Error("a lockout was still enforced after switching to observe")
+		}
+		time.Sleep(10 * time.Minute)
+		lm.rep.sweep(time.Now())
+		if e := j.of(recordLockoutEnd); len(e) != 1 || e[0].Outcome != "observed" || e[0].Details["Mode"] != "observe" {
+			t.Errorf("end records %+v, want observed", e)
+		}
+	})
+}
+
+// TestEvictionKeepsStrikes: a full table does not evict a source whose
+// lockout count is still remembered, so a flood of new addresses cannot
+// reset a scanner's escalation.
+func TestEvictionKeepsStrikes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := lockoutLimits(BanEnforce)
+		l.MaxTrackedSources = 2
+		lm, j, _ := newRepLimiter(t, l)
+		feed(lm, rawUnknown("203.0.113.1"), 20) // strike 1, 10 minutes
+		time.Sleep(11 * time.Minute)
+		lm.rep.sweep(time.Now())
+		for i := 2; i < 50; i++ {
+			feed(lm, rawUnknown(fmt.Sprintf("203.0.113.%d", i)), 1)
+		}
+		feed(lm, rawUnknown("203.0.113.1"), 20)
+		s := j.of(recordLockoutStart)
+		if got := detailInt(t, s[len(s)-1], "Strike"); got != 2 {
+			t.Errorf("the scanner's next lockout is strike %d after a flood of new sources, want 2", got)
+		}
+	})
+}
+
+// TestBanDurationSaturates: doubling stops at the maximum rather than
+// overflowing, however large the maximum or the strike count.
+func TestBanDurationSaturates(t *testing.T) {
+	lk := Lockout{Enabled: true, PenaltyBurst: 1, PenaltyDecay: time.Second, BanTime: time.Hour, MaxBanTime: math.MaxInt64}
+	for _, strike := range []int{1, 30, 40, 64, 1000} {
+		if d := banDuration(lk, strike); d < time.Hour {
+			t.Errorf("strike %d: %v", strike, d)
+		}
+	}
+	if d := banDuration(lk, 1000); d != math.MaxInt64 {
+		t.Errorf("strike 1000: %v, want the maximum", d)
+	}
+}
+
+// TestUnknownReverseConnectIsSaturable: a late reverse connect may be the
+// broker's own slowness, so it is excused while the broker is saturated.
+func TestUnknownReverseConnectIsSaturable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lm, _, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
+		lm.rep.setSaturated(func() bool { return true })
+		for range 100 {
+			lm.rep.score(ep("203.0.113.1"), unknownReversePenalty)
+		}
+		if lm.rep.lockoutCount() != 0 {
+			t.Error("unknown reverse connects were scored while the broker was saturated")
+		}
+	})
 }

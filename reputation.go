@@ -87,15 +87,22 @@ type srcState struct {
 	vouchNoted time.Time // the last "would lock out, vouched" record
 }
 
-type banKey struct {
-	track  track
+// srcKey names a source within its class. The class is part of the key, as
+// it is in the rate limits' buckets: two classes can mask addresses to the
+// same prefix, and each judges its own sources by its own settings.
+type srcKey struct {
+	class  string
 	source string
+}
+
+type banKey struct {
+	track track
+	src   srcKey
 }
 
 // ban is a lockout in force (or, observed, one that would be).
 type ban struct {
 	key      banKey
-	class    string
 	addr     netip.Addr // the address that earned it
 	start    time.Time
 	until    time.Time
@@ -133,9 +140,9 @@ type reputation struct {
 	pol         *policy
 	journal     audit.AppRecorder
 	saturated   func() bool // the broker's own pending connections are high
-	sources     map[string]*srcState
+	sources     map[srcKey]*srcState
 	bans        map[banKey]*ban
-	pendingHits map[string]time.Time // when a source last hit its pending cap
+	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
 
 	// Since the last sweep, for its summary.
 	untracked   int
@@ -148,9 +155,9 @@ func newReputation(p *policy, log *slog.Logger, refusals *refusalLog) *reputatio
 		log:         log,
 		refusals:    refusals,
 		pol:         p,
-		sources:     map[string]*srcState{},
+		sources:     map[srcKey]*srcState{},
 		bans:        map[banKey]*ban{},
-		pendingHits: map[string]time.Time{},
+		pendingHits: map[srcKey]time.Time{},
 		classScores: map[string]*[numTracks]int{},
 	}
 }
@@ -212,7 +219,7 @@ func (e effects) run() {
 // entries respect MaxTrackedSources; vouching ones do not, because only an
 // authenticated identity or a registration creates them, and those are
 // bounded elsewhere.
-func (r *reputation) entry(key string, addr netip.Addr, scoring bool) *srcState {
+func (r *reputation) entry(key srcKey, addr netip.Addr, scoring bool) *srcState {
 	if st, ok := r.sources[key]; ok {
 		return st
 	}
@@ -225,12 +232,14 @@ func (r *reputation) entry(key string, addr netip.Addr, scoring bool) *srcState 
 }
 
 // evictOne drops a low-scored entry from a sample of the table. It never
-// drops a source that is locked out, registered or vouched for: that would
-// lift a lockout, or take a good source's immunity, on a flood of new
+// drops a source that is locked out, registered, vouched for, or still
+// remembered for an earlier lockout: that would lift a lockout, take a good
+// source's immunity, or reset a scanner's escalation, on a flood of new
 // addresses.
 func (r *reputation) evictOne() bool {
 	now := time.Now()
-	var victim string
+	var victim srcKey
+	found := false
 	best := math.Inf(1)
 	n := 0
 	for key, st := range r.sources {
@@ -241,22 +250,26 @@ func (r *reputation) evictOne() bool {
 			continue
 		}
 		if s := r.levelOf(st, now); s < best {
-			victim, best = key, s
+			victim, best, found = key, s, true
 		}
 	}
-	if victim == "" {
+	if !found {
 		return false
 	}
 	delete(r.sources, victim)
 	return true
 }
 
-func (r *reputation) evictable(key string, st *srcState, now time.Time) bool {
+func (r *reputation) evictable(key srcKey, st *srcState, now time.Time) bool {
 	if st.liveRegs > 0 || r.vouchedLocked(st, now) {
 		return false
 	}
+	mem := r.banMemory()
 	for t := range numTracks {
 		if _, ok := r.bans[banKey{t, key}]; ok {
+			return false
+		}
+		if ts := &st.tracks[t]; ts.strikes > 0 && now.Sub(ts.lastEnd) <= mem {
 			return false
 		}
 	}
@@ -298,12 +311,16 @@ func (r *reputation) vouchedLocked(st *srcState, now time.Time) bool {
 
 // source resolves an endpoint to its class and source key. ok is false for
 // an endpoint that is not scored per source.
-func (r *reputation) source(ep endpoint) (c *compiledClass, key string, ok bool) {
+func (r *reputation) source(ep endpoint) (c *compiledClass, key srcKey, ok bool) {
 	if ep.exempt || ep.noSource || !ep.addr.IsValid() {
-		return nil, "", false
+		return nil, srcKey{}, false
 	}
 	c = r.pol.classify(ep.addr)
-	return c, sourceKey(c, ep.addr), true
+	return c, keyIn(c, ep.addr), true
+}
+
+func keyIn(c *compiledClass, a netip.Addr) srcKey {
+	return srcKey{class: c.name, source: sourceKey(c, a)}
 }
 
 // score adds p against ep.
@@ -386,7 +403,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 			return nil
 		}
 		st.vouchNoted = now
-		return effects{r.vouchedEffect(bk, c.name, ep.addr, st.liveRegs, st.lastVouch, reasons, details, now)}
+		return effects{r.vouchedEffect(bk, ep.addr, st.liveRegs, st.lastVouch, reasons, details, now)}
 	}
 
 	if !ts.lastEnd.IsZero() && now.Sub(ts.lastEnd) > r.banMemory() {
@@ -402,7 +419,6 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	d := banDuration(lk, ts.strikes)
 	b := &ban{
 		key:      bk,
-		class:    c.name,
 		addr:     ep.addr,
 		start:    now,
 		until:    now.Add(d),
@@ -425,6 +441,9 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 func banDuration(lk Lockout, strike int) time.Duration {
 	d := lk.BanTime
 	for i := 1; i < strike && d < lk.MaxBanTime; i++ {
+		if d > lk.MaxBanTime/2 {
+			return lk.MaxBanTime
+		}
 		d *= 2
 	}
 	return min(d, lk.MaxBanTime)
@@ -467,7 +486,7 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 			continue
 		}
 		b.refused++
-		if !b.observed && r.mode() == BanEnforce && (refuse == nil || b.until.After(refuse.until)) {
+		if !b.observed && (refuse == nil || b.until.After(refuse.until)) {
 			refuse = b
 		}
 	}
@@ -478,7 +497,7 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 		What:   "connect",
 		Scope:  scopeLockedOut,
 		Class:  c.name,
-		Source: key,
+		Source: key.source,
 		Limit:  "until " + refuse.until.UTC().Format(time.RFC3339),
 		Track:  refuse.key.track.String(),
 	}
@@ -515,6 +534,9 @@ func (r *reputation) registered(ep endpoint) (release func()) {
 		once.Do(func() {
 			r.mu.Lock()
 			defer r.mu.Unlock()
+			// The key the address has now: a reconfig since may have moved
+			// the source, and its registrations with it.
+			_, key, _ := r.source(ep)
 			st := r.entry(key, ep.addr, false)
 			if st.liveRegs > 0 {
 				st.liveRegs--
@@ -542,43 +564,94 @@ func (r *reputation) pendingCapHit(ep endpoint) {
 
 // setPolicy installs a reconfigured policy. Scores, strikes and lockouts
 // carry over: clearing lockouts on reconfig would let every scanner back in.
-// A lockout lifts at once if its source is now exempt, or now in a class
-// with that track off.
+// Sources and lockouts move to the keys the new classes and prefixes give
+// them, merging where two now share one. A lockout lifts at once if its
+// source is now exempt, or now in a class with that track off, and every
+// lockout follows the new ban mode.
 func (r *reputation) setPolicy(p *policy) {
 	r.mu.Lock()
 	r.pol = p
-	var fx effects
+	mode := r.mode()
 	now := time.Now()
-	for bk, b := range r.bans {
-		cause := ""
-		c := p.classify(b.addr)
-		switch {
-		case r.mode() == BanOff:
-			cause = "mode_off"
-		case b.addr.IsLoopback() && !p.limits.LimitLoopback:
-			cause = "exempt"
-		case !bk.track.settings(&c.lim).Enabled:
-			cause = "track_off"
-		}
-		if cause != "" {
-			delete(r.bans, bk)
-			if now.Before(b.until) {
-				fx = append(fx, r.liftedEffect(b, cause, now))
-			} else {
-				fx = append(fx, r.endEffect(b))
-			}
+
+	sources := make(map[srcKey]*srcState, len(r.sources))
+	for _, st := range r.sources {
+		k := keyIn(p.classify(st.addr), st.addr)
+		if prev, ok := sources[k]; ok {
+			prev.merge(st)
 			continue
 		}
-		// A changed source prefix moves the lockout to the key the source
-		// now has.
-		if nk := (banKey{bk.track, sourceKey(c, b.addr)}); nk != bk {
-			delete(r.bans, bk)
-			b.key, b.class = nk, c.name
-			r.bans[nk] = b
+		sources[k] = st
+	}
+	r.sources = sources
+
+	var fx effects
+	ended := func(b *ban, cause string) {
+		if now.Before(b.until) {
+			fx = append(fx, r.liftedEffect(b, cause, now))
+		} else {
+			fx = append(fx, r.endEffect(b))
 		}
 	}
+	bans := make(map[banKey]*ban, len(r.bans))
+	for _, b := range r.bans {
+		c := p.classify(b.addr)
+		switch {
+		case mode == BanOff:
+			ended(b, "mode_off")
+			continue
+		case b.addr.IsLoopback() && !p.limits.LimitLoopback:
+			ended(b, "exempt")
+			continue
+		case !b.key.track.settings(&c.lim).Enabled:
+			ended(b, "track_off")
+			continue
+		}
+		b.observed = mode != BanEnforce
+		nk := banKey{b.key.track, keyIn(c, b.addr)}
+		prev, collides := bans[nk]
+		if !collides {
+			bans[nk] = b
+			continue
+		}
+		// Two lockouts now on one source: the longer stands, at the higher
+		// strike, and the other is recorded as lifted under the key it had.
+		keep, drop := prev, b
+		if b.until.After(prev.until) {
+			keep, drop = b, prev
+		}
+		keep.strike = max(keep.strike, drop.strike)
+		bans[nk] = keep
+		ended(drop, "rekeyed")
+	}
+	for k, b := range bans {
+		b.key = k
+	}
+	r.bans = bans
 	r.mu.Unlock()
 	fx.run()
+}
+
+// merge folds o, a source that now shares st's key, into st.
+func (st *srcState) merge(o *srcState) {
+	st.liveRegs += o.liveRegs
+	st.lastVouch = later(st.lastVouch, o.lastVouch)
+	st.vouchNoted = later(st.vouchNoted, o.vouchNoted)
+	for t := range numTracks {
+		a, b := &st.tracks[t], &o.tracks[t]
+		a.strikes = max(a.strikes, b.strikes)
+		a.lastEnd = later(a.lastEnd, b.lastEnd)
+		if b.level > a.level {
+			a.level, a.at, a.reasons, a.details = b.level, b.at, b.reasons, b.details
+		}
+	}
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // sweep ends expired lockouts, forgets sources with nothing left to
@@ -680,7 +753,7 @@ func outcome(observed bool) string {
 
 func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func() {
 	j, log := r.journal, r.log
-	src, class, addr, t := b.key.source, b.class, b.addr, b.key.track
+	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
 	return func() {
@@ -719,7 +792,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 
 func (r *reputation) endEffect(b *ban) func() {
 	j, log := r.journal, r.log
-	src, class, addr, t := b.key.source, b.class, b.addr, b.key.track
+	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed, refused := b.start, b.until, b.strike, b.observed, b.refused
 	return func() {
 		if log != nil {
@@ -751,7 +824,7 @@ const liftedActor = "daemon"
 
 func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 	j, log := r.journal, r.log
-	src, class, addr, t := b.key.source, b.class, b.addr, b.key.track
+	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	strike, observed, refused := b.strike, b.observed, b.refused
 	return func() {
 		if log != nil {
@@ -778,13 +851,14 @@ func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 	}
 }
 
-func (r *reputation) vouchedEffect(bk banKey, class string, addr netip.Addr, regs int, lastVouch time.Time,
+func (r *reputation) vouchedEffect(bk banKey, addr netip.Addr, regs int, lastVouch time.Time,
 	reasons, details map[string]int, now time.Time) func() {
 	j, log := r.journal, r.log
+	class := bk.src.class
 	return func() {
 		summary := scoreSummary(bk.track, reasons, details)
 		if log != nil {
-			log.Warn("source would be locked out, but is vouched for", "source", bk.source, "class", class,
+			log.Warn("source would be locked out, but is vouched for", "source", bk.src.source, "class", class,
 				"track", bk.track.String(), "registrations", regs, "last_vouch", lastVouch.UTC().Format(time.RFC3339),
 				"score", summary)
 		}
@@ -795,7 +869,7 @@ func (r *reputation) vouchedEffect(bk banKey, class string, addr netip.Addr, reg
 		e.Time = now
 		e.Outcome = "vouched"
 		e.Reason = bk.track.String()
-		e.Subject = bk.source
+		e.Subject = bk.src.source
 		e.Peer = addr.String()
 		e.Details = map[string]any{
 			"Class":         class,

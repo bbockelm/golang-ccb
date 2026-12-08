@@ -155,7 +155,7 @@ func (b *bubbleBroker) reasons(ip string, t track) map[string]int {
 	r := b.srv.limits.rep
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := r.sources[ip]
+	st := r.sources[srcKey{defaultClassName, ip}]
 	if st == nil {
 		return nil
 	}
@@ -170,7 +170,7 @@ func (b *bubbleBroker) level(ip string, t track) float64 {
 	r := b.srv.limits.rep
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if st := r.sources[ip]; st != nil {
+	if st := r.sources[srcKey{defaultClassName, ip}]; st != nil {
 		return st.tracks[t].level
 	}
 	return 0
@@ -180,7 +180,7 @@ func (b *bubbleBroker) details(ip string, t track) map[string]int {
 	r := b.srv.limits.rep
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := r.sources[ip]
+	st := r.sources[srcKey{defaultClassName, ip}]
 	if st == nil {
 		return nil
 	}
