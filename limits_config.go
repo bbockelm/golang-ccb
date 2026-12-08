@@ -57,6 +57,44 @@ var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_TARGET_MAX_PENDING_REQUESTS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.TargetMaxPendingRequests }},
 	{"CCB_LIMIT_SOURCE_PREFIX_V4", 0, 32, func(c *ClassLimits) *int { return &c.SourcePrefixV4 }},
 	{"CCB_LIMIT_SOURCE_PREFIX_V6", 0, 128, func(c *ClassLimits) *int { return &c.SourcePrefixV6 }},
+	{"CCB_LIMIT_PROBE_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.ProbeLockout.PenaltyBurst }},
+	{"CCB_LIMIT_AUTH_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.AuthLockout.PenaltyBurst }},
+	{"CCB_LIMIT_PROBE_WEIGHT_EMPTY", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.EmptyConnectionWeight }},
+}
+
+// durationKnob is a number of seconds. positive refuses 0.
+type durationKnob struct {
+	name     string
+	positive bool
+	field    func(*ClassLimits) *time.Duration
+}
+
+var classDurationKnobs = []durationKnob{
+	{"CCB_LIMIT_PROBE_PENALTY_DECAY", true, func(c *ClassLimits) *time.Duration { return &c.ProbeLockout.PenaltyDecay }},
+	{"CCB_LIMIT_PROBE_BAN_TIME", true, func(c *ClassLimits) *time.Duration { return &c.ProbeLockout.BanTime }},
+	{"CCB_LIMIT_PROBE_MAX_BAN_TIME", true, func(c *ClassLimits) *time.Duration { return &c.ProbeLockout.MaxBanTime }},
+	{"CCB_LIMIT_AUTH_PENALTY_DECAY", true, func(c *ClassLimits) *time.Duration { return &c.AuthLockout.PenaltyDecay }},
+	{"CCB_LIMIT_AUTH_BAN_TIME", true, func(c *ClassLimits) *time.Duration { return &c.AuthLockout.BanTime }},
+	{"CCB_LIMIT_AUTH_MAX_BAN_TIME", true, func(c *ClassLimits) *time.Duration { return &c.AuthLockout.MaxBanTime }},
+	{"CCB_LIMIT_VOUCH_TIME", false, func(c *ClassLimits) *time.Duration { return &c.VouchTime }},
+}
+
+type boolKnob struct {
+	name  string
+	field func(*ClassLimits) *bool
+}
+
+var classBoolKnobs = []boolKnob{
+	{"CCB_LIMIT_PROBE_BAN", func(c *ClassLimits) *bool { return &c.ProbeLockout.Enabled }},
+	{"CCB_LIMIT_AUTH_BAN", func(c *ClassLimits) *bool { return &c.AuthLockout.Enabled }},
+}
+
+// reservedClassNames would make knob names ambiguous or are taken: DEFAULT
+// is the class of every source in no other, and the lockout tracks' names
+// begin knobs of their own (a class called PROBE would read
+// CCB_LIMIT_PROBE_BAN_TIME as its own BAN_TIME).
+var reservedClassNames = map[string]bool{
+	defaultClassName: true, "PROBE": true, "AUTH": true, "BAN": true, "VOUCH": true,
 }
 
 // knobClassNetworks names the networks a class covers. It exists only in its
@@ -82,6 +120,9 @@ const (
 	knobProxyConnTotalB   = "CCB_LIMIT_PROXY_CONNECT_TOTAL_BURST"
 	knobBandwidthTotal    = "CCB_LIMIT_BANDWIDTH_TOTAL_RATE"
 	knobBandwidthTotalB   = "CCB_LIMIT_BANDWIDTH_TOTAL_BURST"
+	knobBanMode           = "CCB_LIMIT_BAN_MODE"
+	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
+	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 )
 
 // MaxSplicesTotalKnob names the knob for Total.MaxSplices, for a daemon that
@@ -118,11 +159,26 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 	}
 
 	if v, ok := lookup(knobMaxWait); ok {
-		secs, err := strconv.ParseFloat(v, 64)
-		if err != nil || secs < 0 || math.IsInf(secs, 0) || math.IsNaN(secs) {
-			return Limits{}, fmt.Errorf("%s: want a number of seconds, not %q", knobMaxWait, v)
+		d, err := parseSeconds(v, false)
+		if err != nil {
+			return Limits{}, fmt.Errorf("%s: %w", knobMaxWait, err)
 		}
-		l.MaxWait = time.Duration(secs * float64(time.Second))
+		l.MaxWait = d
+	}
+	if v, ok := lookup(knobBanMode); ok {
+		switch m := BanMode(strings.ToLower(v)); m {
+		case BanOff, BanObserve, BanEnforce:
+			l.BanMode = m
+		default:
+			return Limits{}, fmt.Errorf("%s: want enforce, observe or off, not %q", knobBanMode, v)
+		}
+	}
+	if v, ok := lookup(knobBanMemory); ok {
+		d, err := parseSeconds(v, true)
+		if err != nil {
+			return Limits{}, fmt.Errorf("%s: %w", knobBanMemory, err)
+		}
+		l.BanMemory = d
 	}
 	if v, ok := lookup(knobLoopback); ok {
 		on, err := parseBool(v)
@@ -136,6 +192,7 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		dst  *int
 	}{
 		{knobMaxTracked, &l.MaxTrackedSources},
+		{knobMaxBanned, &l.MaxBannedSources},
 		{knobMaxRegistrations, &l.Total.MaxRegistrations},
 		{knobMaxSplicesTotal, &l.Total.MaxSplices},
 	} {
@@ -215,6 +272,24 @@ func applyClassKnobs(lookup func(string) (string, bool), dst *ClassLimits, class
 			*k.field(dst) = n
 		}
 	}
+	for _, k := range classDurationKnobs {
+		if v, ok := lookup(name(k.name)); ok {
+			d, err := parseSeconds(v, k.positive)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name(k.name), err)
+			}
+			*k.field(dst) = d
+		}
+	}
+	for _, k := range classBoolKnobs {
+		if v, ok := lookup(name(k.name)); ok {
+			b, err := parseBool(v)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name(k.name), err)
+			}
+			*k.field(dst) = b
+		}
+	}
 	return nil
 }
 
@@ -257,7 +332,7 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB}
+		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")
@@ -272,7 +347,7 @@ func checkClassNames(names []string) error {
 			return fmt.Errorf("%s: class %s is listed twice", knobClasses, n)
 		}
 		seen[up] = true
-		if up == defaultClassName {
+		if reservedClassNames[up] {
 			return fmt.Errorf("%s: class name %s is reserved", knobClasses, n)
 		}
 		who := "class " + n
@@ -292,6 +367,12 @@ func classKnobNames() []string {
 		out = append(out, k.rate, k.burst)
 	}
 	for _, k := range classIntKnobs {
+		out = append(out, k.name)
+	}
+	for _, k := range classDurationKnobs {
+		out = append(out, k.name)
+	}
+	for _, k := range classBoolKnobs {
 		out = append(out, k.name)
 	}
 	return out
@@ -382,6 +463,19 @@ func parseSize(v string) (float64, error) {
 		return 0, fmt.Errorf("want a byte count such as 500K or 10M, not %q", v)
 	}
 	return n * mult, nil
+}
+
+// parseSeconds reads a non-negative number of seconds; positive also refuses 0.
+func parseSeconds(v string, positive bool) (time.Duration, error) {
+	secs, err := strconv.ParseFloat(v, 64)
+	if err != nil || secs < 0 || (positive && secs == 0) || math.IsInf(secs, 0) || math.IsNaN(secs) ||
+		secs > float64(math.MaxInt64/int64(time.Second)) {
+		if positive {
+			return 0, fmt.Errorf("want a positive number of seconds, not %q", v)
+		}
+		return 0, fmt.Errorf("want a number of seconds, not %q", v)
+	}
+	return time.Duration(secs * float64(time.Second)), nil
 }
 
 func parseCount(v string, lo, hi int) (int, error) {

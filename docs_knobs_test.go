@@ -50,6 +50,9 @@ var notAKnob = map[string]bool{
 	"CCB_ARGS":  true,
 	"CCB_DEBUG": true,
 	"CCB_LOG":   true,
+	// <SUBSYS>_AUDIT_LOG: golang-htcondor's daemon package reads it and opens
+	// the audit journal.
+	"CCB_AUDIT_LOG": true,
 	// CEDAR command names, not configuration.
 	"CCB_PROXY_CONNECT":   true,
 	"CCB_REVERSE_CONNECT": true,

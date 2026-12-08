@@ -23,10 +23,12 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
+	cedaraudit "github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/cedar/stream"
+	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 )
@@ -262,6 +264,11 @@ type Config struct {
 	// replaces it while the server runs.
 	Limits Limits
 
+	// LockoutJournal, if set, records each source lockout (app.ccb.lockout.*
+	// application events). A daemon passes its audit journal; a nil
+	// *audit.Journal records nothing.
+	LockoutJournal audit.AppRecorder
+
 	// Tracing, if set, is called at the broker's span points (see trace.go).
 	// Nil traces nothing. Its Command hook is installed on the command server
 	// New creates; a host calling RegisterOn installs its own.
@@ -362,6 +369,9 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+	// setLimits serializes SetLimits, so the policy and the per-target
+	// limits derived from it always come from the same reconfig.
+	setLimits sync.Mutex
 
 	// Inbound tunneling (Config.Upstream). tunnelContact is this inside CCB's own
 	// contact via the upstream ("<outside>#<id>"), used as the broker prefix when
@@ -467,6 +477,9 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.LockoutJournal != nil {
+		lim.rep.setJournal(cfg.LockoutJournal)
+	}
 	s := &Server{
 		limits:           lim,
 		cfg:              cfg,
@@ -538,6 +551,7 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
+	lim.rep.setSaturated(pendingSaturated(s.srv))
 	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}
@@ -558,7 +572,8 @@ func New(cfg Config) (*Server, error) {
 // Authorizer, to authorize per command. CCB_REGISTER accepts DAEMON or any
 // ADVERTISE_* level (matching the C++ ccb_server); CCB_REQUEST needs READ.
 // CCB_REVERSE_CONNECT is raw (no security handshake), so it is registered with
-// HandleRaw regardless of the host server's policy.
+// HandleRaw regardless of the host server's policy. For source lockouts on
+// the host's socket, install AdmitConnection and AuditHook there too.
 func (s *Server) RegisterOn(cs *cedarserver.Server) {
 	cs.Handle(ccb.CommandRegister, s.handleRegister,
 		"DAEMON", "ADVERTISE_STARTD", "ADVERTISE_SCHEDD", "ADVERTISE_MASTER")
@@ -602,6 +617,15 @@ func (s *Server) StartBackground(ctx context.Context) {
 }
 
 func (s *Server) startBackground(ctx context.Context) {
+	// Lockout scoring reads the command server's audit events. It goes in
+	// front of whatever hook is there already (a daemon's audit journal), so
+	// what the journal keeps or drops does not change what is scored, and it
+	// is installed before anything is served.
+	next := s.srv.Audit
+	if next == nil && s.srv.SecurityConfig != nil {
+		next = s.srv.SecurityConfig.Audit
+	}
+	s.srv.Audit = s.AuditHook(next)
 	go s.limits.run(ctx, time.Minute)
 	if s.cfg.ReconnectStore != nil {
 		go s.sweepLoop(ctx)
@@ -849,6 +873,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		return fmt.Errorf("register: reply: %w", err)
 	}
 	rt.end(TraceOK)
+	// A source holding a registration is never locked out: it is vouched for
+	// while the registration lives and for a while after.
+	defer s.limits.rep.registered(ep)()
 	// The command is answered; the registration it opened lives for days, and
 	// a span is exported only when it ends.
 	c.FinishTrace()
@@ -1007,6 +1034,22 @@ func (s *Server) AdmitConnection(conn net.Conn) (func(), error) {
 	return s.limits.admitConn(conn)
 }
 
+// AuditHook returns a cedar audit hook that scores each event for source
+// lockouts and then passes it to next (which may be nil). StartBackground
+// installs it on the server's own command server; a host serving the CCB
+// commands on its own server (RegisterOn) installs it there, along with
+// AdmitConnection, to have lockouts on its socket. Whether the broker is
+// saturated, which excuses handshakes cut off part-way, is judged by the
+// pending connections of the server's own command server, not the host's.
+func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
+	return func(ctx context.Context, e cedaraudit.Event) {
+		s.limits.rep.observe(ctx, s.limits, e)
+		if next != nil {
+			next(ctx, e)
+		}
+	}
+}
+
 // SetLimits replaces the rate-limit policy while the server runs, as a
 // reconfig does. Rate buckets restart full; what sources hold (registrations,
 // relayed connections) stays counted, so a lowered cap applies to new work at
@@ -1016,6 +1059,8 @@ func (s *Server) SetLimits(l Limits) error {
 	if err != nil {
 		return err
 	}
+	s.setLimits.Lock()
+	defer s.setLimits.Unlock()
 	s.limits.setPolicy(p)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))

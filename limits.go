@@ -95,7 +95,68 @@ type ClassLimits struct {
 	// usually belongs to one host or one site, and an address-per-connection
 	// client would otherwise get a fresh bucket every time.
 	SourcePrefixV4, SourcePrefixV6 int
+
+	// ProbeLockout scores connections that never spoke CEDAR (scanners,
+	// banner grabbers, silent holders); AuthLockout scores CEDAR peers that
+	// failed security. A source whose score on either reaches its
+	// PenaltyBurst is refused at accept for a while. See Limits.BanMode.
+	ProbeLockout, AuthLockout Lockout
+
+	// EmptyConnectionWeight is the probe score of a connection closed before
+	// it sent a byte. Load-balancer and Kubernetes TCP health checks do
+	// exactly that, every few seconds, so the default is 0.
+	EmptyConnectionWeight int
+
+	// VouchTime is how long a source stays immune to lockout after its last
+	// registration ends or its last authenticated command. A source holding
+	// a registration is always immune. 0 turns vouching off.
+	VouchTime time.Duration
 }
+
+// Lockout is one lockout track's settings for a class. The zero value
+// scores nothing.
+type Lockout struct {
+	Enabled bool
+	// PenaltyBurst is the score at which a source is locked out. The score
+	// drains by one every PenaltyDecay, so a source is locked out when it
+	// fails faster than that rate for long enough to fill the burst.
+	PenaltyBurst int
+	PenaltyDecay time.Duration
+	// BanTime is how long a source's first lockout lasts. Each later one
+	// doubles, up to MaxBanTime, until Limits.BanMemory passes without one.
+	BanTime, MaxBanTime time.Duration
+}
+
+// BanMode is what the broker does with a source whose score reaches its
+// threshold.
+type BanMode string
+
+const (
+	// BanOff scores nothing.
+	BanOff BanMode = "off"
+	// BanObserve scores, logs and journals lockouts, and refuses nothing.
+	BanObserve BanMode = "observe"
+	// BanEnforce refuses a locked-out source's connections at accept.
+	BanEnforce BanMode = "enforce"
+)
+
+// DefaultProbeLockout and DefaultAuthLockout are the tracks' defaults. A
+// probe is strong evidence, since nothing HTCondor ships behaves like one, so
+// its lockouts are long. A failed handshake is nearly always a
+// misconfiguration a site fixes in minutes, so its lockouts are short.
+var (
+	DefaultProbeLockout = Lockout{Enabled: true, PenaltyBurst: 20, PenaltyDecay: time.Minute,
+		BanTime: 10 * time.Minute, MaxBanTime: 24 * time.Hour}
+	DefaultAuthLockout = Lockout{Enabled: true, PenaltyBurst: 60, PenaltyDecay: 10 * time.Second,
+		BanTime: time.Minute, MaxBanTime: 15 * time.Minute}
+)
+
+// Defaults for the broker-wide lockout settings.
+const (
+	DefaultBanMemory        = 24 * time.Hour
+	DefaultMaxBannedSources = 100000
+	DefaultVouchTime        = time.Hour
+)
 
 // NetworkClass is a named set of networks that gets its own limits.
 type NetworkClass struct {
@@ -136,8 +197,20 @@ type Limits struct {
 
 	// MaxTrackedSources bounds the per-source buckets kept for each limit.
 	// Beyond it, new sources share one overflow bucket per class, which only
-	// ever limits them harder. 0 means DefaultMaxTrackedSources.
+	// ever limits them harder. 0 means DefaultMaxTrackedSources. It also
+	// bounds the sources scored for lockouts; a source beyond it is not
+	// scored, and so never locked out.
 	MaxTrackedSources int
+
+	// BanMode is what happens to a source whose lockout score reaches its
+	// threshold. "" is BanOff.
+	BanMode BanMode
+	// BanMemory is how long a source's lockout count is remembered after its
+	// last lockout ends. 0 means DefaultBanMemory.
+	BanMemory time.Duration
+	// MaxBannedSources caps the lockouts held at once. Past it a new lockout
+	// is logged and not enforced. 0 means DefaultMaxBannedSources.
+	MaxBannedSources int
 }
 
 // DefaultMaxTrackedSources is Limits.MaxTrackedSources's default.
@@ -164,8 +237,12 @@ func DefaultLimits() Limits {
 			TargetRequest:            Rate{PerSecond: 20, Burst: 200},
 			TargetMaxPendingRequests: 100,
 			TargetMessage:            Rate{PerSecond: 50, Burst: 500},
+			ProbeLockout:             DefaultProbeLockout,
+			AuthLockout:              DefaultAuthLockout,
+			VouchTime:                DefaultVouchTime,
 		},
 		MaxWait: 5 * time.Second,
+		BanMode: BanObserve,
 	}
 }
 
@@ -204,8 +281,14 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
-	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.MaxWait < 0 || l.MaxTrackedSources < 0 {
+	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
+		l.BanMemory < 0 || l.MaxBannedSources < 0 {
 		return fmt.Errorf("ccbserver: limits must not be negative")
+	}
+	switch l.BanMode {
+	case "", BanOff, BanObserve, BanEnforce:
+	default:
+		return fmt.Errorf("ccbserver: ban mode %q is not enforce, observe or off", l.BanMode)
 	}
 	return nil
 }
@@ -227,6 +310,30 @@ func (c *ClassLimits) validate(class string) error {
 	}
 	if c.SourcePrefixV6 < 0 || c.SourcePrefixV6 > 128 {
 		return fmt.Errorf("ccbserver: class %s: IPv6 source prefix %d is not 0-128", class, c.SourcePrefixV6)
+	}
+	if c.EmptyConnectionWeight < 0 || c.VouchTime < 0 {
+		return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
+	}
+	for _, t := range []struct {
+		name string
+		l    Lockout
+	}{{"probe", c.ProbeLockout}, {"auth", c.AuthLockout}} {
+		if err := t.l.validate(class, t.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l Lockout) validate(class, track string) error {
+	if !l.Enabled {
+		return nil
+	}
+	if l.PenaltyBurst <= 0 || l.PenaltyDecay <= 0 || l.BanTime <= 0 {
+		return fmt.Errorf("ccbserver: class %s: the %s lockout's burst, decay and ban time must be positive", class, track)
+	}
+	if l.MaxBanTime < l.BanTime {
+		return fmt.Errorf("ccbserver: class %s: the %s lockout's maximum ban time is shorter than its ban time", class, track)
 	}
 	return nil
 }
@@ -272,7 +379,27 @@ func (l *Limits) Describe() []string {
 		rateText("request", t.Request, false), rateText("proxy_connect", t.ProxyConnect, false),
 		capText("registrations", t.MaxRegistrations), capText("splices", t.MaxSplices),
 		rateText("bandwidth", t.Bandwidth, true)))
+	mode := l.BanMode
+	if mode == "" {
+		mode = BanOff
+	}
+	lines = append(lines, fmt.Sprintf("lockouts: mode=%s memory=%s max_banned=%d",
+		mode, orDefault(l.BanMemory, DefaultBanMemory), orDefaultInt(l.MaxBannedSources, DefaultMaxBannedSources)))
 	return lines
+}
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d <= 0 {
+		return def
+	}
+	return d
+}
+
+func orDefaultInt(n, def int) int {
+	if n <= 0 {
+		return def
+	}
+	return n
 }
 
 func (c *ClassLimits) describe() string {
@@ -289,7 +416,30 @@ func (c *ClassLimits) describe() string {
 		rateText("bandwidth/splice", c.BandwidthSplice, true),
 		rateText("target_request", c.TargetRequest, false), capText("target_pending", c.TargetMaxPendingRequests),
 		rateText("target_message", c.TargetMessage, false),
-		fmt.Sprintf("source=/%d,/%d", v4, v6))
+		fmt.Sprintf("source=/%d,/%d", v4, v6),
+		lockoutText("probe_ban", c.ProbeLockout), lockoutText("auth_ban", c.AuthLockout),
+		emptyWeightText(c), vouchText(c))
+}
+
+func lockoutText(name string, l Lockout) string {
+	if !l.Enabled {
+		return ""
+	}
+	return fmt.Sprintf("%s=%d per %s, %s..%s", name, l.PenaltyBurst, l.PenaltyDecay, l.BanTime, l.MaxBanTime)
+}
+
+func emptyWeightText(c *ClassLimits) string {
+	if c.EmptyConnectionWeight == 0 {
+		return ""
+	}
+	return fmt.Sprintf("probe_weight_empty=%d", c.EmptyConnectionWeight)
+}
+
+func vouchText(c *ClassLimits) string {
+	if !c.ProbeLockout.Enabled && !c.AuthLockout.Enabled {
+		return ""
+	}
+	return fmt.Sprintf("vouch=%s", c.VouchTime)
 }
 
 func rateText(name string, r Rate, bytes bool) string {

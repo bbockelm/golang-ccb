@@ -272,6 +272,12 @@ host does not reach. Networks such as offsite clients can be given their own
 limits. See [docs/RATE_LIMITS.md](docs/RATE_LIMITS.md); `CCB_LIMIT_ENABLE =
 false` turns them off.
 
+Sources that keep failing (port scanners, banner grabbers, daemons with a
+rejected credential) can be locked out for a while, longer each time. This
+runs in observe mode by default, logging and journaling what it would lock
+out; `CCB_LIMIT_BAN_MODE = enforce` turns it on. See
+[Source lockouts](docs/RATE_LIMITS.md#source-lockouts).
+
 ### Authorization
 
 The broker uses the pool's own authorization levels, as the collector's CCB

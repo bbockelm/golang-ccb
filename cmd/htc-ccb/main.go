@@ -441,6 +441,11 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 		return nil, nil, fmt.Errorf("rate limits: %w", err)
 	}
 	cfg.Limits = limits
+	// Source lockouts are recorded in the audit journal (CCB_AUDIT_LOG), the
+	// interface a site's fail2ban or firewall automation reads.
+	if j := d.Audit(); j != nil {
+		cfg.LockoutJournal = j
+	}
 	srv, err := ccbserver.New(cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating CCB server: %w", err)
@@ -459,6 +464,8 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 // every listener until d shuts down, logging each command the policy refuses.
 // When the daemon keeps an audit journal (CCB_AUDIT_LOG), the server's
 // security events are recorded in it and it is served over AUDIT_READ.
+// StartBackground puts source-lockout scoring in front of the hook az.Serve
+// installs, so it sees every event whether or not there is a journal.
 //
 // A tunneling broker verifies its carrier BEFORE serving, because
 // ServeListeners reports the daemon ready to condor_master (DC_SET_READY) as

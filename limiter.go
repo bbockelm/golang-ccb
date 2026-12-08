@@ -2,6 +2,7 @@ package ccbserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -65,9 +66,16 @@ type LimitError struct {
 	Class  string
 	Source string
 	Limit  string // the limit, rendered
+	// Track is the lockout track ("probe" or "auth") for a connection
+	// refused because its source is locked out (Scope "locked-out").
+	Track string
 }
 
 func (e *LimitError) Error() string {
+	if e.Scope == scopeLockedOut {
+		return fmt.Sprintf("locked out: %s from %s (class %s) refused %s after repeated %s failures",
+			e.What, e.Source, e.Class, e.Limit, e.Track)
+	}
 	from := ""
 	if e.Source != "" {
 		from = " from " + e.Source
@@ -176,6 +184,11 @@ type countKey struct {
 type limiter struct {
 	log *slog.Logger
 
+	// reconfig makes installing a policy in the limiter and in reputation
+	// one step, so two concurrent reconfigs cannot leave each with a
+	// different one.
+	reconfig sync.Mutex
+
 	mu      sync.Mutex
 	pol     *policy
 	buckets map[bucketKey]*bucket
@@ -188,6 +201,9 @@ type limiter struct {
 	trusted sync.Map // net.Conn -> struct{}
 
 	refusals refusalLog
+
+	// rep scores sources by outcome and locks out the ones that keep failing.
+	rep *reputation
 }
 
 func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
@@ -203,6 +219,7 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		counts:  map[countKey]int{},
 	}
 	lm.refusals.log = log
+	lm.rep = newReputation(p, log, &lm.refusals)
 	return lm, nil
 }
 
@@ -210,11 +227,14 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 // held (registrations, splices, pending connections) carry over, so a cap
 // lowered by a reconfig applies to what already exists.
 func (l *limiter) setPolicy(p *policy) {
+	l.reconfig.Lock()
+	defer l.reconfig.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.pol = p
 	l.buckets = map[bucketKey]*bucket{}
 	l.tracked = map[limitKind]int{}
+	l.mu.Unlock()
+	l.rep.setPolicy(p)
 }
 
 func (l *limiter) policy() *policy {
@@ -552,15 +572,23 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 	}, nil
 }
 
-// admitConn is the cedar server's AdmitConnection: it bounds how often a
-// source may connect and how many of its connections may be mid-handshake.
+// admitConn is the cedar server's AdmitConnection: it refuses a locked-out
+// source, and bounds how often a source may connect and how many of its
+// connections may be mid-handshake.
 func (l *limiter) admitConn(conn net.Conn) (func(), error) {
 	ep := l.endpointOf(conn)
 	if ep.exempt {
 		return nil, nil
 	}
+	if err := l.rep.admit(ep); err != nil {
+		return nil, err
+	}
 	release, err := l.acquire(kindPending, ep)
 	if err != nil {
+		var le *LimitError
+		if errors.As(err, &le) && le.Scope == scopeSource.String() {
+			l.rep.pendingCapHit(ep)
+		}
 		return nil, err
 	}
 	if err := l.take(context.Background(), kindConnect, 0, ep); err != nil {
@@ -683,6 +711,7 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 			return
 		case now := <-t.C:
 			l.sweep(now)
+			l.rep.sweep(now)
 			l.refusals.flush()
 		}
 	}
@@ -710,7 +739,7 @@ func (r *refusalLog) note(e *LimitError) {
 	if r.log == nil {
 		return
 	}
-	key := e.What + "|" + e.Scope + "|" + e.Class
+	key := e.What + "|" + e.Scope + "|" + e.Class + "|" + e.Track
 	r.mu.Lock()
 	if r.agg == nil {
 		r.agg = map[string]*refusalAgg{}
@@ -726,7 +755,7 @@ func (r *refusalLog) note(e *LimitError) {
 	}
 	r.mu.Unlock()
 	if !ok {
-		r.log.Warn("rate limit refusing", "what", e.What, "scope", e.Scope, "class", e.Class,
+		r.log.Warn("rate limit refusing", "what", e.What, "scope", e.Scope, "class", e.Class, "track", e.Track,
 			"source", e.Source, "limit", e.Limit, "note", "further refusals are summarised periodically")
 	}
 }
@@ -757,7 +786,8 @@ func (r *refusalLog) flush() {
 			parts = append(parts, fmt.Sprintf("%s=%d", t.s, t.n))
 		}
 		r.log.Warn("rate limit refusals", "what", a.first.What, "scope", a.first.Scope, "class", a.first.Class,
-			"limit", a.first.Limit, "refused", a.count, "sources", len(a.sources), "top", strings.Join(parts, " "))
+			"track", a.first.Track, "limit", a.first.Limit, "refused", a.count, "sources", len(a.sources),
+			"top", strings.Join(parts, " "))
 	}
 }
 
