@@ -279,8 +279,10 @@ the health checkers' addresses in a class with
 Lockouts use the rate limits' classes and source prefixes. Every lockout knob
 except `CCB_LIMIT_BAN_MODE`, `CCB_LIMIT_BAN_MEMORY` and
 `CCB_LIMIT_MAX_BANNED_SOURCES` can be set per class, and a class takes the
-default class's value for any it does not set. There are no class-wide or
-broker-wide lockouts.
+default class's value for any it does not set. A source is scored and locked
+out within its own class, so an address in a class with a track off is never
+refused because a neighbour in another class shares its prefix. There are no
+class-wide or broker-wide lockouts.
 
 ```
 CCB_LIMIT_BAN_MODE = enforce
@@ -291,9 +293,12 @@ CCB_LIMIT_CAMPUS_NETWORKS = 10.0.0.0/8
 CCB_LIMIT_CAMPUS_AUTH_BAN = false
 ```
 
-A reconfig keeps scores, lockout counts and lockouts. A lockout lifts at once
+A reconfig keeps scores, lockout counts and lockouts, moving them to the
+source a changed class or prefix now puts them in. A lockout lifts at once
 if its source is now exempt or in a class with that track off: to unlock a
-source, put it in such a class and run `condor_reconfig`.
+source, put it in such a class and run `condor_reconfig`. A change of
+`CCB_LIMIT_BAN_MODE` applies to lockouts already in force: switching to
+`enforce` starts refusing them at once, and `off` lifts them all.
 
 When more sources are being scored than `CCB_LIMIT_MAX_TRACKED_SOURCES`, a
 new source is not scored and so never locked out; it is counted in the log.
@@ -325,8 +330,8 @@ chain.
 | `Type` | When | Fields |
 |---|---|---|
 | `app.ccb.lockout.start` | A lockout starts. | `Subject`: the source (an address or prefix). `Peer`: the address that earned it. `Reason`: `probe` or `auth`. `Outcome`: `enforced`, or `observed` in observe mode. `Details`: `Class`, `Duration` and `Until` (seconds), `Strike`, `Mode`, `Reasons` (count per reason, e.g. `auth_failed`), and `Methods` (auth) or `Fingerprints` (probe: `tls`, `http`, `ssh`, `other`). |
-| `app.ccb.lockout.end` | A lockout ends. | As above, with `Details.Refused`: the connections it refused, or would have refused in observe mode. |
-| `app.ccb.lockout.lifted` | A reconfig lifted a lockout. | `Actor`: `daemon`. `Details.Cause`: `exempt`, `track_off` or `mode_off`, and `Refused`. |
+| `app.ccb.lockout.end` | A lockout ends. | As above, with `Details.Refused`: the connections it refused, or would have refused in observe mode. `Outcome` and `Mode` are the mode in force when it ended. |
+| `app.ccb.lockout.lifted` | A reconfig lifted a lockout. | `Actor`: `daemon`. `Details.Cause`: `exempt`, `track_off`, `mode_off`, or `rekeyed` when a widened prefix merged two lockouts and the longer one stands; and `Refused`. |
 | `app.ccb.lockout.vouched` | A vouched source reached its threshold. At most hourly per source. | `Details`: `Class`, `Registrations` (held now), `LastVouch`, `Reasons`. |
 
 A site that wants the kernel to drop locked-out sources can point fail2ban
@@ -352,8 +357,6 @@ at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
 | `CCB_LIMIT_VOUCH_TIME` | class | 3600 | Seconds a registration or an authenticated command vouches for its source after it ends. 0 turns vouching off. |
 | `CCB_LIMIT_BAN_MEMORY` | | 86400 | Seconds a source's lockout count is remembered after its last lockout. |
 | `CCB_LIMIT_MAX_BANNED_SOURCES` | | 100000 | Lockouts held at once. |
-
-`PROBE`, `AUTH`, `BAN` and `VOUCH` cannot be class names.
 
 ## Knob reference
 
@@ -399,10 +402,10 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_LOOPBACK` | | `true` limits loopback sources too. |
 | `CCB_LIMIT_MAX_TRACKED_SOURCES` | | Per-source buckets kept per limit; beyond it, new sources share one bucket per class. Also the most sources scored for lockouts. Default 100000. |
 
-The lockout knobs are listed under [Lockout knobs](#lockout-knobs).
-
 Per-source buckets that have refilled are forgotten every minute, so a
 broker contacted once by many addresses does not keep them all. A reconfig
 refills every bucket. What sources currently hold, such as registrations and
 relays, stays counted, so a lowered cap applies at once to new work without
 touching what already exists.
+
+The lockout knobs are listed under [Lockout knobs](#lockout-knobs).
