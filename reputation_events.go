@@ -9,17 +9,6 @@ import (
 	cedarserver "github.com/htcondor/cedar/server"
 )
 
-// Reasons cedar reports at StageCommand for a connection whose opening
-// command was never read.
-const (
-	reasonNoData   audit.Reason = "no_data"  // closed before sending a byte
-	reasonDeadline audit.Reason = "deadline" // the handshake deadline expired
-)
-
-// reasonKeyMismatch is SessionResumeFailed for a resumed session whose first
-// message did not decrypt with the session's key.
-const reasonKeyMismatch audit.Reason = "key_mismatch"
-
 // Probe-track reasons. The auth track uses cedar's own reason codes, except
 // reasonWentAway.
 const (
@@ -45,6 +34,9 @@ func penaltyFor(e audit.Event) (penalty, bool) {
 	auth := func(weight int) penalty {
 		return penalty{track: trackAuth, reason: string(e.Reason), weight: weight, detail: e.AuthMethod}
 	}
+	wentAway := func() penalty {
+		return penalty{track: trackAuth, reason: reasonWentAway, weight: 1, detail: e.AuthMethod, saturable: true}
+	}
 	switch e.Type {
 	case audit.HandshakeFailed:
 		if e.Stage == audit.StageCommand {
@@ -58,16 +50,18 @@ func penaltyFor(e audit.Event) (penalty, bool) {
 			audit.ReasonNoMethodSelected, audit.ReasonClientGaveUp, audit.ReasonNoCredential,
 			audit.ReasonMethodUnsupported:
 			return auth(1), true
-		case audit.ReasonIO, reasonDeadline:
-			p := auth(1)
-			p.reason, p.saturable = reasonWentAway, true
-			return p, true
+		case audit.ReasonIO, audit.ReasonDeadline:
+			return wentAway(), true
 		}
 	case audit.SessionResumeFailed:
-		// session_not_found is every client's first connection after a
-		// broker restart; it scores nothing.
-		if e.Reason == reasonKeyMismatch {
+		// A handshake that fails while resuming is reported as this instead
+		// of HandshakeFailed. session_not_found is every client's first
+		// connection after a broker restart; it scores nothing.
+		switch e.Reason {
+		case audit.ReasonKeyMismatch:
 			return auth(2), true
+		case audit.ReasonIO, audit.ReasonDeadline:
+			return wentAway(), true
 		}
 	case audit.AuthzDenied:
 		switch e.Reason {
@@ -90,11 +84,11 @@ func penaltyFor(e audit.Event) (penalty, bool) {
 // commandUnread scores a connection whose opening command was never read,
 // by why and by what it sent first.
 func commandUnread(e audit.Event) (penalty, bool) {
-	opening := eventOpening(e)
+	opening := e.Opening
 	switch e.Reason {
-	case reasonNoData:
+	case audit.ReasonNoData:
 		return penalty{track: trackProbe, reason: reasonEmpty, empty: true}, true
-	case reasonDeadline:
+	case audit.ReasonDeadline:
 		if len(opening) == 0 {
 			// CEDAR clients speak first, so silence is never the broker's
 			// doing, saturated or not.
@@ -157,21 +151,23 @@ func realIdentity(user, method string) bool {
 	case "", "CLAIMTOBE", "ANONYMOUS", "NONE":
 		return false
 	}
-	if user == "" || user == cedarserver.UnauthenticatedFQU {
+	if user == "" {
 		return false
 	}
 	name, domain, _ := strings.Cut(user, "@")
 	return !strings.EqualFold(domain, "unmapped") && !strings.EqualFold(name, "anonymous")
 }
 
-// eventEndpoint is the peer an event is about, as the limiter sees it.
-func (l *limiter) eventEndpoint(_ context.Context, e audit.Event) endpoint {
+// eventEndpoint is the peer an event is about, as the limiter sees it. The
+// connection, when cedar supplies it, says what the address cannot: that it
+// arrived over a carrier, or through this broker's own upstream
+// registration.
+func (l *limiter) eventEndpoint(ctx context.Context, e audit.Event) endpoint {
+	if conn, ok := cedarserver.ConnFromContext(ctx); ok {
+		return l.endpointOf(conn)
+	}
 	return l.endpointForString(e.Peer)
 }
-
-// eventOpening is the first bytes the peer sent, for an event at
-// StageCommand.
-func eventOpening(audit.Event) []byte { return nil }
 
 // observe scores e, or records it as vouching for its source.
 func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
@@ -187,5 +183,8 @@ func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
 // pendingSaturated reports the broker as saturated while more than half of
 // srv's pending-connection allowance is in use.
 func pendingSaturated(srv *cedarserver.Server) func() bool {
-	return func() bool { return false }
+	return func() bool {
+		limit := srv.MaxPendingConnections
+		return limit > 0 && srv.Pending() > limit/2
+	}
 }

@@ -129,6 +129,11 @@ func TestPenaltyTable(t *testing.T) {
 	denied := func(r audit.Reason, sid string) audit.Event {
 		return audit.Event{Type: audit.AuthzDenied, Outcome: audit.Denied, Reason: r, SessionID: sid}
 	}
+	opening := func(r audit.Reason, b []byte) audit.Event {
+		e := hf(audit.StageCommand, r)
+		e.Opening = b
+		return e
+	}
 	none := penalty{}
 	for _, tc := range []struct {
 		name string
@@ -146,11 +151,16 @@ func TestPenaltyTable(t *testing.T) {
 		{"no credential", hf(audit.StageAuthenticate, audit.ReasonNoCredential), penalty{track: trackAuth, reason: "no_credential", weight: 1}},
 		{"method unsupported", hf(audit.StageAuthenticate, audit.ReasonMethodUnsupported), penalty{track: trackAuth, reason: "method_unsupported", weight: 1}},
 		{"io mid-handshake", hf(audit.StageAuthenticate, audit.ReasonIO), penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}},
-		{"deadline mid-handshake", hf(audit.StageRequest, reasonDeadline), penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}},
+		{"deadline mid-handshake", hf(audit.StageRequest, audit.ReasonDeadline), penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}},
 		{"canceled mid-handshake", hf(audit.StageAuthenticate, audit.ReasonCanceled), none},
 		{"protocol mid-handshake", hf(audit.StageRequest, audit.ReasonProtocol), none},
-		{"key mismatch on resume", audit.Event{Type: audit.SessionResumeFailed, Reason: reasonKeyMismatch}, penalty{track: trackAuth, reason: "key_mismatch", weight: 2}},
+		{"key mismatch on resume", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonKeyMismatch}, penalty{track: trackAuth, reason: "key_mismatch", weight: 2}},
 		{"session not found", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonSessionNotFound}, none},
+		{"io mid-resume", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonIO}, penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}},
+		{"deadline mid-resume", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonDeadline}, penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}},
+		{"unsupported crypto on resume", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonUnsupportedCrypto}, none},
+		{"key mismatch, not resumed", audit.Event{Type: audit.CommandFailed, Reason: audit.ReasonKeyMismatch}, none},
+		{"deadline on an auth attempt", audit.Event{Type: audit.AuthAttempt, Outcome: audit.Failure, Reason: audit.ReasonDeadline}, none},
 		{"level not granted", denied(audit.ReasonLevelNotGranted, "s1"), penalty{track: trackAuth, reason: "level_not_granted", weight: 2}},
 		{"outside limits", denied(audit.ReasonOutsideLimits, "s1"), penalty{track: trackAuth, reason: "outside_limits", weight: 2}},
 		{"security level", denied(audit.ReasonSecurityLevel, "s1"), penalty{track: trackAuth, reason: "security_level", weight: 1}},
@@ -161,8 +171,16 @@ func TestPenaltyTable(t *testing.T) {
 		{"auth attempt failed", audit.Event{Type: audit.AuthAttempt, Outcome: audit.Failure, Reason: audit.ReasonAuthFailed}, none},
 		{"allowed", audit.Event{Type: audit.AuthzAllowed, Outcome: audit.Success}, none},
 		{"session created", audit.Event{Type: audit.SessionCreated, Outcome: audit.Success}, none},
-		{"closed before a byte", hf(audit.StageCommand, reasonNoData), penalty{track: trackProbe, reason: reasonEmpty, empty: true}},
+		{"closed before a byte", hf(audit.StageCommand, audit.ReasonNoData), penalty{track: trackProbe, reason: reasonEmpty, empty: true}},
 		{"command unread, canceled", hf(audit.StageCommand, audit.ReasonCanceled), none},
+		{"silent to the deadline", opening(audit.ReasonDeadline, nil), penalty{track: trackProbe, reason: reasonSilent, weight: 2}},
+		{"a frame, then stalled", opening(audit.ReasonDeadline, []byte{1, 0, 0, 0, 16}), penalty{track: trackProbe, reason: reasonStalled, weight: 1, saturable: true}},
+		{"a frame, then failed", opening(audit.ReasonIO, []byte{1, 0, 0, 0, 16}), penalty{track: trackProbe, reason: reasonPartial, weight: 1, saturable: true}},
+		{"reset before a byte", opening(audit.ReasonIO, nil), penalty{track: trackProbe, reason: reasonEmpty, empty: true}},
+		{"HTTP", opening(audit.ReasonProtocol, []byte("GET / HT")), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "http"}},
+		{"TLS", opening(audit.ReasonProtocol, []byte{0x16, 0x03, 0x01, 0, 0xf8, 1, 0, 0}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "tls"}},
+		{"SSH", opening(audit.ReasonProtocol, []byte("SSH-2.0-")), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "ssh"}},
+		{"garbage", opening(audit.ReasonProtocol, []byte{0xff, 0xfe, 0, 1}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "other"}},
 	} {
 		got, ok := penaltyFor(tc.e)
 		if ok != (tc.want != none) {
@@ -339,9 +357,11 @@ func TestVouches(t *testing.T) {
 		{"anonymous user", with(func(e *audit.Event) { e.User = "anonymous@pool.example" }), false},
 		{"CLAIMTOBE", with(func(e *audit.Event) { e.AuthMethod = "CLAIMTOBE" }), false},
 		{"ANONYMOUS method", with(func(e *audit.Event) { e.AuthMethod = "ANONYMOUS" }), false},
+		{"NONE method", with(func(e *audit.Event) { e.AuthMethod = "NONE" }), false},
 		{"no method", with(func(e *audit.Event) { e.AuthMethod = "" }), false},
 		{"denied", with(func(e *audit.Event) { e.Type, e.Outcome = audit.AuthzDenied, audit.Denied }), false},
 		{"allowed but failed outcome", with(func(e *audit.Event) { e.Outcome = audit.Failure }), false},
+		{"session created, not a command", with(func(e *audit.Event) { e.Type = audit.SessionCreated }), false},
 	} {
 		if got := vouches(tc.e); got != tc.want {
 			t.Errorf("%s: vouches = %v, want %v", tc.name, got, tc.want)
