@@ -848,11 +848,11 @@ func TestLockoutKnobs(t *testing.T) {
 	}
 }
 
-// TestDefaultIsObserve: lockouts start in observe mode.
-func TestDefaultIsObserve(t *testing.T) {
+// TestDefaultIsEnforce: lockouts are enforced unless configured otherwise.
+func TestDefaultIsEnforce(t *testing.T) {
 	l, err := LimitsFromConfig(mapConfig(nil))
-	if err != nil || l.BanMode != BanObserve {
-		t.Errorf("default ban mode %q (%v), want observe", l.BanMode, err)
+	if err != nil || l.BanMode != BanEnforce {
+		t.Errorf("default ban mode %q (%v), want enforce", l.BanMode, err)
 	}
 }
 

@@ -242,7 +242,7 @@ func DefaultLimits() Limits {
 			VouchTime:                DefaultVouchTime,
 		},
 		MaxWait: 5 * time.Second,
-		BanMode: BanObserve,
+		BanMode: BanEnforce,
 	}
 }
 
