@@ -273,9 +273,9 @@ limits. See [docs/RATE_LIMITS.md](docs/RATE_LIMITS.md); `CCB_LIMIT_ENABLE =
 false` turns them off.
 
 Sources that keep failing (port scanners, banner grabbers, daemons with a
-rejected credential) can be locked out for a while, longer each time. This
-runs in observe mode by default, logging and journaling what it would lock
-out; `CCB_LIMIT_BAN_MODE = enforce` turns it on. See
+rejected credential) are locked out for a while, longer each time.
+`CCB_LIMIT_BAN_MODE = observe` only logs and journals what would be locked
+out. See
 [Source lockouts](docs/RATE_LIMITS.md#source-lockouts).
 
 ### Authorization

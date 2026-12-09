@@ -176,9 +176,9 @@ top of them, htc-ccb scores each source by what it does wrong and, once the
 score is high enough, refuses that source's connections for a while, longer
 each time it comes back.
 
-Lockouts are in **observe** mode by default: the broker scores, logs and
-journals what it would lock out, and refuses nothing. Read the "would be
-locked out" lines for a while, then set `CCB_LIMIT_BAN_MODE = enforce`.
+Lockouts are enforced by default. `CCB_LIMIT_BAN_MODE = observe` makes the
+broker score, log and journal what it would lock out while refusing nothing;
+`off` turns lockouts off.
 
 ### What is scored
 
@@ -342,7 +342,7 @@ at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
 
 | Knob | Scope | Default | Meaning |
 |---|---|---|---|
-| `CCB_LIMIT_BAN_MODE` | | `observe` | `enforce`, `observe` or `off`. |
+| `CCB_LIMIT_BAN_MODE` | | `enforce` | `enforce`, `observe` or `off`. |
 | `CCB_LIMIT_PROBE_BAN` | class | `true` | `false` turns the probe track off. |
 | `CCB_LIMIT_AUTH_BAN` | class | `true` | `false` turns the auth track off. |
 | `CCB_LIMIT_PROBE_PENALTY_BURST` | class | 20 | Probe score that locks a source out. |
