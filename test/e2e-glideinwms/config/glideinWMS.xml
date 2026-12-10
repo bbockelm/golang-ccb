@@ -1,0 +1,67 @@
+<!-- A stock factory with one entry: the site CE, reached over Condor-C.
+     Nothing here is specific to htc-ccb. -->
+<glidein advertise_delay="5" advertise_with_multiple="False" advertise_with_tcp="True" factory_name="gfactory_service" glidein_name="gfactory_instance" loop_delay="30" restart_attempts="3" restart_interval="1800" schedd_name="schedd_glideins2@factory.test" enable_attribute_expansion="False" factory_versioning="False">
+   <log_retention>
+      <condor_logs max_days="14.0" max_mbytes="100.0" min_days="3.0"/>
+      <job_logs max_days="7.0" max_mbytes="100.0" min_days="3.0"/>
+      <summary_logs max_days="31.0" max_mbytes="100.0" min_days="3.0"/>
+      <process_logs>
+         <process_log extension="info" max_days="7.0" max_mbytes="100.0" min_days="3.0" msg_types="INFO"/>
+         <process_log extension="err" max_days="7.0" max_mbytes="100.0" min_days="3.0" msg_types="DEBUG,ERR,WARN,EXCEPTION"/>
+      </process_logs>
+   </log_retention>
+   <monitor base_dir="/var/lib/gwms-factory/web-area/monitor" flot_dir="/usr/share/javascriptrrd/flot" javascriptRRD_dir="/usr/share/javascriptrrd/js" jquery_dir="/usr/share/javascriptrrd/flot"/>
+   <monitor_footer display_txt="" href_link=""/>
+   <security key_length="2048" pub_key="RSA" remove_old_cred_age="30" remove_old_cred_freq="24" reuse_oldkey_onstartup_gracetime="900">
+      <frontends>
+         <frontend name="vofrontend_service" identity="vofrontend_service@factory.test">
+            <security_classes>
+               <security_class name="frontend" username="frontend"/>
+            </security_classes>
+         </frontend>
+      </frontends>
+   </security>
+   <stage base_dir="/var/lib/gwms-factory/web-area/stage" use_symlink="True" web_base_url="http://factory.test/factory/stage"/>
+   <submit base_client_log_dir="/var/log/gwms-factory/client" base_client_proxies_dir="/var/lib/gwms-factory/client-proxies" base_dir="/var/lib/gwms-factory/work-dir" base_log_dir="/var/log/gwms-factory/server"/>
+   <attrs>
+      <attr name="CONDOR_VERSION" const="False" glidein_publish="False" job_publish="False" parameter="True" publish="True" type="string" value="default"/>
+      <attr name="USE_CCB" const="True" glidein_publish="True" job_publish="False" parameter="True" publish="True" type="string" value="True"/>
+      <attr name="USE_MATCH_AUTH" const="True" glidein_publish="False" job_publish="False" parameter="True" publish="True" type="string" value="True"/>
+      <attr name="GLIDEIN_Max_Idle" const="True" glidein_publish="True" job_publish="False" parameter="False" publish="True" type="int" value="1200"/>
+   </attrs>
+   <entries>
+      <entry name="E2E_HPC_CE" enabled="True" gatekeeper="site.test site.test:9618" gridtype="condor" schedd_name="schedd_glideins2@factory.test" verbosity="std" work_dir="AUTO" trust_domain="grid" auth_method="scitoken">
+         <config>
+            <max_jobs>
+               <per_entry held="10" idle="4" glideins="4"/>
+               <default_per_frontend held="10" idle="4" glideins="4"/>
+               <per_frontends>
+               </per_frontends>
+            </max_jobs>
+            <release max_per_cycle="20" sleep="0.2"/>
+            <remove max_per_cycle="5" sleep="0.2"/>
+            <restrictions require_voms_proxy="False"/>
+            <submit cluster_size="10" max_per_cycle="100" sleep="0.2"/>
+         </config>
+         <allow_frontends>
+         </allow_frontends>
+         <attrs>
+            <attr name="GLIDEIN_Site" const="True" glidein_publish="True" job_publish="True" parameter="True" publish="True" type="string" value="E2E_HPC"/>
+            <attr name="CONDOR_ARCH" const="False" glidein_publish="False" job_publish="False" parameter="True" publish="True" type="string" value="default"/>
+            <attr name="CONDOR_OS" const="False" glidein_publish="False" job_publish="False" parameter="True" publish="True" type="string" value="default"/>
+         </attrs>
+         <files>
+         </files>
+         <infosys_refs>
+         </infosys_refs>
+         <monitorgroups>
+         </monitorgroups>
+      </entry>
+   </entries>
+   <condor_tarballs>
+      <condor_tarball arch="default" os="default" version="default" tar_file="/var/lib/gwms-factory/condor/condor-glidein.tar.gz"/>
+   </condor_tarballs>
+   <cvmfsexec_distro sources="" platforms=""/>
+   <files>
+   </files>
+</glidein>

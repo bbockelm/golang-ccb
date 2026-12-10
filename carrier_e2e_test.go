@@ -212,7 +212,7 @@ func TestInboundTunnel2CCBOverWSCarrier(t *testing.T) {
 		Security:           plaintextSec(),
 		RequestTimeout:     5 * time.Second,
 		CarrierListen:      carrierURL,
-		carrierInner:       carrierLn,
+		CarrierInner:       carrierLn,
 		CarrierTokenVerify: verify,
 	})
 	if err != nil {

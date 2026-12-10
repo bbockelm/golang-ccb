@@ -108,6 +108,11 @@ func run() error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
+	// Bind a WebSocket carrier's port before daemon.New drops privileges: the
+	// condor user cannot bind a port below 1024, and site proxies allow
+	// CONNECT only to 443.
+	early := bindCarrierEarly(cfg, *carrierCheck, *finishLogin)
+
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
 	// its files as condor.
@@ -119,6 +124,8 @@ func run() error {
 	// Route the cedar security/server package's slog output to the daemon log so
 	// handshake diagnostics land in CcbLog rather than a discarded stderr.
 	slog.SetDefault(d.Slog())
+	defer early.close()
+	early.report(log)
 
 	// CCB_LISTEN / CCB_PUBLIC stand in for -listen / -public when the flag was
 	// not given. A staged broker needs them: the SSH carrier starts the remote
@@ -300,6 +307,7 @@ func run() error {
 		OutboundNextHopSecurity: nextHopSec,
 		Upstream:                upstream,
 		CarrierListen:           cc.listen,
+		CarrierInner:            early.ln,
 		CarrierTLS:              cc.tls,
 		CarrierTokenVerify:      cc.verify,
 		CarrierUnauthenticated:  cc.unauthenticated,
@@ -600,6 +608,53 @@ func isWSCarrier(addr string) bool {
 	return strings.HasPrefix(addr, "ws://") || strings.HasPrefix(addr, "wss://")
 }
 
+// bindCarrierListener binds the TCP port of a ws:// or wss:// CCB_CARRIER_LISTEN.
+// It returns nil, nil for any other carrier, or none.
+// earlyCarrier is the carrier listener bound before privileges are dropped.
+type earlyCarrier struct {
+	ln  net.Listener
+	err error
+}
+
+// bindCarrierEarly binds the carrier listener unless htc-ccb runs as
+// -carrier-check or -finish-login, which run beside a live broker and serve no
+// carrier.
+func bindCarrierEarly(cfg *config.Config, carrierCheck bool, finishLogin string) earlyCarrier {
+	if carrierCheck || finishLogin != "" {
+		return earlyCarrier{}
+	}
+	ln, err := bindCarrierListener(cfg)
+	return earlyCarrier{ln: ln, err: err}
+}
+
+func (e earlyCarrier) close() {
+	if e.ln != nil {
+		_ = e.ln.Close()
+	}
+}
+
+// report logs a failed early bind. The server tries the bind again, as the
+// condor user, and reports that.
+func (e earlyCarrier) report(log *logging.Logger) {
+	if e.err != nil {
+		log.Warn(logging.DestinationGeneral, "could not bind the carrier listener before dropping privileges",
+			"error", e.err)
+	}
+}
+
+func bindCarrierListener(cfg *config.Config) (net.Listener, error) {
+	v, _ := cfg.Get("CCB_CARRIER_LISTEN")
+	v = strings.TrimSpace(v)
+	if !isWSCarrier(v) {
+		return nil, nil
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return nil, fmt.Errorf("bad CCB_CARRIER_LISTEN %q: %w", v, err)
+	}
+	return net.Listen("tcp", u.Host)
+}
+
 // carrierSettings holds the resolved non-TCP carrier configuration for the CCB.
 type carrierSettings struct {
 	listen      string
@@ -709,7 +764,7 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		} else if tok, ok := cfg.Get("CCB_CARRIER_TOKEN"); ok && tok != "" {
 			cc.token = tok
 		} else {
-			cc.tokenSource = ccbserver.DiscoverBearerToken
+			cc.tokenSource = ccbserver.BearerTokenSource(clientTokenDir(cfg))
 		}
 		if caFile, ok := cfg.Get("CCB_CARRIER_CA_FILE"); ok && caFile != "" {
 			tlsc, err := loadCarrierClientTLS(caFile)
@@ -743,6 +798,17 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 // proxy that requires authentication. It is a file rather than a config value
 // because the configuration is world-readable, and it is re-read per dial so a
 // rotated credential is picked up without a restart.
+// clientTokenDir is the IDTOKEN directory htc-ccb's CEDAR client resolves from
+// SEC_TOKEN_DIRECTORY or SEC_TOKEN_SYSTEM_DIRECTORY, so the carrier presents a
+// token from the same place. It is "" if the client config cannot be built.
+func clientTokenDir(cfg *config.Config) string {
+	sec, err := htcondor.GetSecurityConfig(cfg, ccb.CommandRegister, "CLIENT")
+	if err != nil || sec == nil {
+		return ""
+	}
+	return sec.TokenDir
+}
+
 func buildCarrierProxy(cfg *config.Config) (func(*http.Request) (*url.URL, error), string, error) {
 	raw := ""
 	if v, ok := cfg.Get("CCB_CARRIER_PROXY"); ok {

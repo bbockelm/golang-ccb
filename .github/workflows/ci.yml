@@ -262,3 +262,49 @@ jobs:
       if: always()
       working-directory: test/e2e-squid
       run: docker compose down -v --remove-orphans || true
+
+  glideinwms-e2e:
+    name: GlideinWMS end-to-end
+    runs-on: ubuntu-latest
+    # A factory, a frontend and a pool in containers; a run is 15-25 minutes.
+    # Same triggers as the squid tier, with its own label.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'glideinwms-e2e')
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Fetch the pool's HTCondor
+      working-directory: test/e2e-glideinwms
+      run: ./build-ap-condor.sh --release 26.1.0
+
+    - name: Run a job on a glidein through squid
+      working-directory: test/e2e-glideinwms
+      run: |
+        docker compose up --build \
+          --abort-on-container-exit \
+          --exit-code-from pool
+
+    - name: Glidein and pool logs
+      if: failure()
+      working-directory: test/e2e-glideinwms
+      run: |
+        echo "::group::containers"
+        docker compose logs --no-color || true
+        echo "::endgroup::"
+        docker compose cp worker:/var/lib/condor/execute ./worker-execute >/dev/null 2>&1 || true
+        for f in $(find worker-execute -path '*/glide_*/log/*Log' 2>/dev/null); do
+          echo "::group::$f"
+          tail -n 200 "$f"
+          echo "::endgroup::"
+        done
+
+    - name: Tear down
+      if: always()
+      working-directory: test/e2e-glideinwms
+      run: docker compose down -v --remove-orphans || true

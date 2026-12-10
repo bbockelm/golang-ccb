@@ -53,9 +53,12 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 	// that must recurse. Such a request is inherently proxied/streamed.
 	route := ccb.AdString(ad, ccb.AttrCCBRoute)
 
-	if connectID == "" || returnAddr == "" {
+	// MyAddress is where a standard request's target connects back to. A
+	// streaming request is answered on this connection, so a requester with no
+	// reachable address sends it empty (HTCondor 26.3's public clients do).
+	if connectID == "" {
 		rt.end(TraceBadRequest)
-		return s.replyFailure(ctx, c, "request missing ClaimId or MyAddress")
+		return s.replyFailure(ctx, c, "request missing ClaimId")
 	}
 
 	targetID, ok := parseTargetID(targetContact)
@@ -102,6 +105,10 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 		rt.result().Mode = ModeProxy
 		rt.result().RouteHops = len(strings.Fields(route))
 		return s.handleProxyRequest(ctx, c, t, connectID, name, rc, rt)
+	}
+	if returnAddr == "" {
+		rt.end(TraceBadRequest)
+		return s.replyFailure(ctx, c, "request missing MyAddress")
 	}
 	rt.result().Mode = ModeStandard
 	return s.handleStandardRequest(ctx, c, t, connectID, returnAddr, name, rt)

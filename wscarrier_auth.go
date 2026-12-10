@@ -17,9 +17,27 @@ import (
 
 // DiscoverBearerToken finds a bearer token to present when dialing a WebSocket
 // carrier, preferring a SciToken from the standard WLCG Bearer Token Discovery
-// locations, then an HTCondor IDTOKEN from the token directory. Suitable as a
-// Config.CarrierTokenSource. ctx is accepted for interface uniformity.
+// locations, then an HTCondor IDTOKEN from the token directory named by the
+// SEC_TOKEN_DIRECTORY environment variable. Suitable as a
+// Config.CarrierTokenSource. ctx is accepted for interface uniformity. A daemon
+// that reads HTCondor configuration should use BearerTokenSource instead, so
+// the carrier finds the same tokens as its CEDAR client.
 func DiscoverBearerToken(ctx context.Context) (string, error) {
+	return BearerTokenSource(os.Getenv("SEC_TOKEN_DIRECTORY"))(ctx)
+}
+
+// BearerTokenSource returns a Config.CarrierTokenSource that searches as
+// DiscoverBearerToken does, but takes IDTOKENs from tokenDir: the directory
+// the daemon's CEDAR client resolves from SEC_TOKEN_DIRECTORY or
+// SEC_TOKEN_SYSTEM_DIRECTORY. ~/.condor/tokens.d and /etc/condor/tokens.d are
+// searched after it. An empty tokenDir searches only those two.
+func BearerTokenSource(tokenDir string) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		return discoverBearerToken(tokenDir)
+	}
+}
+
+func discoverBearerToken(tokenDir string) (string, error) {
 	// WLCG Bearer Token Discovery order.
 	if t := strings.TrimSpace(os.Getenv("BEARER_TOKEN")); t != "" {
 		return t, nil
@@ -39,18 +57,18 @@ func DiscoverBearerToken(ctx context.Context) (string, error) {
 		return t, nil
 	}
 	// HTCondor IDTOKEN: first token in the token directory.
-	if t, err := discoverIDToken(); err == nil {
+	if t, err := discoverIDToken(tokenDir); err == nil {
 		return t, nil
 	}
 	return "", fmt.Errorf("ccbserver: no bearer token found (set BEARER_TOKEN/BEARER_TOKEN_FILE, or place an IDTOKEN in the token directory)")
 }
 
-// discoverIDToken returns the first token from HTCondor's token directory
-// (SEC_TOKEN_DIRECTORY, else ~/.condor/tokens.d, else /etc/condor/tokens.d).
-func discoverIDToken() (string, error) {
+// discoverIDToken returns the first token from tokenDir, else
+// ~/.condor/tokens.d, else /etc/condor/tokens.d.
+func discoverIDToken(tokenDir string) (string, error) {
 	var dirs []string
-	if d := os.Getenv("SEC_TOKEN_DIRECTORY"); d != "" {
-		dirs = append(dirs, d)
+	if tokenDir != "" {
+		dirs = append(dirs, tokenDir)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		dirs = append(dirs, filepath.Join(home, ".condor", "tokens.d"))

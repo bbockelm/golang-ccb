@@ -8,8 +8,11 @@ an approved list of destinations. This guide shows how to put an HTCondor
 execution point on such a node: it reaches your pool through **one** proxied TLS
 connection, and the pool reaches it back down the same connection.
 
-Nothing in your central manager, schedd or submit hosts changes. The only new
-component is a second `htc-ccb`, one on each side.
+The new component is a second `htc-ccb`, one on each side. The pool's
+configuration does not change, but its access points must run HTCondor 26.3.0
+or later, or be behind a CCB themselves: an older schedd with a public address
+does not follow the nested CCB contact a tunneled execution point advertises.
+For GlideinWMS, see [GLIDEINWMS.md](GLIDEINWMS.md).
 
 ---
 
@@ -151,8 +154,9 @@ CCB_OUTBOUND_PROXY = TRUE
 CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.0/24
 ```
 
-`CCB_OUTBOUND_TARGET_ALLOWLIST` is deny-by-default and should name only your
-pool. Without it the tunnel would be an open proxy into your network.
+`CCB_OUTBOUND_TARGET_ALLOWLIST` should name only your pool. When it is unset
+the broker relays to any address except loopback and link-local ones, which
+makes the tunnel an open proxy into your network.
 
 It matches the target **as the daemon wrote it**, and does not resolve names: a
 CIDR entry covers targets named by IP, and a target named by hostname needs a
@@ -175,10 +179,10 @@ CCB_OUTBOUND_NEXT_HOP = wss://ccb.example.org/ccb/tunnel
 CCB_CARRIER_PROXY = http://squid.site.example:3128
 CCB_CARRIER_CA_FILE = $(LOCAL_DIR)/ca.pem
 CCB_TUNNEL_READY_FILE = $(LOCAL_DIR)/ccb_tunnel_ready
-
-# Reach the pool through the tunnel, not directly.
-CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.0/24
 ```
+
+The inside broker forwards every outbound connection to its next hop. The
+outside broker's `CCB_OUTBOUND_TARGET_ALLOWLIST` decides where it may go.
 
 The credential is found the way a glidein already carries one: `BEARER_TOKEN`,
 `BEARER_TOKEN_FILE`, `$XDG_RUNTIME_DIR/bt_u<uid>`, `/tmp/bt_u<uid>`, then an
@@ -192,12 +196,14 @@ Point them at the local broker, for both directions:
 ```condor
 DAEMON_LIST = MASTER, STARTD
 USE_SHARED_PORT = FALSE
-CCB_ADDRESS = <inside broker host:port>
-OUTBOUND_CCB_ADDRESS = <inside broker host:port>
+CCB_ADDRESS = 127.0.0.1:9700
+OUTBOUND_CCB_ADDRESS = <127.0.0.1:9700>
 ```
 
 `CCB_ADDRESS` makes the startd reachable; `OUTBOUND_CCB_ADDRESS` routes what it
-dials. The inside broker stamps the nesting into the contacts it hands out, so
+dials. `OUTBOUND_CCB_ADDRESS` must be in angle brackets: HTCondor connects to it
+as written, and fails a bare `host:port` with `CCBClient: failed to start
+connect to outbound CCB`. The inside broker stamps the nesting into the contacts it hands out, so
 the startd advertises an address the pool can reach without knowing anything
 about the tunnel.
 

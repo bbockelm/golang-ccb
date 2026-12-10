@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -142,5 +145,34 @@ CCB_CARRIER_PIPE_PROBATION = 0
 	}
 	if cc.probation != 0 {
 		t.Fatalf("probation = %v, want 0 when disabled", cc.probation)
+	}
+}
+
+// TestCarrierTokenFromConfiguredTokenDirectory: the carrier finds its IDTOKEN
+// in SEC_TOKEN_DIRECTORY as set in HTCondor configuration, the directory the
+// CEDAR client uses, not only when the variable is in the environment.
+func TestCarrierTokenFromConfiguredTokenDirectory(t *testing.T) {
+	for _, v := range []string{"BEARER_TOKEN", "BEARER_TOKEN_FILE", "SEC_TOKEN_DIRECTORY"} {
+		t.Setenv(v, "")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "glidein"), []byte("configured-dir-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := buildSettings(t, "SEC_TOKEN_DIRECTORY = "+dir+"\n", "wss://outside:443/ccb/tunnel", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.tokenSource == nil {
+		t.Fatal("no token source was arranged")
+	}
+	tok, err := cc.tokenSource(context.Background())
+	if err != nil {
+		t.Fatalf("token source: %v", err)
+	}
+	if tok != "configured-dir-token" {
+		t.Fatalf("token source returned %q, not the token in the configured SEC_TOKEN_DIRECTORY", tok)
 	}
 }

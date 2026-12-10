@@ -30,7 +30,7 @@ func TestUnauthenticatedCarrierStillTunnels(t *testing.T) {
 		Security:       plaintextSec(),
 		RequestTimeout: 5 * time.Second,
 		CarrierListen:  carrierURL,
-		carrierInner:   carrierLn,
+		CarrierInner:   carrierLn,
 		// No CarrierTokenVerify at all.
 		CarrierUnauthenticated: true,
 	})
@@ -102,7 +102,7 @@ func TestUnauthenticatedCarrierStillAuthorizes(t *testing.T) {
 		Security:               plaintextSec(),
 		RequestTimeout:         5 * time.Second,
 		CarrierListen:          carrierURL,
-		carrierInner:           carrierLn,
+		CarrierInner:           carrierLn,
 		CarrierUnauthenticated: true,
 		// Refuse everything, as a policy with no matching entry does.
 		Authorizer: func(perm, peerAddr, _ string) bool {
@@ -183,7 +183,7 @@ func TestCarrierListenRejectsSilentlyUnauthenticated(t *testing.T) {
 		Security:       plaintextSec(),
 		RequestTimeout: 5 * time.Second,
 		CarrierListen:  carrierURL,
-		carrierInner:   carrierLn,
+		CarrierInner:   carrierLn,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestCarrierUnauthenticatedOverridesVerifier(t *testing.T) {
 		Security:       plaintextSec(),
 		RequestTimeout: 5 * time.Second,
 		CarrierListen:  carrierURL,
-		carrierInner:   carrierLn,
+		CarrierInner:   carrierLn,
 		CarrierTokenVerify: func(context.Context, string) (string, error) {
 			return "", fmt.Errorf("this verifier must not be consulted")
 		},

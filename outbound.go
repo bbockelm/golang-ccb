@@ -241,8 +241,8 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 }
 
 // outboundTargetAllowed parses target (a Sinful), enforces the loopback/link-local
-// refusal and the allow-list, and returns the "host:port" to dial. Deny-by-
-// default: an empty allow-list (or no match) permits nothing.
+// refusal and the allow-list, and returns the "host:port" to dial. An empty
+// allow-list permits every target the loopback/link-local refusal leaves.
 // It returns the "host:port" to dial and the target's shared-port id, if it
 // carries one. The id is NOT part of the authorization decision -- the
 // allow-list governs which hosts may be reached, and a shared-port id only

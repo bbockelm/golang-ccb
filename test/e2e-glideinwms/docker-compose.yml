@@ -1,0 +1,102 @@
+# A GlideinWMS pool whose glideins land on a worker node with no outbound
+# network except a squid, and join the pool through htc-ccb's WebSocket
+# carrier.
+#
+#   pub  pool (CM, AP, outside htc-ccb), frontend, factory, site CE, squid
+#   hpc  site CE, worker, squid -- internal: no gateway, no DNS for pub names
+#
+# The worker's only way off its network is squid. The glidein's broker opens
+# one wss:// connection through it to ccb.pool.test:443.
+
+name: ccb-glideinwms-e2e
+
+networks:
+  pub:
+    ipam:
+      config:
+        - subnet: 172.31.210.0/24
+  hpc:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.211.0/24
+
+volumes:
+  shared:
+  squidlogs:
+
+x-build: &build
+  context: ../..
+  dockerfile: test/e2e-glideinwms/Dockerfile
+
+services:
+  # Central manager, access point and outside broker. Also runs the
+  # assertions once the pool is up; its exit status is the result.
+  pool:
+    build: { <<: *build, target: pool }
+    hostname: pool.test
+    # As on a stock host (Docker sets 0): htc-ccb, running as the condor
+    # user, must bind the carrier's 443 before it drops privileges.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "1024"
+    environment:
+      POOL_SUBNET: 172.31.210.0/24
+      E2E_NO_TEST: ${E2E_NO_TEST:-}
+    networks:
+      pub:
+        # Fixed, so the worker can check it has no route to it.
+        ipv4_address: 172.31.210.10
+        aliases: [pool.test, ccb.pool.test]
+    volumes:
+      - shared:/shared
+      - squidlogs:/squidlogs:ro
+
+  factory:
+    build: { <<: *build, target: factory }
+    hostname: factory.test
+    networks:
+      pub:
+        aliases: [factory.test]
+    volumes:
+      - shared:/shared
+
+  frontend:
+    build: { <<: *build, target: frontend }
+    hostname: frontend.test
+    networks:
+      pub:
+        aliases: [frontend.test]
+    volumes:
+      - shared:/shared
+
+  # The site's CE: a schedd that takes the factory's glideins and hands them
+  # to the worker. It sits on both networks, as a login node would.
+  site:
+    build: { <<: *build, target: site }
+    hostname: site.test
+    networks:
+      pub:
+        aliases: [site.test]
+      hpc:
+        aliases: [site.test]
+    volumes:
+      - shared:/shared
+
+  worker:
+    build: { <<: *build, target: site }
+    command: ["/bin/bash", "/opt/e2e/worker.sh"]
+    hostname: worker.test
+    environment:
+      SITE_PROXY: http://squid:3128
+      POOL_IP: 172.31.210.10
+    networks:
+      hpc:
+        aliases: [worker.test]
+    volumes:
+      - shared:/shared
+
+  squid:
+    build: { <<: *build, target: squid }
+    networks: [pub, hpc]
+    volumes:
+      - squidlogs:/var/log/squid
