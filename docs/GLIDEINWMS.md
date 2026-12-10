@@ -36,7 +36,7 @@ flowchart LR
 | GlideinWMS frontend | 3.11 or later (the `IdTokenGenerator` credential `scope` setting) |
 | HTCondor in the glidein | 25.14 / 26.0 or later (`OUTBOUND_CCB_ADDRESS`) |
 | HTCondor on the access points | 26.3.0 or later; or 26.0.1 or later with the schedd behind a CCB (HTCONDOR-4102) |
-| `htc-ccb` | later than 0.7.0 on the CCB host (binds port 443); the same release in the glidein |
+| `htc-ccb` | 0.8.0 or later on the CCB host; the same release in the glidein |
 
 The schedd reaches a tunneled startd through a nested CCB contact
 (`ccb.example.org:9619#<id>#<id>`). Before 26.3.0, a schedd with a public
