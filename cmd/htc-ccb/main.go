@@ -110,13 +110,8 @@ func run() error {
 
 	// Bind a WebSocket carrier's port before daemon.New drops privileges: the
 	// condor user cannot bind a port below 1024, and site proxies allow
-	// CONNECT only to 443. -carrier-check and -finish-login run beside a live
-	// broker and serve no carrier, so they bind nothing.
-	var carrierLn net.Listener
-	var carrierBindErr error
-	if !*carrierCheck && *finishLogin == "" {
-		carrierLn, carrierBindErr = bindCarrierListener(cfg)
-	}
+	// CONNECT only to 443.
+	early := bindCarrierEarly(cfg, *carrierCheck, *finishLogin)
 
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
@@ -129,14 +124,8 @@ func run() error {
 	// Route the cedar security/server package's slog output to the daemon log so
 	// handshake diagnostics land in CcbLog rather than a discarded stderr.
 	slog.SetDefault(d.Slog())
-	if carrierLn != nil {
-		defer carrierLn.Close()
-	}
-	if carrierBindErr != nil {
-		// The server tries the bind again, as the condor user, and reports it.
-		log.Warn(logging.DestinationGeneral, "could not bind the carrier listener before dropping privileges",
-			"error", carrierBindErr)
-	}
+	defer early.close()
+	early.report(log)
 
 	// CCB_LISTEN / CCB_PUBLIC stand in for -listen / -public when the flag was
 	// not given. A staged broker needs them: the SSH carrier starts the remote
@@ -318,7 +307,7 @@ func run() error {
 		OutboundNextHopSecurity: nextHopSec,
 		Upstream:                upstream,
 		CarrierListen:           cc.listen,
-		CarrierInner:            carrierLn,
+		CarrierInner:            early.ln,
 		CarrierTLS:              cc.tls,
 		CarrierTokenVerify:      cc.verify,
 		CarrierUnauthenticated:  cc.unauthenticated,
@@ -621,6 +610,38 @@ func isWSCarrier(addr string) bool {
 
 // bindCarrierListener binds the TCP port of a ws:// or wss:// CCB_CARRIER_LISTEN.
 // It returns nil, nil for any other carrier, or none.
+// earlyCarrier is the carrier listener bound before privileges are dropped.
+type earlyCarrier struct {
+	ln  net.Listener
+	err error
+}
+
+// bindCarrierEarly binds the carrier listener unless htc-ccb runs as
+// -carrier-check or -finish-login, which run beside a live broker and serve no
+// carrier.
+func bindCarrierEarly(cfg *config.Config, carrierCheck bool, finishLogin string) earlyCarrier {
+	if carrierCheck || finishLogin != "" {
+		return earlyCarrier{}
+	}
+	ln, err := bindCarrierListener(cfg)
+	return earlyCarrier{ln: ln, err: err}
+}
+
+func (e earlyCarrier) close() {
+	if e.ln != nil {
+		_ = e.ln.Close()
+	}
+}
+
+// report logs a failed early bind. The server tries the bind again, as the
+// condor user, and reports that.
+func (e earlyCarrier) report(log *logging.Logger) {
+	if e.err != nil {
+		log.Warn(logging.DestinationGeneral, "could not bind the carrier listener before dropping privileges",
+			"error", e.err)
+	}
+}
+
 func bindCarrierListener(cfg *config.Config) (net.Listener, error) {
 	v, _ := cfg.Get("CCB_CARRIER_LISTEN")
 	v = strings.TrimSpace(v)
