@@ -2,7 +2,7 @@
 # network except a squid, and join the pool through htc-ccb's WebSocket
 # carrier.
 #
-#   pub  pool (CM, AP, outside htc-ccb), frontend, factory, site CE, squid
+#   pub  pool (CM, outside htc-ccb), ap, frontend, factory, site CE, squid
 #   hpc  site CE, worker, squid -- internal: no gateway, no DNS for pub names
 #
 # The worker's only way off its network is squid. The glidein's broker opens
@@ -30,8 +30,7 @@ x-build: &build
   dockerfile: test/e2e-glideinwms/Dockerfile
 
 services:
-  # Central manager, access point and outside broker. Also runs the
-  # assertions once the pool is up; its exit status is the result.
+  # Central manager and outside broker.
   pool:
     build: { <<: *build, target: pool }
     hostname: pool.test
@@ -41,12 +40,26 @@ services:
       net.ipv4.ip_unprivileged_port_start: "1024"
     environment:
       POOL_SUBNET: 172.31.210.0/24
-      E2E_NO_TEST: ${E2E_NO_TEST:-}
     networks:
       pub:
         # Fixed, so the worker can check it has no route to it.
         ipv4_address: 172.31.210.10
         aliases: [pool.test, ccb.pool.test]
+    volumes:
+      - shared:/shared
+
+  # The access point. Also runs the assertions once the pool is up; its exit
+  # status is the result.
+  ap:
+    build: { <<: *build, target: pool }
+    command: ["/bin/bash", "/opt/e2e/ap.sh"]
+    hostname: ap.test
+    environment:
+      E2E_NO_TEST: ${E2E_NO_TEST:-}
+    networks:
+      pub:
+        ipv4_address: 172.31.210.11
+        aliases: [ap.test]
     volumes:
       - shared:/shared
       - squidlogs:/squidlogs:ro
@@ -89,6 +102,7 @@ services:
     environment:
       SITE_PROXY: http://squid:3128
       POOL_IP: 172.31.210.10
+      AP_IP: 172.31.210.11
     networks:
       hpc:
         aliases: [worker.test]

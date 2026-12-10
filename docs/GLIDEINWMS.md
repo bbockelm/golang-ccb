@@ -44,21 +44,17 @@ address does not follow the nested contact and the claim fails. The same applies
 to tools run on the access point that contact a glidein directly, such as
 `condor_ssh_to_job`.
 
-From 26.0.1, a schedd that is itself behind a CCB does follow it, if the CCB
-host's broker has a port of its own ([Part B, step 3](#3-configuration)). To
-use such an access point, register the schedd and its shadows with that broker:
+From 26.0.1, a schedd that is itself behind a CCB does follow it. To use such
+an access point, put it behind the pool's CCB:
 
 ```
-SCHEDD.USE_SHARED_PORT = False
-SHADOW.USE_SHARED_PORT = False
-SCHEDD.CCB_ADDRESS = ccb.example.org:9619
-SHADOW.CCB_ADDRESS = ccb.example.org:9619
+CCB_ADDRESS = $(COLLECTOR_HOST)
 PRIVATE_NETWORK_NAME = <a name for the access point's network>
 ```
 
-Under the shared port, `condor_shared_port` registers with the CCB in place of
-the schedd, and the schedd does not follow the contact. Each running shadow
-holds a connection to the CCB.
+Set these for the whole host. Under the shared port, `condor_shared_port`
+registers with the CCB for every daemon on it; `SCHEDD.CCB_ADDRESS` alone has
+no effect.
 
 The glidein's HTCondor version comes from the factory's tarball. If the factory
 offers more than one, select it with the `CONDOR_VERSION` attribute in the
@@ -267,14 +263,8 @@ VALID_SPOOL_FILES      = $(VALID_SPOOL_FILES) htc-ccb-sessions.db*
 ```
 
 The broker takes an endpoint on the host's shared port, and the access points
-reach it there. Give it a port of its own if the host has
-`USE_SHARED_PORT = False`, or if an access point older than 26.3.0 uses it
-([Requirements](#requirements)): those schedds cannot follow a nested contact
-through a shared-port address.
-
-```condor
-CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.example.org:9619
-```
+reach it there. On a host with `USE_SHARED_PORT = False`, give it a port of its
+own: `CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.example.org:9619`.
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` matches targets as the glideins' daemons write
 them, without name resolution. List both the pool's network (CIDR) and its host
@@ -347,8 +337,7 @@ each stage of the report.
 | glidein `StartdLog`: `CCBClient: failed to start connect to outbound CCB` | `OUTBOUND_CCB_ADDRESS` is not in angle brackets |
 | schedd log: `refused streaming request` … `request missing ClaimId or MyAddress` | the CCB host's `htc-ccb` is 0.7.0 or earlier |
 | startd in the pool, jobs never start, schedd log shows a failed connection to the startd | the schedd is older than 26.3.0 and not behind a CCB; see [Requirements](#requirements) |
-| schedd log: `Invalid address: ccb.example.org:9619#<id>#<id>` | the schedd is older than 26.3.0 and under the shared port: set `SCHEDD.USE_SHARED_PORT = False` and `SHADOW.USE_SHARED_PORT = False` ([Requirements](#requirements)) |
-| schedd log: `Failed to send CCB_REQUEST` to an address ending in `sock=…#<id>#<id>` | the schedd is older than 26.3.0 and the CCB host's broker is behind the shared port: give it a port of its own ([Part B, step 3](#3-configuration)) |
+| schedd log: `Failed to send CCB_REQUEST` to an address ending in `#<id>#<id>` | the schedd is older than 26.3.0 and not behind a CCB; see [Requirements](#requirements) |
 
 ## Test
 

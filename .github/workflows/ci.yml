@@ -266,7 +266,8 @@ jobs:
   glideinwms-e2e:
     name: GlideinWMS end-to-end
     runs-on: ubuntu-latest
-    # A factory, a frontend and a pool in containers; a run is 15-25 minutes.
+    # A factory, a frontend, a pool and an access point in containers; a run
+    # is 15-25 minutes.
     # Same triggers as the squid tier, with its own label.
     if: >-
       github.event_name == 'schedule' ||
@@ -288,7 +289,7 @@ jobs:
       run: |
         docker compose up --build \
           --abort-on-container-exit \
-          --exit-code-from pool
+          --exit-code-from ap
 
     - name: Glidein and pool logs
       if: failure()
@@ -298,7 +299,8 @@ jobs:
         docker compose logs --no-color || true
         echo "::endgroup::"
         docker compose cp worker:/var/lib/condor/execute ./worker-execute >/dev/null 2>&1 || true
-        for f in $(find worker-execute -path '*/glide_*/log/*Log' 2>/dev/null); do
+        docker compose cp ap:/var/log/condor ./ap-logs >/dev/null 2>&1 || true
+        for f in $(find worker-execute -path '*/glide_*/log/*Log' 2>/dev/null) $(find ap-logs -name '*Log' 2>/dev/null); do
           echo "::group::$f"
           tail -n 200 "$f"
           echo "::endgroup::"
