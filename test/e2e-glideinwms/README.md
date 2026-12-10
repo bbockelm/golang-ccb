@@ -32,14 +32,23 @@ In order, in `glideinwms_e2e_test.go`:
 
 ## Running
 
-The pool's HTCondor must be 26.3.0 or later. Until that is released, build it
-from an HTCondor checkout (about 20 minutes, in a container):
+The pool's HTCondor must be 26.0.1 or later. Download a release:
 
 ```sh
-./build-ap-condor.sh /path/to/htcondor            # or: --release 26.3.0
+./build-ap-condor.sh --release 26.1.0
 docker compose up --build --abort-on-container-exit --exit-code-from pool
 docker compose down -v
 ```
+
+or build one from an HTCondor checkout (about 20 minutes, in a container):
+
+```sh
+./build-ap-condor.sh /path/to/htcondor [ref]
+```
+
+Before 26.3.0 the schedd follows the glidein's nested contact only while it is
+behind a CCB, so `pool.sh` registers the schedd and its shadows with the pool's
+CCB. From 26.3.0 the schedd keeps its public address.
 
 A run takes 10–15 minutes after the images are built; most of it is glidein
 startup. The exit status is the test's.

@@ -56,8 +56,8 @@ COPY test/e2e-glideinwms/scripts/frontend.sh /opt/e2e/
 CMD ["/bin/bash", "/opt/e2e/frontend.sh"]
 
 # The pool runs an HTCondor that can reach a startd behind a nested contact
-# (26.3.0 or later). The RPMs supply its shared libraries and the condor
-# account; build-ap-condor.sh supplies the tarball.
+# (26.0.1 or later; see pool.sh). The RPMs supply its shared libraries and the
+# condor account; build-ap-condor.sh supplies the tarball.
 FROM osg AS pool
 RUN dnf -y --enablerepo=osg-upcoming install condor && dnf clean all
 COPY test/e2e-glideinwms/.ap-condor/condor-ap.tar.gz /tmp/condor-ap.tar.gz

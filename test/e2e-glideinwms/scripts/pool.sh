@@ -7,13 +7,19 @@ set -euo pipefail
 out=/shared/pool
 mkdir -p "$out"
 
-# HTCondor from the tarball, laid over the RPM's configuration.
-cat > /etc/condor/config.d/10-tarball.conf <<'CFG'
+# HTCondor from the tarball, laid over the RPM's configuration. A release
+# tarball has the RPM's layout; a source build has lib and libexec.
+if [[ -d /usr/local/condor/lib64/condor ]]; then
+	lib=lib64/condor libexec=libexec/condor
+else
+	lib=lib libexec=libexec
+fi
+cat > /etc/condor/config.d/10-tarball.conf <<CFG
 RELEASE_DIR = /usr/local/condor
-BIN = $(RELEASE_DIR)/bin
-SBIN = $(RELEASE_DIR)/sbin
-LIB = $(RELEASE_DIR)/lib
-LIBEXEC = $(RELEASE_DIR)/libexec
+BIN = \$(RELEASE_DIR)/bin
+SBIN = \$(RELEASE_DIR)/sbin
+LIB = \$(RELEASE_DIR)/$lib
+LIBEXEC = \$(RELEASE_DIR)/$libexec
 CFG
 
 cat > /etc/condor/config.d/20-pool.conf <<CFG
@@ -61,6 +67,18 @@ CCB_OUTBOUND_TARGET_ALLOWLIST = ${POOL_SUBNET:-172.31.210.0/24}, pool.test
 CCB.ALLOW_DAEMON = \$(ALLOW_DAEMON), *@frontend.test
 CCB_DEBUG = D_FULLDEBUG
 CFG
+
+# Before 26.3.0 a daemon reaches a tunneled startd only while it is itself
+# behind a CCB, so put the schedd and its shadows behind the pool's.
+read -r major minor patch < <(condor_version | awk 'NR==1{split($2, v, "."); print v[1], v[2], v[3]}')
+if (( major < 26 || (major == 26 && minor < 3) )); then
+	log "HTCondor $major.$minor.$patch: registering the schedd and shadows with the pool's CCB"
+	cat > /etc/condor/config.d/30-ap-behind-ccb.conf <<CFG
+SCHEDD.CCB_ADDRESS = ccb.pool.test:9619
+SHADOW.CCB_ADDRESS = ccb.pool.test:9619
+PRIVATE_NETWORK_NAME = pool.test
+CFG
+fi
 
 # The pool's signing key, and the frontend's credential for this pool.
 make_key /etc/condor/passwords.d/POOL

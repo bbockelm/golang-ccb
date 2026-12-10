@@ -10,8 +10,9 @@ connection, and the pool reaches it back down the same connection.
 
 The new component is a second `htc-ccb`, one on each side. The pool's
 configuration does not change, but its access points must run HTCondor 26.3.0
-or later: an older schedd does not follow the nested CCB contact a tunneled
-execution point advertises. For GlideinWMS, see [GLIDEINWMS.md](GLIDEINWMS.md).
+or later, or be behind a CCB themselves: an older schedd with a public address
+does not follow the nested CCB contact a tunneled execution point advertises.
+For GlideinWMS, see [GLIDEINWMS.md](GLIDEINWMS.md).
 
 ---
 

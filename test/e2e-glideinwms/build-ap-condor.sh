@@ -2,15 +2,17 @@
 # Produces test/e2e-glideinwms/.ap-condor/condor-ap.tar.gz, the HTCondor the
 # test's access point and central manager run.
 #
-# The access point reaches a tunneled startd through a nested CCB contact,
-# which needs HTCondor 26.3.0 or later. Until that is released, build it from
-# a source checkout:
+# Download a released HTCondor, 26.0.1 or later:
+#
+#   ./build-ap-condor.sh --release 26.1.0
+#
+# or build one from a source checkout:
 #
 #   ./build-ap-condor.sh /path/to/htcondor [ref]      # default ref: origin/main
 #
-# Once 26.3.0 is published, download it instead:
-#
-#   ./build-ap-condor.sh --release 26.3.0
+# Before 26.3.0 the access point reaches a tunneled startd only while it is
+# itself behind a CCB, so with an older release pool.sh registers the schedd
+# and its shadows with the pool's CCB.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +28,15 @@ if [[ "${1:-}" == "--release" ]]; then
 	version=${2:?usage: $0 --release VERSION}
 	series="${version%.*}"; series="${series%.*}.x"
 	url="https://htcss-downloads.chtc.wisc.edu/tarball/${series}/${version}/release/condor-${version}-${arch}_AlmaLinux9-stripped.tar.gz"
-	curl -fL -o "$out/condor-ap.tar.gz" "$url"
+	work=$(mktemp -d)
+	trap 'rm -rf "$work"' EXIT
+	curl -fsSL -o "$work/release.tar.gz" "$url"
+	mkdir "$work/x"
+	tar -C "$work/x" -xzf "$work/release.tar.gz"
+	# A release tarball lays HTCondor out as the RPM does, under <name>/usr;
+	# the pool image unpacks condor/.
+	mv "$work"/x/*/usr "$work/condor"
+	tar -C "$work" -czf "$out/condor-ap.tar.gz" condor
 	echo "$url" > "$out/SOURCE"
 	exit 0
 fi
