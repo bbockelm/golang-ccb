@@ -212,7 +212,7 @@ CCB_OUTBOUND_TARGET_ALLOWLIST = <pool CIDRs>
 
 # The startd reaches the pool through the local broker, and is reached through it.
 CCB_ADDRESS = 127.0.0.1:9700
-OUTBOUND_CCB_ADDRESS = 127.0.0.1:9700
+OUTBOUND_CCB_ADDRESS = <127.0.0.1:9700>
 ```
 
 The broker verifies its carrier and waits for upstream registration before
