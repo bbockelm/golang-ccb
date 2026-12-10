@@ -1,0 +1,85 @@
+<frontend advertise_delay="5" frontend_name="e2e_frontend" loop_delay="30" advertise_with_multiple="True" advertise_with_tcp="True" frontend_monitor_index_page="False" frontend_versioning="False">
+   <log_retention>
+      <process_logs>
+         <process_log extension="info" max_days="7.0" max_mbytes="100.0" min_days="3.0" msg_types="INFO"/>
+         <process_log extension="err" max_days="7.0" max_mbytes="100.0" min_days="3.0" msg_types="DEBUG,ERR,WARN,EXCEPTION"/>
+      </process_logs>
+   </log_retention>
+   <match match_expr="True">
+      <factory query_expr="True">
+         <match_attrs>
+         </match_attrs>
+         <collectors>
+            <collector DN="/CN=factory.test" node="factory.test" factory_identity="gfactory@factory.test" my_identity="vofrontend_service@factory.test" comment="The test factory"/>
+         </collectors>
+      </factory>
+      <job query_expr="(JobUniverse==5)&amp;&amp;(GLIDEIN_Is_Monitor =!= TRUE)&amp;&amp;(JOB_Is_Monitor =!= TRUE)">
+         <match_attrs>
+         </match_attrs>
+         <schedds>
+            <schedd DN="/CN=pool.test" fullname="pool.test"/>
+         </schedds>
+      </job>
+   </match>
+   <monitor base_dir="/var/lib/gwms-frontend/web-area/monitor" flot_dir="/usr/share/javascriptrrd/flot" javascriptRRD_dir="/usr/share/javascriptrrd/js" jquery_dir="/usr/share/javascriptrrd/flot"/>
+   <security proxy_selection_plugin="CredentialsBasic" security_name="vofrontend_service" sym_key="aes_256_cbc">
+      <credentials>
+         <credential absfname="/var/lib/gwms-frontend/cred.d/ce.scitoken" purpose="request" security_class="frontend" trust_domain="grid" type="scitoken"/>
+      </credentials>
+   </security>
+   <stage base_dir="/var/lib/gwms-frontend/web-area/stage" use_symlink="True" web_base_url="http://frontend.test/vofrontend/stage"/>
+   <work base_dir="/var/lib/gwms-frontend/vofrontend" base_log_dir="/var/log/gwms-frontend"/>
+   <attrs>
+      <attr name="GLIDECLIENT_Rank" glidein_publish="False" job_publish="False" parameter="True" type="string" value="1"/>
+      <attr name="USE_MATCH_AUTH" glidein_publish="False" job_publish="False" parameter="True" type="string" value="True"/>
+   </attrs>
+   <groups>
+      <!-- Glideins for sites whose worker nodes reach out only through an
+           HTTP proxy. Everything htc-ccb needs is in this group. -->
+      <group name="tunnel" enabled="True">
+         <config>
+            <idle_glideins_per_entry max="2" reserve="1"/>
+            <idle_vms_per_entry curb="1" max="2"/>
+            <running_glideins_per_entry max="2" relative_to_queue="1.15"/>
+         </config>
+         <match match_expr="True">
+            <factory query_expr="True">
+               <match_attrs>
+               </match_attrs>
+               <collectors>
+               </collectors>
+            </factory>
+            <job query_expr="True">
+               <match_attrs>
+               </match_attrs>
+               <schedds>
+               </schedds>
+            </job>
+         </match>
+         <security>
+            <credentials>
+               <!-- The glidein's IDTOKEN. Its broker registers and relays
+                    through the outside broker at DAEMON, which the default
+                    scope (READ, ADVERTISE_STARTD, ADVERTISE_MASTER) lacks. -->
+               <credential absfname="IdTokenGenerator" type="generator" purpose="callback" trust_domain="grid"
+                           context="{'type': 'idtoken', 'password': '/var/lib/gwms-frontend/passwords.d/POOL', 'issuer': 'pool.test', 'scope': 'condor:/READ condor:/ADVERTISE_STARTD condor:/ADVERTISE_MASTER condor:/DAEMON'}"/>
+            </credentials>
+         </security>
+         <attrs>
+            <attr name="HTC_CCB_NEXT_HOP" glidein_publish="False" job_publish="False" parameter="True" type="string" value="wss://ccb.pool.test/ccb/tunnel"/>
+         </attrs>
+         <files>
+            <file absfname="/var/lib/gwms-frontend/htc-ccb/htc-ccb.tar.gz" after_entry="True" const="True" executable="False" untar="True">
+               <untar_options absdir_outattr="HTC_CCB_DIR" cond_attr="TRUE" dir="htc-ccb"/>
+            </file>
+            <file absfname="/var/lib/gwms-frontend/htc-ccb/htc_ccb_setup.sh" after_entry="True" const="True" executable="True"/>
+         </files>
+      </group>
+   </groups>
+   <collectors>
+      <!-- By address: the worker nodes cannot resolve the pool's names. -->
+      <collector DN="/CN=pool.test" node="172.31.210.10:9618" group="default" secondary="False"/>
+   </collectors>
+   <files>
+   </files>
+</frontend>

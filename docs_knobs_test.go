@@ -47,9 +47,10 @@ var notAKnob = map[string]bool{
 	"CCB_ADDRESS": true,
 	// condor_master's per-daemon knobs, named <SUBSYS>_ARGS and so on. The
 	// master reads them and htc-ccb receives the result as flags.
-	"CCB_ARGS":  true,
-	"CCB_DEBUG": true,
-	"CCB_LOG":   true,
+	"CCB_ARGS":        true,
+	"CCB_DEBUG":       true,
+	"CCB_ENVIRONMENT": true,
+	"CCB_LOG":         true,
 	// <SUBSYS>_AUDIT_LOG: golang-htcondor's daemon package reads it and opens
 	// the audit journal.
 	"CCB_AUDIT_LOG": true,
