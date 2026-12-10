@@ -36,7 +36,7 @@ flowchart LR
 | GlideinWMS frontend | 3.11 or later (the `IdTokenGenerator` credential) |
 | HTCondor in the glidein | 25.14 / 26.0 or later (`OUTBOUND_CCB_ADDRESS`) |
 | HTCondor on the access points | 26.3.0 or later; or 26.0.1 or later with the schedd behind a CCB (HTCONDOR-4102) |
-| `htc-ccb` | 0.8.0 or later on the CCB host; the same release in the glidein |
+| `htc-ccb` | 0.8.1 or later on the CCB host; the same release in the glidein |
 
 The schedd reaches a tunneled startd through a nested CCB contact: the CCB
 host's address, then `#<id>#<id>`. Before 26.3.0, a schedd with a public
@@ -330,7 +330,7 @@ each stage of the report.
 | `CcbLog`: `websocket-upgrade` fails with 401 | the CCB host does not accept the token: check the pool signing key |
 | `CcbLog`: `far-broker-cedar` fails, `check that the client's tokens have iss matching server TrustDomain` | the token's issuer is not the pool's `TRUST_DOMAIN`: set the frontend host's `TRUST_DOMAIN` |
 | CCB host `CcbLog`: `register denied` … `authorization denied for command` | `CCB.ALLOW_ADVERTISE_STARTD` on the CCB host does not admit the glidein's identity |
-| CCB host `CcbLog`: `proxy-connect denied` | the CCB host's `htc-ccb` is 0.7.0 or earlier, which authorizes relaying only at `DAEMON` |
+| CCB host `CcbLog`: `proxy-connect denied` | the CCB host's `htc-ccb` is 0.8.0 or earlier, which authorizes relaying only at `DAEMON` |
 | glidein `StartdLog`: `Can't resolve collector` | the worker node cannot resolve the collector's name: give it by address ([Part A, step 5](#5-the-collector-address)) |
 | glidein `CcbLog`: `target host "…" not permitted` | the CCB host's `CCB_OUTBOUND_TARGET_ALLOWLIST` lacks that address or name |
 | glidein `StartdLog`: `DENIED authorization of server 'unauthenticated@unmapped/127.0.0.1' (I am acting as the client)` | `STARTD.ALLOW_CLIENT` does not admit the glidein's broker: use the current `htc_ccb_setup.sh` |
