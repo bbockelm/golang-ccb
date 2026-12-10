@@ -17,7 +17,7 @@
          <match_attrs>
          </match_attrs>
          <schedds>
-            <schedd DN="/CN=pool.test" fullname="pool.test"/>
+            <schedd DN="/CN=ap.test" fullname="ap.test"/>
          </schedds>
       </job>
    </match>

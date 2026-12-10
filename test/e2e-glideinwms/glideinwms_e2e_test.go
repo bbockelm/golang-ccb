@@ -24,10 +24,9 @@ import (
 const (
 	site    = "E2E_HPC"
 	carrier = "ccb.pool.test:443"
-	// pool.sh records how the outside htc-ccb is addressed: its own port, or
-	// a prefix of its shared-port address.
-	outsideCCBFile = "/shared/pool/outside-ccb"
-	squidLog       = "/squidlogs/access.log"
+	// The outside htc-ccb, behind the pool host's shared port.
+	outsideCCB = "172.31.210.10:9618?"
+	squidLog   = "/squidlogs/access.log"
 )
 
 // condor runs an HTCondor tool and returns its standard output.
@@ -182,11 +181,6 @@ func TestGlideinJoinsThroughTunnel(t *testing.T) {
 		}
 		return true, ""
 	})
-	b, err := os.ReadFile(outsideCCBFile)
-	if err != nil {
-		t.Fatalf("reading the outside broker's address: %v", err)
-	}
-	outsideCCB := strings.TrimSpace(string(b))
 	for _, ad := range ads {
 		contact := ccbContact(ad[1])
 		t.Logf("glidein %s advertises %s (CCBID %s)", ad[0], ad[1], contact)

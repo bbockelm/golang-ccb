@@ -5,7 +5,7 @@ set -euo pipefail
 . /opt/e2e/common.sh
 
 home=/var/lib/gwms-frontend
-wait_for /shared/pool/ready /shared/factory/ready
+wait_for /shared/pool/ready /shared/factory/running
 
 # Credentials: to query the pool, to talk to the factory, and the pool's key
 # to sign glidein IDTOKENs with.

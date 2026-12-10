@@ -35,6 +35,8 @@ until condor_status -collector >/dev/null 2>&1; do sleep 2; done
 log "starting the factory"
 gwms-factory upgrade
 gwms-factory start
+# The frontend's startup check queries this collector.
+touch "$out/running"
 follow_logs /var/log/gwms-factory/server/factory/factory.err.log \
 	/var/log/gwms-factory/server/factory/group_0.err.log \
 	/var/log/condor/GridManagerLog.schedd_glideins2.gfactory
