@@ -743,7 +743,7 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		} else if tok, ok := cfg.Get("CCB_CARRIER_TOKEN"); ok && tok != "" {
 			cc.token = tok
 		} else {
-			cc.tokenSource = ccbserver.DiscoverBearerToken
+			cc.tokenSource = ccbserver.BearerTokenSource(clientTokenDir(cfg))
 		}
 		if caFile, ok := cfg.Get("CCB_CARRIER_CA_FILE"); ok && caFile != "" {
 			tlsc, err := loadCarrierClientTLS(caFile)
@@ -777,6 +777,17 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 // proxy that requires authentication. It is a file rather than a config value
 // because the configuration is world-readable, and it is re-read per dial so a
 // rotated credential is picked up without a restart.
+// clientTokenDir is the IDTOKEN directory htc-ccb's CEDAR client resolves from
+// SEC_TOKEN_DIRECTORY or SEC_TOKEN_SYSTEM_DIRECTORY, so the carrier presents a
+// token from the same place. It is "" if the client config cannot be built.
+func clientTokenDir(cfg *config.Config) string {
+	sec, err := htcondor.GetSecurityConfig(cfg, ccb.CommandRegister, "CLIENT")
+	if err != nil || sec == nil {
+		return ""
+	}
+	return sec.TokenDir
+}
+
 func buildCarrierProxy(cfg *config.Config) (func(*http.Request) (*url.URL, error), string, error) {
 	raw := ""
 	if v, ok := cfg.Get("CCB_CARRIER_PROXY"); ok {

@@ -35,7 +35,7 @@ flowchart LR
 |---|---|
 | GlideinWMS frontend | 3.11 or later (the `IdTokenGenerator` credential `scope` setting) |
 | HTCondor in the glidein | 25.14 / 26.0 or later (`OUTBOUND_CCB_ADDRESS`) |
-| HTCondor on the access points | 26.3.0 or later (HTCONDOR-4102) |
+| HTCondor on the access points | 26.3.0 or later; or 26.0.1 or later with the schedd behind a CCB (HTCONDOR-4102) |
 | `htc-ccb` | later than 0.7.0 on the CCB host (binds port 443); the same release in the glidein |
 
 The schedd reaches a tunneled startd through a nested CCB contact
@@ -43,6 +43,17 @@ The schedd reaches a tunneled startd through a nested CCB contact
 address does not follow the nested contact and the claim fails. The same applies
 to tools run on the access point that contact a glidein directly, such as
 `condor_ssh_to_job`.
+
+From 26.0.1, a schedd that is itself behind a CCB does follow it. To use such
+an access point, register the schedd and its shadows with the pool's CCB:
+
+```
+SCHEDD.CCB_ADDRESS = ccb.example.org:9619
+SHADOW.CCB_ADDRESS = ccb.example.org:9619
+PRIVATE_NETWORK_NAME = <a name for the access point's network>
+```
+
+Each running shadow then holds a connection to the CCB.
 
 The glidein's HTCondor version comes from the factory's tarball. If the factory
 offers more than one, select it with the `CONDOR_VERSION` attribute in the
@@ -182,7 +193,6 @@ systemctl reload gwms-frontend
 | `CCB_OUTBOUND_PROXY` | `True` |
 | `CCB_CARRIER_PROXY` | the proxy, if one is set |
 | `CCB_CARRIER_CA_FILE` | `ca.pem`, if the tarball has it |
-| `CCB_ENVIRONMENT` | `SEC_TOKEN_DIRECTORY=$(SEC_TOKEN_DIRECTORY)` |
 | `CCB.SEC_DEFAULT_AUTHENTICATION_METHODS` | `FS` |
 | `CCB.ALLOW_DAEMON`, `CCB.ALLOW_READ` | the glidein's own user |
 | `STARTD.ALLOW_CLIENT` | GlideinWMS's list, plus `unauthenticated@unmapped/127.0.0.1` (the broker) |
@@ -326,7 +336,7 @@ each stage of the report.
 | glidein `StartdLog`: `DENIED authorization of server 'unauthenticated@unmapped/127.0.0.1' (I am acting as the client)` | `STARTD.ALLOW_CLIENT` does not admit the glidein's broker: use the current `htc_ccb_setup.sh` |
 | glidein `StartdLog`: `CCBClient: failed to start connect to outbound CCB` | `OUTBOUND_CCB_ADDRESS` is not in angle brackets |
 | schedd log: `refused streaming request` … `request missing ClaimId or MyAddress` | the CCB host's `htc-ccb` is 0.7.0 or earlier |
-| startd in the pool, jobs never start, schedd log shows a failed connection to the startd | the schedd is older than 26.3.0 |
+| startd in the pool, jobs never start, schedd log shows a failed connection to the startd | the schedd is older than 26.3.0 and not behind a CCB; see [Requirements](#requirements) |
 
 ## Test
 

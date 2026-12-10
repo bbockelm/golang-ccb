@@ -120,10 +120,6 @@ if [[ -n "$keepalive" ]]; then
 	set_knob HTC_CCB_KEEPALIVE_KNOB CCB_CARRIER_KEEPALIVE "$keepalive"
 fi
 
-# The carrier presents the glidein's IDTOKEN. htc-ccb looks for it through
-# SEC_TOKEN_DIRECTORY in its environment, which the master sets from this.
-set_knob HTC_CCB_ENVIRONMENT CCB_ENVIRONMENT "\"SEC_TOKEN_DIRECTORY=\$(SEC_TOKEN_DIRECTORY)\""
-
 # The glidein's daemons reach the broker on loopback and prove who they are
 # with FS: the broker cannot verify their IDTOKEN, having no signing key.
 # Only this glidein's own account may register or relay through it.
@@ -134,7 +130,9 @@ set_knob HTC_CCB_ALLOW_DAEMON CCB.ALLOW_DAEMON "${me}@*"
 set_knob HTC_CCB_ALLOW_READ CCB.ALLOW_READ "${me}@*"
 set_knob HTC_CCB_EP_CLIENT_METHODS SEC_CLIENT_AUTHENTICATION_METHODS "\$(SEC_DEFAULT_AUTHENTICATION_METHODS), FS"
 # FS authenticates only the client, so the startd sees the broker as
-# unauthenticated@unmapped. GlideinWMS's condor_config template sets
+# unauthenticated@unmapped. (The master's family session would identify it,
+# but a daemon registers with its CCB on a fresh session, never the family
+# one.) GlideinWMS's condor_config template sets
 # STARTD.ALLOW_CLIENT, the servers the startd will talk to; add the broker, on
 # loopback only. A template without it allows every server already.
 work_dir=$(gconfig_get GLIDEIN_WORK_DIR "$glidein_config")
