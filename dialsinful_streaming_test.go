@@ -18,9 +18,10 @@ import (
 // the broker actually established a streaming splice (rather than inferring it
 // from configuration).
 type logCatcher struct {
-	mu    sync.Mutex
-	msgs  []string
-	lines []string // the same records with their attributes, for dump
+	mu      sync.Mutex
+	msgs    []string
+	lines   []string      // the same records with their attributes, for dump
+	changed chan struct{} // closed, and replaced, by each record
 }
 
 func (l *logCatcher) Enabled(context.Context, slog.Level) bool { return true }
@@ -38,6 +39,10 @@ func (l *logCatcher) Handle(_ context.Context, r slog.Record) error {
 	l.mu.Lock()
 	l.msgs = append(l.msgs, r.Message)
 	l.lines = append(l.lines, line)
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
+	}
 	l.mu.Unlock()
 	return nil
 }
@@ -60,12 +65,41 @@ func (l *logCatcher) WithGroup(string) slog.Handler      { return l }
 func (l *logCatcher) saw(msg string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.sawLocked(msg)
+}
+
+func (l *logCatcher) sawLocked(msg string) bool {
 	for _, m := range l.msgs {
 		if m == msg {
 			return true
 		}
 	}
 	return false
+}
+
+// sawWithin reports whether msg is logged within d. The broker can put a
+// reply on the wire before it logs what follows it, so a test that has its
+// reply may still be ahead of the log.
+func (l *logCatcher) sawWithin(msg string, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		l.mu.Lock()
+		if l.sawLocked(msg) {
+			l.mu.Unlock()
+			return true
+		}
+		if l.changed == nil {
+			l.changed = make(chan struct{})
+		}
+		changed := l.changed
+		l.mu.Unlock()
+		select {
+		case <-changed:
+		case <-timer.C:
+			return l.saw(msg)
+		}
+	}
 }
 
 // startTestServerWithLog starts a CCB broker whose operational logs are captured

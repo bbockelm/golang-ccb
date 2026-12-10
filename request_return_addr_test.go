@@ -60,7 +60,8 @@ func TestStreamingRequestWithEmptyReturnAddress(t *testing.T) {
 	if !ok || errStr != "" {
 		t.Fatalf("broker refused the request: Result=%v %q", ok, errStr)
 	}
-	if !rec.saw("proxy splice established") {
+	// The reply is written before the splice is logged.
+	if !rec.sawWithin("proxy splice established", 5*time.Second) {
 		t.Fatal("broker did not log a streaming proxy splice")
 	}
 }
