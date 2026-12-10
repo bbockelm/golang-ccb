@@ -24,36 +24,41 @@ flowchart LR
         end
         INSIDE -->|"CONNECT ccb.example.org:443"| SQUID[site proxy]
     end
-    SQUID -->|wss| OUTSIDE["htc-ccb on the CCB host<br/>:443 wss · :9619 CEDAR"]
+    SQUID -->|wss| OUTSIDE["htc-ccb on the CCB host<br/>:443 wss · :9618 shared port"]
     OUTSIDE --> COLLECTOR[collector]
-    SCHEDD[schedd] -->|"CCB contact<br/>ccb.example.org:9619#…#…"| OUTSIDE
+    SCHEDD[schedd] -->|"CCB contact<br/>(CCB host)#…#…"| OUTSIDE
 ```
 
 ## Requirements
 
 | Component | Version |
 |---|---|
-| GlideinWMS frontend | 3.11 or later (the `IdTokenGenerator` credential `scope` setting) |
+| GlideinWMS frontend | 3.11 or later (the `IdTokenGenerator` credential) |
 | HTCondor in the glidein | 25.14 / 26.0 or later (`OUTBOUND_CCB_ADDRESS`) |
 | HTCondor on the access points | 26.3.0 or later; or 26.0.1 or later with the schedd behind a CCB (HTCONDOR-4102) |
-| `htc-ccb` | later than 0.7.0 on the CCB host (binds port 443); the same release in the glidein |
+| `htc-ccb` | 0.8.0 or later on the CCB host; the same release in the glidein |
 
-The schedd reaches a tunneled startd through a nested CCB contact
-(`ccb.example.org:9619#<id>#<id>`). Before 26.3.0, a schedd with a public
+The schedd reaches a tunneled startd through a nested CCB contact: the CCB
+host's address, then `#<id>#<id>`. Before 26.3.0, a schedd with a public
 address does not follow the nested contact and the claim fails. The same applies
 to tools run on the access point that contact a glidein directly, such as
 `condor_ssh_to_job`.
 
-From 26.0.1, a schedd that is itself behind a CCB does follow it. To use such
-an access point, register the schedd and its shadows with the pool's CCB:
+From 26.0.1, a schedd that is itself behind a CCB does follow it, if the CCB
+host's broker has a port of its own ([Part B, step 3](#3-configuration)). To
+use such an access point, register the schedd and its shadows with that broker:
 
 ```
+SCHEDD.USE_SHARED_PORT = False
+SHADOW.USE_SHARED_PORT = False
 SCHEDD.CCB_ADDRESS = ccb.example.org:9619
 SHADOW.CCB_ADDRESS = ccb.example.org:9619
 PRIVATE_NETWORK_NAME = <a name for the access point's network>
 ```
 
-Each running shadow then holds a connection to the CCB.
+Under the shared port, `condor_shared_port` registers with the CCB in place of
+the schedd, and the schedd does not follow the contact. Each running shadow
+holds a connection to the CCB.
 
 The glidein's HTCondor version comes from the factory's tarball. If the factory
 offers more than one, select it with the `CONDOR_VERSION` attribute in the
@@ -100,20 +105,17 @@ architecture.
 
 ### 2. The glidein's token
 
-The glidein's broker relays the glidein's outbound connections (collector
-updates, the starter's connection to the shadow) through the CCB host with
-`CCB_PROXY_CONNECT`. The CCB host authorizes that command at `DAEMON`, as the
-HTCondor CCB does. The default glidein IDTOKEN scope is
-`READ ADVERTISE_STARTD ADVERTISE_MASTER`, so the group generates its own token
-with `DAEMON` added:
+The glidein's broker registers with the CCB host and relays the glidein's
+outbound connections through it, using the glidein's IDTOKEN. The default scope
+(`READ ADVERTISE_STARTD ADVERTISE_MASTER`) is enough. The group generates the
+token, signed with the pool's key:
 
 ```xml
 <security>
    <credentials>
       <credential absfname="IdTokenGenerator" type="generator" purpose="callback" trust_domain="grid"
                   context="{'type': 'idtoken',
-                            'password': '/var/lib/gwms-frontend/passwords.d/POOL',
-                            'scope': 'condor:/READ condor:/ADVERTISE_STARTD condor:/ADVERTISE_MASTER condor:/DAEMON'}"/>
+                            'password': '/var/lib/gwms-frontend/passwords.d/POOL'}"/>
    </credentials>
 </security>
 ```
@@ -125,7 +127,7 @@ with `DAEMON` added:
   the pool's. GlideinWMS 3.11.5 and later also accept `'issuer': '<pool trust
   domain>'` in the context.
 - The frontend reuses a generated token until it expires (24 hours by default).
-  After changing the scope or issuer, remove the cached tokens:
+  After changing the key or issuer, remove the cached tokens:
   `rm /var/lib/gwms-frontend/cache/IdTokenGenerator_*`.
 - The token's identity is `<GLIDEIN_Site>@<frontend host>`. Part B authorizes
   it.
@@ -209,8 +211,8 @@ glidein's `stderr` and in the factory's glidein logs.
 ## Part B: the CCB host
 
 The tunnel ends at an `htc-ccb` on a host that the site's proxy can reach on
-port 443 and that the pool's access points can reach on the broker's CEDAR
-port. This can be the host that already runs the pool's CCB. Existing glideins
+port 443 and that the pool's access points can reach on its shared port. This
+can be the pool's central manager. Existing glideins
 continue to use the existing CCB.
 
 ### 1. Install
@@ -247,9 +249,6 @@ DAEMON_LIST    = $(DAEMON_LIST), CCB
 DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB_LOG = $(LOG)/CcbLog
 
-# The broker's CEDAR port. A collector on this host keeps 9618.
-CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.example.org:9619
-
 # Tunnels from the glideins.
 CCB_CARRIER_LISTEN   = wss://0.0.0.0:443/ccb/tunnel
 CCB_CARRIER_TLS_CERT = /etc/condor/ccb/tls.crt
@@ -261,10 +260,20 @@ CCB_OUTBOUND_PROXY = True
 CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.0/24, *.pool.example.org
 
 # The glideins' token identity, <GLIDEIN_Site>@<frontend host>.
-CCB.ALLOW_DAEMON = $(ALLOW_DAEMON), *@frontend.example.org
+CCB.ALLOW_ADVERTISE_STARTD = $(ALLOW_ADVERTISE_STARTD), *@frontend.example.org
 
 CCB_SESSION_CACHE_FILE = $(SPOOL)/htc-ccb-sessions.db
 VALID_SPOOL_FILES      = $(VALID_SPOOL_FILES) htc-ccb-sessions.db*
+```
+
+The broker takes an endpoint on the host's shared port, and the access points
+reach it there. Give it a port of its own if the host has
+`USE_SHARED_PORT = False`, or if an access point older than 26.3.0 uses it
+([Requirements](#requirements)): those schedds cannot follow a nested contact
+through a shared-port address.
+
+```condor
+CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.example.org:9619
 ```
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` matches targets as the glideins' daemons write
@@ -284,7 +293,7 @@ the same identity.
 | Port | From |
 |---|---|
 | 443/tcp | the sites' proxies |
-| 9619/tcp (the `-public` port) | the pool's access points |
+| 9618/tcp, the shared port (open already on a central manager); or the `CCB_ARGS` port | the pool's access points |
 
 ### 5. Start
 
@@ -305,7 +314,7 @@ condor_status -startd -constraint 'GLIDEIN_Site == "SITE"' -af Name CCBID
 ```
 
 ```
-slot1@glidein_12345@wn042.site.example   ccb.example.org:9619#1#3#2
+slot1@glidein_12345@wn042.site.example   192.0.2.20:9618?addrs=192.0.2.20-9618&alias=ccb.example.org&noUDP&sock=ccb#1#3#2
 ```
 
 The glidein's broker writes a carrier report to its `CcbLog` at startup. Run
@@ -330,13 +339,16 @@ each stage of the report.
 | `CcbLog`: `tls` fails with `unknown authority` | the worker nodes do not trust the CCB host's CA: add `ca.pem` to the tarball |
 | `CcbLog`: `websocket-upgrade` fails with 401 | the CCB host does not accept the token: check the pool signing key |
 | `CcbLog`: `far-broker-cedar` fails, `check that the client's tokens have iss matching server TrustDomain` | the token's issuer is not the pool's `TRUST_DOMAIN`: set the frontend host's `TRUST_DOMAIN` |
-| CCB host `CcbLog`: `register denied` … `authorization denied for command` | `CCB.ALLOW_DAEMON` on the CCB host does not admit the glidein's identity, or the token lacks `DAEMON` scope |
+| CCB host `CcbLog`: `register denied` … `authorization denied for command` | `CCB.ALLOW_ADVERTISE_STARTD` on the CCB host does not admit the glidein's identity |
+| CCB host `CcbLog`: `proxy-connect denied` | the CCB host's `htc-ccb` is 0.7.0 or earlier, which authorizes relaying only at `DAEMON` |
 | glidein `StartdLog`: `Can't resolve collector` | the worker node cannot resolve the collector's name: give it by address ([Part A, step 5](#5-the-collector-address)) |
 | glidein `CcbLog`: `target host "…" not permitted` | the CCB host's `CCB_OUTBOUND_TARGET_ALLOWLIST` lacks that address or name |
 | glidein `StartdLog`: `DENIED authorization of server 'unauthenticated@unmapped/127.0.0.1' (I am acting as the client)` | `STARTD.ALLOW_CLIENT` does not admit the glidein's broker: use the current `htc_ccb_setup.sh` |
 | glidein `StartdLog`: `CCBClient: failed to start connect to outbound CCB` | `OUTBOUND_CCB_ADDRESS` is not in angle brackets |
 | schedd log: `refused streaming request` … `request missing ClaimId or MyAddress` | the CCB host's `htc-ccb` is 0.7.0 or earlier |
 | startd in the pool, jobs never start, schedd log shows a failed connection to the startd | the schedd is older than 26.3.0 and not behind a CCB; see [Requirements](#requirements) |
+| schedd log: `Invalid address: ccb.example.org:9619#<id>#<id>` | the schedd is older than 26.3.0 and under the shared port: set `SCHEDD.USE_SHARED_PORT = False` and `SHADOW.USE_SHARED_PORT = False` ([Requirements](#requirements)) |
+| schedd log: `Failed to send CCB_REQUEST` to an address ending in `sock=…#<id>#<id>` | the schedd is older than 26.3.0 and the CCB host's broker is behind the shared port: give it a port of its own ([Part B, step 3](#3-configuration)) |
 
 ## Test
 

@@ -22,10 +22,12 @@ import (
 )
 
 const (
-	site       = "E2E_HPC"
-	carrier    = "ccb.pool.test:443"
-	outsideCCB = "ccb.pool.test:9619"
-	squidLog   = "/squidlogs/access.log"
+	site    = "E2E_HPC"
+	carrier = "ccb.pool.test:443"
+	// pool.sh records how the outside htc-ccb is addressed: its own port, or
+	// a prefix of its shared-port address.
+	outsideCCBFile = "/shared/pool/outside-ccb"
+	squidLog       = "/squidlogs/access.log"
 )
 
 // condor runs an HTCondor tool and returns its standard output.
@@ -180,6 +182,11 @@ func TestGlideinJoinsThroughTunnel(t *testing.T) {
 		}
 		return true, ""
 	})
+	b, err := os.ReadFile(outsideCCBFile)
+	if err != nil {
+		t.Fatalf("reading the outside broker's address: %v", err)
+	}
+	outsideCCB := strings.TrimSpace(string(b))
 	for _, ad := range ads {
 		contact := ccbContact(ad[1])
 		t.Logf("glidein %s advertises %s (CCBID %s)", ad[0], ad[1], contact)
@@ -190,7 +197,7 @@ func TestGlideinJoinsThroughTunnel(t *testing.T) {
 		// Every broker in the contact must be the tunnel: the outside broker,
 		// then the carrier pipe, the glidein's broker and the startd.
 		for _, c := range strings.Fields(contact) {
-			if !strings.HasPrefix(c, outsideCCB+"#") || strings.Count(c, "#") < 2 {
+			if !strings.HasPrefix(c, outsideCCB) || strings.Count(c, "#") < 2 {
 				t.Errorf("glidein %s's contact %q is not nested under %s", ad[0], c, outsideCCB)
 			}
 		}
