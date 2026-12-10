@@ -17,7 +17,7 @@
          <match_attrs>
          </match_attrs>
          <schedds>
-            <schedd DN="/CN=pool.test" fullname="pool.test"/>
+            <schedd DN="/CN=ap.test" fullname="ap.test"/>
          </schedds>
       </job>
    </match>
@@ -58,11 +58,8 @@
          </match>
          <security>
             <credentials>
-               <!-- The glidein's IDTOKEN. Its broker registers and relays
-                    through the outside broker at DAEMON, which the default
-                    scope (READ, ADVERTISE_STARTD, ADVERTISE_MASTER) lacks. -->
                <credential absfname="IdTokenGenerator" type="generator" purpose="callback" trust_domain="grid"
-                           context="{'type': 'idtoken', 'password': '/var/lib/gwms-frontend/passwords.d/POOL', 'issuer': 'pool.test', 'scope': 'condor:/READ condor:/ADVERTISE_STARTD condor:/ADVERTISE_MASTER condor:/DAEMON'}"/>
+                           context="{'type': 'idtoken', 'password': '/var/lib/gwms-frontend/passwords.d/POOL', 'issuer': 'pool.test'}"/>
             </credentials>
          </security>
          <attrs>

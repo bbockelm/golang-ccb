@@ -55,8 +55,8 @@ COPY --chown=frontend:frontend test/e2e-glideinwms/config/frontend.xml /etc/gwms
 COPY test/e2e-glideinwms/scripts/frontend.sh /opt/e2e/
 CMD ["/bin/bash", "/opt/e2e/frontend.sh"]
 
-# The pool runs an HTCondor that can reach a startd behind a nested contact
-# (26.0.1 or later; see pool.sh). The RPMs supply its shared libraries and the
+# The pool and the access point run an HTCondor that can reach a startd behind
+# a nested contact (26.0.1 or later; see ap.sh). The RPMs supply its shared libraries and the
 # condor account; build-ap-condor.sh supplies the tarball.
 FROM osg AS pool
 RUN dnf -y --enablerepo=osg-upcoming install condor && dnf clean all
@@ -68,7 +68,7 @@ ENV PATH=/usr/local/condor/bin:/usr/local/condor/sbin:$PATH
 COPY --from=build /out/htc-ccb /usr/sbin/htc-ccb
 COPY packaging/htc-ccb.conf /etc/condor/config.d/50-htc-ccb.conf
 COPY --from=build /out/glideinwms-e2e.test /usr/local/bin/glideinwms-e2e.test
-COPY test/e2e-glideinwms/scripts/pool.sh /opt/e2e/
+COPY test/e2e-glideinwms/scripts/pool.sh test/e2e-glideinwms/scripts/ap.sh /opt/e2e/
 CMD ["/bin/bash", "/opt/e2e/pool.sh"]
 
 FROM debian:12-slim AS squid

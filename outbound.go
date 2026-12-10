@@ -123,7 +123,7 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 }
 
 // handleProxyConnect services CCB_PROXY_CONNECT -- CCB tunneling's outbound mode.
-// An authenticated, DAEMON-authorized requester asks the broker to dial a target
+// An authenticated requester, authorized at DAEMON or an ADVERTISE_* level, asks the broker to dial a target
 // (addressed by Sinful, not a registered CCBID) and splice. The broker validates
 // the target against its allow-list, dials it, replies {Result}, then relays
 // opaque bytes: it disables its own session crypto by splicing the raw sockets,

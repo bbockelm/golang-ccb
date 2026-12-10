@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	site       = "E2E_HPC"
-	carrier    = "ccb.pool.test:443"
-	outsideCCB = "ccb.pool.test:9619"
+	site    = "E2E_HPC"
+	carrier = "ccb.pool.test:443"
+	// The outside htc-ccb, behind the pool host's shared port.
+	outsideCCB = "172.31.210.10:9618?"
 	squidLog   = "/squidlogs/access.log"
 )
 
@@ -190,7 +191,7 @@ func TestGlideinJoinsThroughTunnel(t *testing.T) {
 		// Every broker in the contact must be the tunnel: the outside broker,
 		// then the carrier pipe, the glidein's broker and the startd.
 		for _, c := range strings.Fields(contact) {
-			if !strings.HasPrefix(c, outsideCCB+"#") || strings.Count(c, "#") < 2 {
+			if !strings.HasPrefix(c, outsideCCB) || strings.Count(c, "#") < 2 {
 				t.Errorf("glidein %s's contact %q is not nested under %s", ad[0], c, outsideCCB)
 			}
 		}

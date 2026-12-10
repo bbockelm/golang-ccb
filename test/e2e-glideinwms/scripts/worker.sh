@@ -10,12 +10,12 @@ mkdir -p "$out"
 # Record what the node can reach before anything else runs. If a direct path
 # to the pool exists, every later assertion is vacuous.
 check() {
-	if getent hosts pool.test >/dev/null || getent hosts ccb.pool.test >/dev/null; then
+	if getent hosts pool.test >/dev/null || getent hosts ccb.pool.test >/dev/null || getent hosts ap.test >/dev/null; then
 		echo "resolves pool names"; return
 	fi
-	for port in 443 9618 9619; do
-		if timeout 3 bash -c "</dev/tcp/$POOL_IP/$port" 2>/dev/null; then
-			echo "reached $POOL_IP:$port directly"; return
+	for target in $POOL_IP:443 $POOL_IP:9618 $AP_IP:9618; do
+		if timeout 3 bash -c "</dev/tcp/${target%:*}/${target#*:}" 2>/dev/null; then
+			echo "reached $target directly"; return
 		fi
 	done
 	echo ok

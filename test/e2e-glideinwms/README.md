@@ -3,13 +3,14 @@
 A stock GlideinWMS factory and frontend send glideins to a worker node whose
 only route out is a squid proxy. The glideins run `htc-ccb` as configured in
 [docs/GLIDEINWMS.md](../../docs/GLIDEINWMS.md) and join the pool through a
-`wss://` tunnel. A job submitted on the pool runs on a glidein.
+`wss://` tunnel. A job submitted on the access point runs on a glidein.
 
 ## Containers
 
 | Service | Network | Runs |
 |---|---|---|
-| `pool` | pub | collector, negotiator, schedd, `htc-ccb` with the carrier on 443 (the CCB host); the test binary |
+| `pool` | pub | collector, negotiator, and `htc-ccb` with the carrier on 443 (the CCB host), all behind the shared port |
+| `ap` | pub | the schedd, behind the shared port; the test binary |
 | `factory` | pub | `glideinwms-factory` (OSG 25 upcoming), unchanged apart from its entry |
 | `frontend` | pub | `glideinwms-vofrontend` with the `tunnel` group |
 | `site` | pub, hpc | a Condor-C schedd and central manager for the worker |
@@ -22,10 +23,11 @@ The `hpc` network is internal.
 
 In order, in `glideinwms_e2e_test.go`:
 
-1. The worker cannot resolve the pool's names or connect to the pool's ports.
+1. The worker cannot resolve the pool's names or connect to the pool's or the
+   access point's ports.
 2. A job submitted as `alice` is queued.
 3. A glidein startd from `E2E_HPC` advertises to the collector with a nested
-   CCB contact through `ccb.pool.test:9619`.
+   CCB contact through the pool's htc-ccb.
 4. The squid log shows `CONNECT` only to `ccb.pool.test:443`, and the glidein's
    downloads from the factory and frontend.
 5. The job completes on the glidein and returns its input.
@@ -36,7 +38,7 @@ The pool's HTCondor must be 26.0.1 or later. Download a release:
 
 ```sh
 ./build-ap-condor.sh --release 26.1.0
-docker compose up --build --abort-on-container-exit --exit-code-from pool
+docker compose up --build --abort-on-container-exit --exit-code-from ap
 docker compose down -v
 ```
 
@@ -47,8 +49,8 @@ or build one from an HTCondor checkout (about 20 minutes, in a container):
 ```
 
 Before 26.3.0 the schedd follows the glidein's nested contact only while it is
-behind a CCB, so `pool.sh` registers the schedd and its shadows with the pool's
-CCB. From 26.3.0 the schedd keeps its public address.
+behind a CCB, so `ap.sh` puts the access point behind the pool's collector
+(`CCB_ADDRESS = $(COLLECTOR_HOST)`). From 26.3.0 it keeps its public address.
 
 A run takes 10–15 minutes after the images are built; most of it is glidein
 startup. The exit status is the test's.
