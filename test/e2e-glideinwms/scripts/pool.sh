@@ -29,7 +29,7 @@ TRUST_DOMAIN = pool.test
 UID_DOMAIN = pool.test
 FILESYSTEM_DOMAIN = pool.test
 DAEMON_LIST = MASTER, COLLECTOR, NEGOTIATOR, SCHEDD
-USE_SHARED_PORT = False
+USE_SHARED_PORT = True
 NETWORK_INTERFACE = 172.31.210.10
 NEGOTIATOR_INTERVAL = 20
 SCHEDD_INTERVAL = 15
@@ -50,11 +50,35 @@ ALLOW_ADVERTISE_MASTER = *@frontend.test, condor@pool.test, root@pool.test
 ALLOW_ADVERTISE_SCHEDD = condor@pool.test, root@pool.test
 CFG
 
+# Before 26.3.0 a daemon reaches a tunneled startd only while it is itself
+# behind a CCB, and then only through a broker with a port of its own: such a
+# schedd cannot follow a nested contact through a shared-port address. From
+# 26.3.0 the broker sits behind the host's shared port.
+read -r major minor patch < <(condor_version | awk 'NR==1{split($2, v, "."); print v[1], v[2], v[3]}')
+if (( major < 26 || (major == 26 && minor < 3) )); then
+	log "HTCondor $major.$minor.$patch: the CCB on port 9619, with the schedd and shadows behind it"
+	ccb_args="CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.pool.test:9619"
+	echo "ccb.pool.test:9619" > "$out/outside-ccb"
+	# Off the shared port, or condor_shared_port registers with the CCB in
+	# their place and they never learn their CCB contact.
+	cat > /etc/condor/config.d/30-ap-behind-ccb.conf <<CFG
+SCHEDD.USE_SHARED_PORT = False
+SHADOW.USE_SHARED_PORT = False
+SCHEDD.CCB_ADDRESS = ccb.pool.test:9619
+SHADOW.CCB_ADDRESS = ccb.pool.test:9619
+PRIVATE_NETWORK_NAME = pool.test
+CFG
+else
+	log "HTCondor $major.$minor.$patch: the CCB behind the shared port"
+	ccb_args=""
+	echo "172.31.210.10:9618?" > "$out/outside-ccb"
+fi
+
 # What the document tells a pool administrator to add to the CCB host.
 cat > /etc/condor/config.d/60-ccb-carrier.conf <<CFG
 DAEMON_LIST = \$(DAEMON_LIST), CCB
 DC_DAEMON_LIST = \$(DC_DAEMON_LIST) +CCB
-CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.pool.test:9619
+$ccb_args
 
 CCB_CARRIER_LISTEN = wss://0.0.0.0:443/ccb/tunnel
 CCB_CARRIER_TLS_CERT = /etc/condor/ccb/tls.crt
@@ -63,22 +87,8 @@ CCB_CARRIER_TLS_KEY = /etc/condor/ccb/tls.key
 CCB_OUTBOUND_PROXY = True
 CCB_OUTBOUND_TARGET_ALLOWLIST = ${POOL_SUBNET:-172.31.210.0/24}, pool.test
 
-# Each glidein's broker registers and relays at DAEMON, as its glidein.
-CCB.ALLOW_DAEMON = \$(ALLOW_DAEMON), *@frontend.test
 CCB_DEBUG = D_FULLDEBUG
 CFG
-
-# Before 26.3.0 a daemon reaches a tunneled startd only while it is itself
-# behind a CCB, so put the schedd and its shadows behind the pool's.
-read -r major minor patch < <(condor_version | awk 'NR==1{split($2, v, "."); print v[1], v[2], v[3]}')
-if (( major < 26 || (major == 26 && minor < 3) )); then
-	log "HTCondor $major.$minor.$patch: registering the schedd and shadows with the pool's CCB"
-	cat > /etc/condor/config.d/30-ap-behind-ccb.conf <<CFG
-SCHEDD.CCB_ADDRESS = ccb.pool.test:9619
-SHADOW.CCB_ADDRESS = ccb.pool.test:9619
-PRIVATE_NETWORK_NAME = pool.test
-CFG
-fi
 
 # The pool's signing key, and the frontend's credential for this pool.
 make_key /etc/condor/passwords.d/POOL

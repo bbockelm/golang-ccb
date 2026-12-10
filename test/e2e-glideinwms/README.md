@@ -25,7 +25,8 @@ In order, in `glideinwms_e2e_test.go`:
 1. The worker cannot resolve the pool's names or connect to the pool's ports.
 2. A job submitted as `alice` is queued.
 3. A glidein startd from `E2E_HPC` advertises to the collector with a nested
-   CCB contact through `ccb.pool.test:9619`.
+   CCB contact through the pool's htc-ccb: behind the shared port, or on port
+   9619 when the pool's HTCondor is older than 26.3.0.
 4. The squid log shows `CONNECT` only to `ccb.pool.test:443`, and the glidein's
    downloads from the factory and frontend.
 5. The job completes on the glidein and returns its input.
@@ -47,8 +48,9 @@ or build one from an HTCondor checkout (about 20 minutes, in a container):
 ```
 
 Before 26.3.0 the schedd follows the glidein's nested contact only while it is
-behind a CCB, so `pool.sh` registers the schedd and its shadows with the pool's
-CCB. From 26.3.0 the schedd keeps its public address.
+behind a CCB with a port of its own, so `pool.sh` gives the pool's htc-ccb port
+9619 and registers the schedd and its shadows with it. From 26.3.0 the schedd
+keeps its public address and htc-ccb sits behind the shared port.
 
 A run takes 10–15 minutes after the images are built; most of it is glidein
 startup. The exit status is the test's.
