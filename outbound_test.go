@@ -415,6 +415,69 @@ func TestOutboundProxyUnauthorized(t *testing.T) {
 	}
 }
 
+// TestOutboundProxyAuthorizationLevels pins which authorization levels may
+// tunnel out: DAEMON and each ADVERTISE_* level that may register, but not READ.
+// A glidein's token carries ADVERTISE_STARTD and ADVERTISE_MASTER and no DAEMON.
+func TestOutboundProxyAuthorizationLevels(t *testing.T) {
+	targetIP := nonLoopbackIPv4(t)
+	for _, tc := range []struct {
+		level string
+		allow bool
+	}{
+		{"DAEMON", true},
+		{"ADVERTISE_STARTD", true},
+		{"ADVERTISE_SCHEDD", true},
+		{"ADVERTISE_MASTER", true},
+		{"READ", false},
+	} {
+		t.Run(tc.level, func(t *testing.T) {
+			served := make(chan struct{}, 1)
+			targetAddr, stopTgt := startCedarDialTarget(t, targetIP, served)
+			defer stopTgt()
+
+			// Only tc.level admits the loopback requester; every other level is
+			// confined to a netblock that excludes it.
+			cfg := testCfg{}
+			for _, level := range []string{"DAEMON", "ADVERTISE_STARTD", "ADVERTISE_SCHEDD", "ADVERTISE_MASTER", "READ"} {
+				cfg["ALLOW_"+level] = "10.0.0.0/8"
+			}
+			cfg["ALLOW_"+tc.level] = "*"
+			policy, err := authz.NewPolicy(cfg, "CCB")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv, err := New(Config{
+				PublicAddress:           ln.Addr().String(),
+				Security:                plaintextSec(),
+				Authorizer:              policy.Authorize,
+				OutboundProxy:           true,
+				OutboundTargetAllowlist: []string{targetIP + "/32"},
+				RequestTimeout:          5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { _ = srv.Serve(ctx, ln) }()
+
+			dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer dcancel()
+			err = outboundDCNop(dctx, ln.Addr().String(), "<"+targetAddr+">")
+			if tc.allow && err != nil {
+				t.Fatalf("requester authorized at %s was refused: %v", tc.level, err)
+			}
+			if !tc.allow && err == nil {
+				t.Fatalf("requester authorized only at %s was relayed", tc.level)
+			}
+		})
+	}
+}
+
 // TestOutboundProxyNextHopConfig verifies the inside-CCB config guards: a next hop
 // requires a security config, and must not point at this broker (self-loop).
 func TestOutboundProxyNextHopConfig(t *testing.T) {

@@ -569,7 +569,8 @@ func New(cfg Config) (*Server, error) {
 // session's ValidCommands after authentication (HTCondor's SECMAN ValidCommands, a
 // C++ peer needs them to reuse the session) and, when the host server has an
 // Authorizer, to authorize per command. CCB_REGISTER accepts DAEMON or any
-// ADVERTISE_* level (matching the C++ ccb_server); CCB_REQUEST needs READ.
+// ADVERTISE_* level (matching the C++ ccb_server), and so does
+// CCB_PROXY_CONNECT; CCB_REQUEST needs READ.
 // CCB_REVERSE_CONNECT is raw (no security handshake), so it is registered with
 // HandleRaw regardless of the host server's policy. For source lockouts on
 // the host's socket, install AdmitConnection and AuditHook there too.
@@ -579,10 +580,12 @@ func (s *Server) RegisterOn(cs *cedarserver.Server) {
 	cs.Handle(ccb.CommandRequest, s.handleRequest, "READ")
 	cs.HandleRaw(ccb.CommandReverseConnect, s.handleReverseConnect)
 	// Outbound tunneling (opt-in): dial a target on a requester's behalf and
-	// splice. DAEMON authorization only -- never the open level the raw
-	// reverse-connect rendezvous uses -- because it is an open-relay/SSRF risk.
+	// splice. The same levels as CCB_REGISTER -- the daemons that register
+	// are the ones that tunnel out -- and never READ or the open level the raw
+	// reverse-connect rendezvous uses, because it is an open-relay/SSRF risk.
 	if s.cfg.OutboundProxy {
-		cs.Handle(ccb.CommandProxyConnect, s.handleProxyConnect, "DAEMON")
+		cs.Handle(ccb.CommandProxyConnect, s.handleProxyConnect,
+			"DAEMON", "ADVERTISE_STARTD", "ADVERTISE_SCHEDD", "ADVERTISE_MASTER")
 	}
 	// Inbound tunneling: an inside CCB answers a master's CCB_GET_TUNNEL_ADDRESS
 	// with its derived tunnel address (Model 2 off-host CCB orchestration).
