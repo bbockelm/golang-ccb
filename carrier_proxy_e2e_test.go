@@ -56,7 +56,7 @@ func wssCarrier(t *testing.T) (url string, inner net.Listener, serverTLS, client
 // listener makes the reservation real, and the address is accepting from the
 // moment the caller has it, with no window in which a dial is refused.
 //
-// Pass the listener to the server as Config.carrierInner.
+// Pass the listener to the server as Config.CarrierInner.
 func heldCarrier(t *testing.T, scheme string) (url string, inner net.Listener) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -85,7 +85,7 @@ func startOutsideWSSCCB(t *testing.T, carrierURL string, carrierLn net.Listener,
 		OutboundProxy:           len(allowlist) > 0,
 		OutboundTargetAllowlist: allowlist,
 		CarrierListen:           carrierURL,
-		carrierInner:            carrierLn,
+		CarrierInner:            carrierLn,
 		CarrierTLS:              serverTLS,
 		CarrierTokenVerify:      carrierTokenVerifier,
 		Logger:                  slog.New(rec),

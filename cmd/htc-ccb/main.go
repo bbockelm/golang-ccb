@@ -108,6 +108,16 @@ func run() error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
+	// Bind a WebSocket carrier's port before daemon.New drops privileges: the
+	// condor user cannot bind a port below 1024, and site proxies allow
+	// CONNECT only to 443. -carrier-check and -finish-login run beside a live
+	// broker and serve no carrier, so they bind nothing.
+	var carrierLn net.Listener
+	var carrierBindErr error
+	if !*carrierCheck && *finishLogin == "" {
+		carrierLn, carrierBindErr = bindCarrierListener(cfg)
+	}
+
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
 	// its files as condor.
@@ -119,6 +129,14 @@ func run() error {
 	// Route the cedar security/server package's slog output to the daemon log so
 	// handshake diagnostics land in CcbLog rather than a discarded stderr.
 	slog.SetDefault(d.Slog())
+	if carrierLn != nil {
+		defer carrierLn.Close()
+	}
+	if carrierBindErr != nil {
+		// The server tries the bind again, as the condor user, and reports it.
+		log.Warn(logging.DestinationGeneral, "could not bind the carrier listener before dropping privileges",
+			"error", carrierBindErr)
+	}
 
 	// CCB_LISTEN / CCB_PUBLIC stand in for -listen / -public when the flag was
 	// not given. A staged broker needs them: the SSH carrier starts the remote
@@ -300,6 +318,7 @@ func run() error {
 		OutboundNextHopSecurity: nextHopSec,
 		Upstream:                upstream,
 		CarrierListen:           cc.listen,
+		CarrierInner:            carrierLn,
 		CarrierTLS:              cc.tls,
 		CarrierTokenVerify:      cc.verify,
 		CarrierUnauthenticated:  cc.unauthenticated,
@@ -598,6 +617,21 @@ func buildSessionStore(cfg *config.Config) (sessioncache.SessionStore, error) {
 // isWSCarrier reports whether addr names a WebSocket carrier (ws:// or wss://).
 func isWSCarrier(addr string) bool {
 	return strings.HasPrefix(addr, "ws://") || strings.HasPrefix(addr, "wss://")
+}
+
+// bindCarrierListener binds the TCP port of a ws:// or wss:// CCB_CARRIER_LISTEN.
+// It returns nil, nil for any other carrier, or none.
+func bindCarrierListener(cfg *config.Config) (net.Listener, error) {
+	v, _ := cfg.Get("CCB_CARRIER_LISTEN")
+	v = strings.TrimSpace(v)
+	if !isWSCarrier(v) {
+		return nil, nil
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return nil, fmt.Errorf("bad CCB_CARRIER_LISTEN %q: %w", v, err)
+	}
+	return net.Listen("tcp", u.Host)
 }
 
 // carrierSettings holds the resolved non-TCP carrier configuration for the CCB.
