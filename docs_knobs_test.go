@@ -45,6 +45,9 @@ var notAKnob = map[string]bool{
 	// *pool's* daemons. htc-ccb writes it into their configuration; it never
 	// reads it.
 	"CCB_ADDRESS": true,
+	// HTCondor's CCBListener retry interval, read by the daemons that
+	// register with the broker.
+	"CCB_RECONNECT_TIME": true,
 	// condor_master's per-daemon knobs, named <SUBSYS>_ARGS and so on. The
 	// master reads them and htc-ccb receives the result as flags.
 	"CCB_ARGS":  true,
