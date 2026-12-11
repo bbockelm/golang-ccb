@@ -186,7 +186,7 @@ systemctl reload gwms-frontend
 | Setting | Value |
 |---|---|
 | `DAEMON_LIST` | `CCB` added after `MASTER` |
-| `CCB`, `CCB_ARGS` | the unpacked binary; `-listen 127.0.0.1:<port> -public 127.0.0.1:<port>` |
+| `CCB`, `CCB_ARGS` | the unpacked binary; `-p <port> -public 127.0.0.1:<port>` |
 | `CCB_OUTBOUND_NEXT_HOP` | `HTC_CCB_NEXT_HOP` |
 | `CCB_OUTBOUND_PROXY` | `True` |
 | `CCB_CARRIER_PROXY` | the proxy, if one is set |
