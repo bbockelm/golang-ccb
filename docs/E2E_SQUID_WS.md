@@ -199,7 +199,7 @@ solved inside the broker rather than by a wrapper script.
 ```condor
 DAEMON_LIST = MASTER, CCB, STARTD
 CCB = /usr/sbin/htc-ccb
-CCB_ARGS = -listen 127.0.0.1:9700 -public 127.0.0.1:9700
+CCB_ARGS = -p 9700 -public 127.0.0.1:9700
 USE_SHARED_PORT = FALSE
 
 CCB_OUTBOUND_PROXY = TRUE
@@ -215,11 +215,13 @@ CCB_ADDRESS = 127.0.0.1:9700
 OUTBOUND_CCB_ADDRESS = <127.0.0.1:9700>
 ```
 
-The broker verifies its carrier and waits for upstream registration before
-reporting ready (§2.6), so readiness means it can do its job. A startd that
-starts first is handled by §2.4 rather than by ordering: the broker refuses to
-register it instead of handing out an address the pool cannot reach, and its
-`CCBListener` retries. `-carrier-check` is a diagnostic an administrator runs by
+`-p` has the master create the broker's port before starting any daemon, so
+the startd's registration waits for the broker rather than failing and
+retrying after `CCB_RECONNECT_TIME` (60 seconds). The broker verifies its
+carrier and waits for upstream registration before reporting ready (§2.6), so
+readiness means it can do its job. A startd that registers before the tunnel
+is up is handled by §2.4: the broker refuses to register it instead of handing
+out an address the pool cannot reach, and its `CCBListener` retries. `-carrier-check` is a diagnostic an administrator runs by
 hand, not a gate in a script — what turns "the glidein did nothing" into a line
 naming the proxy, the ACL, the certificate or the token.
 
