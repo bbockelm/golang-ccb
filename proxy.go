@@ -71,7 +71,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 	reqEp := s.limits.endpointOf(requesterConn)
 	releaseSplice, err := s.limits.acquire(kindSplices, reqEp, t.ep)
 	if err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return s.proxyFail(ctx, replyStream, requesterConn, err.Error())
 	}
 	defer releaseSplice()
@@ -82,7 +82,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 	if rc.route == "" {
 		endTarget, err = s.beginTargetRequest(ctx, t)
 		if err != nil {
-			rt.end(TraceLimited)
+			rt.limited(err)
 			return s.proxyFail(ctx, replyStream, requesterConn, err.Error())
 		}
 	}
@@ -101,7 +101,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 	}
 	if _, exists := s.proxies[connectID]; exists {
 		s.mu.Unlock()
-		rt.end(TraceBadRequest)
+		rt.malformed(auditDuplicateConnectID)
 		return s.proxyFail(ctx, replyStream, requesterConn, "duplicate connect id")
 	}
 	s.proxies[connectID] = sess
@@ -221,10 +221,11 @@ func (s *Server) proxyFail(ctx context.Context, replyStream *stream.Stream, requ
 func (s *Server) startInboundRelay(ctx context.Context, upstream net.Conn, meta ccb.InboundMeta) {
 	ctx, rt := s.traceRequest(ctx, OpInboundRelay, nil)
 	defer rt.end(TraceError) // every path below that does not report its own outcome
+	rt.relayFor(addrString(upstream), meta)
 	head, tail := splitRoute(meta.Route)
 	targetID, ok := parseTargetID(head)
 	if head == "" || !ok {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditBadRoute)
 		s.log.Warn("inbound relay: bad or empty route", "route", meta.Route)
 		_ = upstream.Close()
 		return

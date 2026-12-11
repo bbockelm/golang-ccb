@@ -308,3 +308,63 @@ func TestAuditJournalOverAuditRead(t *testing.T) {
 		t.Fatal("AUDIT_READ as alice@pool (READ) succeeded, want refused")
 	}
 }
+
+// TestAuditRequestsKnob: CCB_AUDIT_REQUESTS is off by default, and a reconfig
+// that turns it on records the next request in the journal, with who asked
+// and for what, and never the request's connect id.
+func TestAuditRequestsKnob(t *testing.T) {
+	knobs := map[string]string{
+		"LOG":                  t.TempDir(),
+		"AUDIT_FLUSH_INTERVAL": "0",
+		"ALLOW_READ":           "*",
+		"ALLOW_DAEMON":         "reader@pool",
+	}
+	b := startTestBroker(t, knobs)
+	if !b.request(b.as("alice@pool")) {
+		t.Fatal("CCB_REQUEST as alice@pool refused")
+	}
+	knobs["CCB_AUDIT_REQUESTS"] = "true"
+	b.writeConfig(knobs)
+	if !b.reconfig(b.as(authz.FamilyFQU)) {
+		t.Fatal("DC_RECONFIG refused")
+	}
+	if !b.request(b.as("bob@pool")) {
+		t.Fatal("CCB_REQUEST as bob@pool refused")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	errFound := errors.New("found")
+	var requests []string
+	err := audit.ReadRemote(ctx, b.addr, b.as("reader@pool"), audit.ReadRequest{FromSeq: 1, Follow: true}, audit.ReadCallbacks{
+		Line: func(raw []byte) error {
+			if strings.Contains(string(raw), "connect-id") {
+				t.Errorf("journal holds the request's connect id: %s", raw)
+			}
+			ad, err := audit.ParseLine(raw)
+			if err != nil {
+				return err
+			}
+			if typ, _ := ad.EvaluateAttrString(audit.AttrType); typ != "app.ccb.request" {
+				return nil
+			}
+			actor, _ := ad.EvaluateAttrString("Actor")
+			requests = append(requests, actor)
+			subject, _ := ad.EvaluateAttrString("Subject")
+			reason, _ := ad.EvaluateAttrString(audit.AttrReason)
+			if actor == "bob@pool" {
+				if subject != "999" || reason != "no_target" {
+					t.Errorf("bob's request recorded as Subject %q Reason %q, want 999 and no_target", subject, reason)
+				}
+				return errFound
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, errFound) {
+		t.Fatalf("reading the journal: %v; want bob's request", err)
+	}
+	if len(requests) != 1 {
+		t.Errorf("app.ccb.request records by actor = %q, want only bob's: the knob was off for alice's", requests)
+	}
+}

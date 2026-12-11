@@ -296,35 +296,45 @@ func (s *Server) remoteTrace(ctx context.Context, t rpctrace.TraceContext, trust
 	return ctx
 }
 
-// requestTrace accumulates one request's RequestResult. A nil *requestTrace is
-// an untraced request, and every method is a no-op on it. It is used from the
-// request's own goroutine only.
+// requestTrace accumulates one request's RequestResult, for the Request hook
+// and the request's app.ccb.request record. A nil *requestTrace is a request
+// neither traced nor recorded, and every method is a no-op on it. It is used
+// from the request's own goroutine only.
 type requestTrace struct {
-	finish func(RequestResult)
+	finish func(RequestResult) // nil when untraced
+	audit  *requestAudit       // nil when not recorded
 	res    RequestResult
 	done   bool
 }
 
-// traceRequest starts tracing a request, returning the context to serve it
-// under and its trace (nil when untraced).
+// traceRequest starts tracing and recording a request, returning the context
+// to serve it under and its trace (nil when neither is on). c is nil for a
+// relay hop, which arrived on no command.
 func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Conn) (context.Context, *requestTrace) {
-	tr := s.cfg.Tracing
-	if tr == nil || tr.Request == nil {
+	var finish func(RequestResult)
+	var a *requestAudit
+	if tr := s.cfg.Tracing; tr != nil && tr.Request != nil {
+		r := TracedRequest{Op: op}
+		if c != nil {
+			r.Peer = c.AuthorizationUser()
+			r.Authenticated = r.Peer != cedarserver.UnauthenticatedFQU
+		}
+		var nctx context.Context
+		nctx, finish = tr.Request(ctx, r)
+		if nctx != nil {
+			ctx = nctx
+		}
+	}
+	if j := s.cfg.AuditJournal; j != nil && s.auditRequests.Load() {
+		a = &requestAudit{j: j, op: op}
+		if c != nil {
+			a.auditPeer = peerOf(c)
+		}
+	}
+	if finish == nil && a == nil {
 		return ctx, nil
 	}
-	r := TracedRequest{Op: op}
-	if c != nil {
-		r.Peer = c.AuthorizationUser()
-		r.Authenticated = r.Peer != cedarserver.UnauthenticatedFQU
-	}
-	nctx, finish := tr.Request(ctx, r)
-	if nctx == nil {
-		nctx = ctx
-	}
-	if finish == nil {
-		return nctx, nil
-	}
-	return nctx, &requestTrace{finish: finish}
+	return ctx, &requestTrace{finish: finish, audit: a}
 }
 
 // end reports the request with outcome o. Only the first call has an effect,
@@ -335,7 +345,55 @@ func (rt *requestTrace) end(o TraceOutcome) {
 	}
 	rt.done = true
 	rt.res.Outcome = o
-	rt.finish(rt.res)
+	if rt.finish != nil {
+		rt.finish(rt.res)
+	}
+	if rt.audit != nil {
+		rt.audit.record(rt.res)
+	}
+}
+
+// malformed ends a request the broker could not act on, naming what was
+// wrong with it for the record.
+func (rt *requestTrace) malformed(reason string) {
+	if rt != nil && !rt.done && rt.audit != nil {
+		rt.audit.reason = reason
+	}
+	rt.end(TraceBadRequest)
+}
+
+// limited ends a request a rate limit or cap refused; err says which.
+func (rt *requestTrace) limited(err error) {
+	if rt != nil && !rt.done && rt.audit != nil {
+		rt.audit.limitErr = err
+	}
+	rt.end(TraceLimited)
+}
+
+// asked records what the requester asked for: the ccbid (or the address, for
+// CCB_PROXY_CONNECT) as sent, the name it gave, where the target is to
+// connect back to, the route through a tunnel, and whether it needs a
+// streamed connection. Never the connect id.
+func (rt *requestTrace) asked(requested, name, returnAddr, route string, streaming bool) {
+	if rt == nil || rt.audit == nil {
+		return
+	}
+	a := rt.audit
+	a.requested, a.name, a.returnAddr, a.route = clip(requested), clip(name), clip(returnAddr), clip(route)
+	a.streaming = streaming
+}
+
+// relayFor records a relay hop's requester: the outer broker that forwarded
+// it (peer), and who that broker said the connection is for.
+func (rt *requestTrace) relayFor(peer string, meta ccb.InboundMeta) {
+	if rt == nil || rt.audit == nil {
+		return
+	}
+	a := rt.audit
+	a.addr = peer
+	head, _ := splitRoute(meta.Route)
+	a.requested, a.route = clip(head), clip(meta.Route)
+	a.origRequester, a.priorHop = clip(meta.OriginalRequester), clip(meta.PriorHop)
 }
 
 // target records the target the request was resolved to.
@@ -351,6 +409,9 @@ func (rt *requestTrace) target(t *target) {
 	}
 	if heard := t.lastHeard.Load(); heard != 0 {
 		rt.res.TargetIdle = now.Sub(time.Unix(0, heard))
+	}
+	if rt.audit != nil {
+		rt.audit.targetName = clip(t.name)
 	}
 }
 
@@ -389,25 +450,30 @@ func (s *Server) splice(ctx context.Context, r TracedRelay, c1, c2 net.Conn, lim
 	return st
 }
 
-// registerTrace accumulates one registration's RegisterResult; nil is
-// untraced, as for requestTrace.
+// registerTrace accumulates one registration's RegisterResult, for the
+// Register hook and the registration's app.ccb.register record; nil is
+// neither, as for requestTrace.
 type registerTrace struct {
-	finish func(RegisterResult)
+	finish func(RegisterResult) // nil when untraced
+	audit  *registerAudit       // nil when not recorded
 	res    RegisterResult
 	done   bool
 }
 
 func (s *Server) traceRegister(ctx context.Context, c *cedarserver.Conn) *registerTrace {
-	tr := s.cfg.Tracing
-	if tr == nil || tr.Register == nil {
+	var finish func(RegisterResult)
+	var a *registerAudit
+	if tr := s.cfg.Tracing; tr != nil && tr.Register != nil {
+		peer := c.AuthorizationUser()
+		finish = tr.Register(ctx, TracedRegister{Peer: peer, Authenticated: peer != cedarserver.UnauthenticatedFQU})
+	}
+	if j := s.cfg.AuditJournal; j != nil && s.auditRegistrations.Load() {
+		a = &registerAudit{j: j, auditPeer: peerOf(c)}
+	}
+	if finish == nil && a == nil {
 		return nil
 	}
-	peer := c.AuthorizationUser()
-	finish := tr.Register(ctx, TracedRegister{Peer: peer, Authenticated: peer != cedarserver.UnauthenticatedFQU})
-	if finish == nil {
-		return nil
-	}
-	return &registerTrace{finish: finish}
+	return &registerTrace{finish: finish, audit: a}
 }
 
 func (rt *registerTrace) end(o TraceOutcome) {
@@ -416,7 +482,44 @@ func (rt *registerTrace) end(o TraceOutcome) {
 	}
 	rt.done = true
 	rt.res.Outcome = o
-	rt.finish(rt.res)
+	if rt.finish != nil {
+		rt.finish(rt.res)
+	}
+	if rt.audit != nil {
+		rt.audit.record(rt.res)
+	}
+}
+
+// malformed and limited are as for requestTrace.
+func (rt *registerTrace) malformed(reason string) {
+	if rt != nil && !rt.done && rt.audit != nil {
+		rt.audit.reason = reason
+	}
+	rt.end(TraceBadRequest)
+}
+
+func (rt *registerTrace) limited(err error) {
+	if rt != nil && !rt.done && rt.audit != nil {
+		rt.audit.limitErr = err
+	}
+	rt.end(TraceLimited)
+}
+
+// registrant records what the registrant sent: the name it gave and the
+// prior contact it asked to reclaim. Never its reconnect cookie.
+func (rt *registerTrace) registrant(name, prevContact string) {
+	if rt == nil || rt.audit == nil {
+		return
+	}
+	rt.audit.name, rt.audit.claimedCCBID = clip(name), clip(prevContact)
+}
+
+// assigned records the contact handed out, and why a reclaim was refused.
+func (rt *registerTrace) assigned(contact, reconnectRefused string) {
+	if rt == nil || rt.audit == nil {
+		return
+	}
+	rt.audit.contact, rt.audit.reconnectRefused = contact, reconnectRefused
 }
 
 func (rt *registerTrace) result() *RegisterResult {

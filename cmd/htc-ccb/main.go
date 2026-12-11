@@ -451,21 +451,39 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	cfg.Limits = limits
 	// Source lockouts are recorded in the audit journal (CCB_AUDIT_LOG), the
 	// interface a site's fail2ban or firewall automation reads.
+	// Registrations and requests are recorded there too when
+	// CCB_AUDIT_REGISTRATIONS / CCB_AUDIT_REQUESTS ask for them; both follow
+	// reconfig.
 	if j := d.Audit(); j != nil {
 		cfg.LockoutJournal = j
+		cfg.AuditJournal = j
 	}
+	cfg.AuditEvents = auditEvents(d.Config())
 	srv, err := ccbserver.New(cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating CCB server: %w", err)
 	}
 	logLimits(d.Logger(), limits)
-	d.OnReconfig(func(c *config.Config) { reloadLimits(d.Logger(), srv, c) })
+	d.OnReconfig(func(c *config.Config) {
+		reloadLimits(d.Logger(), srv, c)
+		srv.SetAuditEvents(auditEvents(c))
+	})
 	cs := srv.CommandServer()
 	d.RegisterDefaultCommands(cs)
 	if err := d.InstallSecurityLevels(cs); err != nil {
 		return nil, nil, fmt.Errorf("building per-level security policy: %w", err)
 	}
 	return srv, az, nil
+}
+
+// auditEvents reads which registrations and requests go in the audit
+// journal. Both are off by default: a busy broker answers far more of them
+// than anything else it records.
+func auditEvents(cfg interface{ Get(string) (string, bool) }) ccbserver.AuditEvents {
+	return ccbserver.AuditEvents{
+		Registrations: configBool(cfg, "CCB_AUDIT_REGISTRATIONS", false),
+		Requests:      configBool(cfg, "CCB_AUDIT_REQUESTS", false),
+	}
 }
 
 // serveBroker starts srv's background work and serves its command socket on

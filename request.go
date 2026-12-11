@@ -28,19 +28,9 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 	s.log.Info("CCB_REQUEST received", "remote", c.RemoteAddr)
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditUnreadable)
 		s.log.Warn("request: reading ad failed", "remote", c.RemoteAddr, "error", err)
 		return fmt.Errorf("request: reading ad: %w", err)
-	}
-
-	if err := s.authorize(c, ccb.CommandRequest); err != nil {
-		rt.end(TraceDenied)
-		s.log.Warn("request denied", "remote", c.RemoteAddr, "error", err)
-		return s.replyFailure(ctx, c, "authorization denied")
-	}
-	if err := s.limits.take(ctx, kindRequest, s.maxWait(), s.limits.endpointOf(c.Stream.GetConnection())); err != nil {
-		rt.end(TraceLimited)
-		return s.replyFailure(ctx, c, err.Error())
 	}
 
 	targetContact := ccb.AdString(ad, ccb.AttrCCBID)
@@ -52,18 +42,29 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 	// pop after this hop's target, meaning the target is itself a downstream CCB
 	// that must recurse. Such a request is inherently proxied/streamed.
 	route := ccb.AdString(ad, ccb.AttrCCBRoute)
+	rt.asked(targetContact, name, returnAddr, route, streamingRequired)
+
+	if err := s.authorize(c, ccb.CommandRequest); err != nil {
+		rt.end(TraceDenied)
+		s.log.Warn("request denied", "remote", c.RemoteAddr, "error", err)
+		return s.replyFailure(ctx, c, "authorization denied")
+	}
+	if err := s.limits.take(ctx, kindRequest, s.maxWait(), s.limits.endpointOf(c.Stream.GetConnection())); err != nil {
+		rt.limited(err)
+		return s.replyFailure(ctx, c, err.Error())
+	}
 
 	// MyAddress is where a standard request's target connects back to. A
 	// streaming request is answered on this connection, so a requester with no
 	// reachable address sends it empty (HTCondor 26.3's public clients do).
 	if connectID == "" {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditMissingClaimID)
 		return s.replyFailure(ctx, c, "request missing ClaimId")
 	}
 
 	targetID, ok := parseTargetID(targetContact)
 	if !ok {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditBadCCBID)
 		return s.replyFailure(ctx, c, fmt.Sprintf("bad target CCBID %q", targetContact))
 	}
 	s.mu.Lock()
@@ -107,7 +108,7 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 		return s.handleProxyRequest(ctx, c, t, connectID, name, rc, rt)
 	}
 	if returnAddr == "" {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditMissingReturnAddress)
 		return s.replyFailure(ctx, c, "request missing MyAddress")
 	}
 	rt.result().Mode = ModeStandard
@@ -119,7 +120,7 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn, t *target, connectID, returnAddr, name string, rt *requestTrace) error {
 	endTarget, err := s.beginTargetRequest(ctx, t)
 	if err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer endTarget()
