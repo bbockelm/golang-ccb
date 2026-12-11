@@ -139,28 +139,33 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	}
 	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	// Hold the requester's side of the splice caps before dialing, so a
 	// refused relay costs no connection to the target.
 	releaseSplice, err := s.limits.acquire(kindSplices, reqEp)
 	if err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer func() { releaseSplice() }()
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditUnreadable)
 		return fmt.Errorf("proxy-connect: reading ad: %w", err)
 	}
 
 	target := ccb.AdString(ad, ccb.AttrMyAddress) // "address to dial" (§4.1)
 	connectID := ccb.AdString(ad, ccb.AttrClaimID)
 	name := ccb.AdString(ad, ccb.AttrName)
-	if target == "" || connectID == "" {
-		rt.end(TraceBadRequest)
+	rt.asked(target, name, "", "", false)
+	if target == "" {
+		rt.malformed(auditMissingTargetAddress)
+		return s.replyFailure(ctx, c, "proxy-connect missing MyAddress or ClaimId")
+	}
+	if connectID == "" {
+		rt.malformed(auditMissingClaimID)
 		return s.replyFailure(ctx, c, "proxy-connect missing MyAddress or ClaimId")
 	}
 
@@ -208,7 +213,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		both, err := s.limits.acquire(kindSplices, eps...)
 		if err != nil {
 			_ = targetConn.Close()
-			rt.end(TraceLimited)
+			rt.limited(err)
 			return s.replyFailure(ctx, c, err.Error())
 		}
 		releaseSplice = both

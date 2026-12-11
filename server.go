@@ -268,6 +268,16 @@ type Config struct {
 	// *audit.Journal records nothing.
 	LockoutJournal audit.AppRecorder
 
+	// AuditJournal, if set, records the registrations and requests
+	// AuditEvents selects (app.ccb.register and app.ccb.request
+	// application events), one record each when it is answered or refused.
+	// A daemon passes its audit journal.
+	AuditJournal audit.AppRecorder
+
+	// AuditEvents selects what AuditJournal records. The zero value records
+	// nothing. SetAuditEvents changes it while the server runs.
+	AuditEvents AuditEvents
+
 	// Tracing, if set, is called at the broker's span points (see trace.go).
 	// Nil traces nothing. Its Command hook is installed on the command server
 	// New creates; a host calling RegisterOn installs its own.
@@ -368,6 +378,11 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+
+	// What Config.AuditJournal records (see audit_events.go).
+	auditRegistrations atomic.Bool
+	auditRequests      atomic.Bool
+
 	// setLimits serializes SetLimits, so the policy and the per-target
 	// limits derived from it always come from the same reconfig.
 	setLimits sync.Mutex
@@ -491,6 +506,7 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	s.SetAuditEvents(cfg.AuditEvents)
 	// Detect a non-TCP carrier on the inside-CCB knobs (a shared pipe to the
 	// outside CCB backing both upstream registration and outbound forwarding).
 	cc, err := s.detectCarrier()
@@ -755,22 +771,25 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	conn := c.Stream.GetConnection()
 	ep := s.limits.endpointOf(conn)
 	if err := s.limits.take(ctx, kindRegister, s.maxWait(), ep); err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return fmt.Errorf("register: %w", err)
 	}
 	releaseReg, err := s.limits.acquire(kindRegistrations, ep)
 	if err != nil {
-		rt.end(TraceLimited)
+		rt.limited(err)
 		return fmt.Errorf("register: %w", err)
 	}
 	defer releaseReg()
 
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)
 	if err != nil {
-		rt.end(TraceBadRequest)
+		rt.malformed(auditUnreadable)
 		return fmt.Errorf("register: reading ad: %w", err)
 	}
 	name := ccb.AdString(ad, ccb.AttrName)
+	reqCookie := ccb.AdString(ad, ccb.AttrClaimID)
+	prevContact := ccb.AdString(ad, ccb.AttrCCBID)
+	rt.registrant(name, prevContact)
 
 	// An inside CCB must not hand out a contact before it knows its own tunnel
 	// address: contactString would fall back to this broker's PublicAddress,
@@ -812,23 +831,33 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	if ip := peerIP(c.RemoteAddr); ip != nil {
 		peerIPStr = ip.String()
 	}
-	reqCookie := ccb.AdString(ad, ccb.AttrClaimID)
-	prevContact := ccb.AdString(ad, ccb.AttrCCBID)
 
 	s.mu.Lock()
 	// Reconnect: honor a prior ccbid if the presented cookie (and, unless
 	// reconnect-from-any-ip is allowed, the peer IP) matches a known record.
 	// The record survives target disconnect and broker restart, so the target
-	// keeps its advertised sinful.
+	// keeps its advertised sinful. refused says why a prior ccbid was not
+	// honored, for the audit record.
 	reused := false
-	if prevContact != "" && reqCookie != "" {
-		if prevID, ok := parseContactID(prevContact); ok {
-			if rec, ok := s.reconnects[prevID]; ok && rec.Cookie == reqCookie &&
-				(s.cfg.ReconnectAllowAnyIP || rec.PeerIP == peerIPStr) {
-				t.id = prevID
-				t.cookie = rec.Cookie // keep the client's existing ClaimId valid
-				reused = true
-			}
+	refused := ""
+	if prevContact != "" {
+		prevID, ok := parseContactID(prevContact)
+		rec := s.reconnects[prevID]
+		switch {
+		case !ok:
+			refused = reconnectBadContact
+		case reqCookie == "":
+			refused = reconnectNoCookie
+		case rec == nil:
+			refused = reconnectUnknownCCBID
+		case rec.Cookie != reqCookie:
+			refused = reconnectBadCookie
+		case !s.cfg.ReconnectAllowAnyIP && rec.PeerIP != peerIPStr:
+			refused = reconnectOtherIP
+		default:
+			t.id = prevID
+			t.cookie = rec.Cookie // keep the client's existing ClaimId valid
+			reused = true
 		}
 	}
 	if !reused {
@@ -870,6 +899,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	})
 	rr := rt.result()
 	rr.CCBID, rr.Reconnect, rr.Carrier = t.id, reused, t.carrierID != 0
+	rt.assigned(contact, refused)
 	if err := t.write(ctx, reply); err != nil {
 		s.removeTarget(t.id)
 		return fmt.Errorf("register: reply: %w", err)

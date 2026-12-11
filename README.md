@@ -261,6 +261,8 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 |---|---|---|
 | `CCB_SESSION_CACHE_FILE` | unset | SQLite file holding registrations and security sessions, encrypted at rest under the pool signing key. Without it both are lost on restart |
 | `CCB_DIAL_REFUSE_LOCAL_ADDRESSES` | `false` | refuse reverse connects to loopback and link-local addresses. The address comes from the requester, so this is worth setting wherever the brokered daemons are not all trusted |
+| `CCB_AUDIT_REGISTRATIONS` | `false` | record each registration in the audit journal (`app.ccb.register`). See [Registrations and requests in the audit journal](docs/RATE_LIMITS.md#registrations-and-requests-in-the-audit-journal) |
+| `CCB_AUDIT_REQUESTS` | `false` | record each request in the audit journal (`app.ccb.request`): who asked, for which ccbid, and what happened |
 | `CCB_RECONNECT_ALLOWED_FROM_ANY_IP` | `false` | let a target reconnect from an address other than the one it registered from. Needed where targets legitimately move — and where they only appear to: behind a load-balanced NAT a host's source address can change between connections without the host going anywhere |
 
 ### Rate limits

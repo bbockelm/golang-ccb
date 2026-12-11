@@ -220,8 +220,13 @@ func TestNextHopSecurityLeavesTheCallersConfig(t *testing.T) {
 // site at all; the hooks run only when a splice starts and ends.
 func TestTracingOffAddsNoAllocations(t *testing.T) {
 	ctx := context.Background()
-	for name, tr := range map[string]*Tracing{"nil": nil, "empty": {}} {
-		s := &Server{cfg: Config{Tracing: tr}}
+	for name, cfg := range map[string]Config{
+		"nil":   {},
+		"empty": {Tracing: &Tracing{}},
+		// A journal with registrations and requests not selected.
+		"audit off": {AuditJournal: &fakeJournal{}},
+	} {
+		s := &Server{cfg: cfg}
 		ad := ccb.NewAd(map[string]any{ccb.AttrCommand: ccb.CommandRequest})
 		var conn cedarserver.Conn
 		tgt := &target{id: 7, registeredAt: time.Now()}

@@ -358,6 +358,40 @@ at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
 | `CCB_LIMIT_BAN_MEMORY` | | 86400 | Seconds a source's lockout count is remembered after its last lockout. |
 | `CCB_LIMIT_MAX_BANNED_SOURCES` | | 100000 | Lockouts held at once. |
 
+## Registrations and requests in the audit journal
+
+With `CCB_AUDIT_LOG` set, `CCB_AUDIT_REGISTRATIONS = true` records each
+`CCB_REGISTER`, and `CCB_AUDIT_REQUESTS = true` each `CCB_REQUEST`,
+`CCB_PROXY_CONNECT` and relay hop forwarded down this broker's upstream
+registration: one record when the broker answers or refuses it. Both default
+to `false`. A reconfig applies them from the next registration or request.
+
+A command refused in the security handshake, by the `ALLOW_`/`DENY_` policy,
+is never dispatched and has no record here; cedar's `authz.denied` record
+covers it. So do `handshake.failed` for a connection that never sent a
+command, and the lockout records for a source refused at accept.
+
+| `Type` | Fields |
+|---|---|
+| `app.ccb.register` | `Subject`: the ccbid assigned. `Actor`: the identity the registrant authenticated as, empty if it did not. `Peer`: its address. `Reason` on success: `new` or `reconnect`. `Details`: `Name` (the name it registered under), `Contact` (the contact handed out), `ClaimedCCBID` (the prior contact it asked to keep), `ReconnectRefused` (why it did not keep it: `unknown_ccbid`, `no_cookie`, `cookie_mismatch`, `peer_ip_mismatch`, `bad_ccbid`), `Carrier`, `Authenticated`, `AuthMethod`. |
+| `app.ccb.request` | `Subject`: the ccbid asked for, as sent; for `CCB_PROXY_CONNECT` the address to dial, for a relay hop the next ccbid on its route. `Target`: the name the target registered under. `Actor`, `Peer`: as above; for a relay hop `Peer` is the broker that forwarded it. `Details`: `Op` (`CCB_REQUEST`, `CCB_PROXY_CONNECT`, `inbound_relay`), `Mode` (`standard` or `proxy`), `Name` (the name the requester gave), `ReturnAddress`, `StreamingRequired`, `Route`, `CCBID` (the target's ccbid once resolved), `CarrierHop`, `TargetCarrier`, `Transport` (`direct` or `next_hop`), `OriginalRequester` and `PriorHop` (relay hops), `Authenticated`, `AuthMethod`. |
+
+| `Outcome` | `Reason` |
+|---|---|
+| `success` | none for a request; `new` or `reconnect` for a registration. |
+| `denied` | `not_authorized`: refused by the broker's `Authorizer` after dispatch, on a host serving the CCB commands without a policy of its own. `limited`: a rate limit or cap, named in `Details.Limit`, `Details.LimitScope` and `Details.Class`. |
+| `failure` | `no_target` (no daemon registered under the ccbid), `forward_failed` (the target's registration connection failed), `target_failed` (the target could not connect back), `timeout`, `unreachable` (an outbound target or next hop), `not_ready` (an inside broker with no tunnel contact yet), `cancelled` (shutdown), `error`. Malformed: `unreadable_ad`, `missing_claim_id`, `bad_ccbid`, `missing_return_address`, `missing_target_address`, `duplicate_connect_id`, `bad_route`. |
+
+Strings a peer chose are recorded up to 256 bytes. No record holds a request's
+connect id or a registration's reconnect cookie.
+
+These are application records: high priority, and not rate limited by the
+journal. Each follows a connection the connection rate limits
+(`CCB_LIMIT_CONNECT_RATE` and its class and broker-wide forms) admitted. If
+records arrive faster than the journal writes them, its queue fills: it
+samples low-priority records first, then drops incoming ones, and writes the
+counts by type in an `audit.dropped` record.
+
 ## Knob reference
 
 Knobs marked *class* can also be set per class as
