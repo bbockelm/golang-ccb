@@ -52,7 +52,7 @@ Before 26.3.0 the schedd follows the glidein's nested contact only while it is
 behind a CCB, so `ap.sh` puts the access point behind the pool's collector
 (`CCB_ADDRESS = $(COLLECTOR_HOST)`). From 26.3.0 it keeps its public address.
 
-A run takes 10–15 minutes after the images are built; most of it is glidein
+A run takes about 7 minutes after the images are built; most of it is glidein
 startup. The exit status is the test's.
 
 To keep the containers up for inspection instead of running the test:

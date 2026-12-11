@@ -1,4 +1,4 @@
-<frontend advertise_delay="5" frontend_name="e2e_frontend" loop_delay="30" advertise_with_multiple="True" advertise_with_tcp="True" frontend_monitor_index_page="False" frontend_versioning="False">
+<frontend advertise_delay="5" frontend_name="e2e_frontend" loop_delay="10" advertise_with_multiple="True" advertise_with_tcp="True" frontend_monitor_index_page="False" frontend_versioning="False">
    <log_retention>
       <process_logs>
          <process_log extension="info" max_days="7.0" max_mbytes="100.0" min_days="3.0" msg_types="INFO"/>
@@ -70,6 +70,8 @@
                <untar_options absdir_outattr="HTC_CCB_DIR" cond_attr="TRUE" dir="htc-ccb"/>
             </file>
             <file absfname="/var/lib/gwms-frontend/htc-ccb/htc_ccb_setup.sh" after_entry="True" const="True" executable="True"/>
+            <!-- Test only: see the script. -->
+            <file absfname="/var/lib/gwms-frontend/glidein_fast_updates.sh" after_entry="True" const="True" executable="True"/>
          </files>
       </group>
    </groups>

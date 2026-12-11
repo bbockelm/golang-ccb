@@ -31,6 +31,7 @@ mkdir -p "$home/htc-ccb/stage"
 cp /opt/e2e/htc-ccb /shared/pool/ca.pem "$home/htc-ccb/stage/"
 tar -C "$home/htc-ccb/stage" -czf "$home/htc-ccb/htc-ccb.tar.gz" htc-ccb ca.pem
 cp /opt/e2e/htc_ccb_setup.sh "$home/htc-ccb/htc_ccb_setup.sh"
+cp /opt/e2e/glidein_fast_updates.sh "$home/glidein_fast_updates.sh"
 
 chown -R frontend:frontend "$home"
 chmod 700 "$home/.condor/tokens.d" "$home/passwords.d"
