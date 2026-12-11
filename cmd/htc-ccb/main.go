@@ -70,6 +70,10 @@ func run() error {
 	// config lookups (CCB.<key> / <local-name>.<key> beat the bare key).
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master. Used as a config-lookup prefix.")
 	_ = flag.String("sock", "", "HTCondor shared-port endpoint name; passed by condor_master. Accepted for compatibility; the endpoint fd is inherited via CONDOR_INHERIT.")
+	// In CCB_ARGS, -p makes condor_master create the command socket on that
+	// port before it starts the broker, so daemons started alongside it can
+	// connect at once. The master leaves -p in the arguments.
+	_ = flag.Int("p", 0, "command port, for condor_master to create before starting the broker (set it in CCB_ARGS). The socket is inherited via CONDOR_INHERIT.")
 	carrierSplice := flag.Bool("carrier-splice", false, "run as a splice helper: accept connections on -listen and copy each onto its own stream of the carrier taken from stdin. Terminates no CEDAR, reads no configuration and holds no credentials -- the authorization boundary stays at the broker that started it. This is what an SSH carrier runs when it stages this binary instead of the smaller htc-ccb-splice; `ssh <node> htc-ccb -carrier-splice -listen <addr>`. Starts no daemon.")
 	carrierStdio := flag.Bool("carrier-stdio", false, "take this process's stdin and stdout as the carrier to the outside CCB, and run as the inside broker over it. This is what `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a cmd: carrier: the broker joins the pool through the pipe it was started with and binds no port of its own to reach the outside. Equivalent to CCB_OUTBOUND_NEXT_HOP = stdio:.")
 	finishLogin := flag.String("finish-login", "", "attach to the broker at this `address` and finish a login it is waiting on: the broker's ssh carrier asks for a password or a one-time code, this prints the question and sends back the answer. Attaching also releases a carrier that parked for want of a person, so it retries at once. Starts no daemon.")

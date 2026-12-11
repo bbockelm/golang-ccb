@@ -215,9 +215,15 @@ broker is one of its daemons — list it first so the master starts it first:
 ```condor
 DAEMON_LIST = MASTER, CCB, STARTD
 CCB = /usr/sbin/htc-ccb
-CCB_ARGS = -listen 127.0.0.1:9700 -public 127.0.0.1:9700
+CCB_ARGS = -p 9700 -public 127.0.0.1:9700
 CCB_LOG = $(LOG)/CcbLog
 ```
+
+Use `-p`, not `-listen`, for this broker. The master starts the startd without
+waiting for the broker; `-p` has the master create the broker's port first, so
+the startd's registration waits for the broker. With `-listen`, a startd that
+connects first fails, advertises itself without a CCB contact, and retries
+after `CCB_RECONNECT_TIME` (default 60 seconds).
 
 The broker verifies its carrier and waits for upstream registration **before**
 it reports itself ready, so it is not ready until it can do its job.

@@ -284,10 +284,38 @@ jobs:
       working-directory: test/e2e-glideinwms
       run: ./build-ap-condor.sh --release 26.1.0
 
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    # One cache scope per image: targets sharing a scope overwrite each
+    # other's cache.
+    - name: Build the images
+      uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+      with:
+        source: .
+        files: |
+          test/e2e-glideinwms/docker-compose.yml
+          test/e2e-glideinwms/docker-compose.ci.yml
+        targets: pool,factory,frontend,site,squid
+        load: true
+        set: |
+          *.context=.
+          pool.cache-from=type=gha,scope=glideinwms-e2e-pool
+          pool.cache-to=type=gha,scope=glideinwms-e2e-pool,mode=max
+          factory.cache-from=type=gha,scope=glideinwms-e2e-factory
+          factory.cache-to=type=gha,scope=glideinwms-e2e-factory,mode=max
+          frontend.cache-from=type=gha,scope=glideinwms-e2e-frontend
+          frontend.cache-to=type=gha,scope=glideinwms-e2e-frontend,mode=max
+          site.cache-from=type=gha,scope=glideinwms-e2e-site
+          site.cache-to=type=gha,scope=glideinwms-e2e-site,mode=max
+          squid.cache-from=type=gha,scope=glideinwms-e2e-squid
+          squid.cache-to=type=gha,scope=glideinwms-e2e-squid,mode=max
+
     - name: Run a job on a glidein through squid
       working-directory: test/e2e-glideinwms
       run: |
-        docker compose up --build \
+        docker compose -f docker-compose.yml -f docker-compose.ci.yml \
+          up --no-build --pull never \
           --abort-on-container-exit \
           --exit-code-from ap
 

@@ -50,7 +50,7 @@ FROM osg AS frontend
 RUN dnf -y --enablerepo=osg-upcoming install glideinwms-vofrontend-standalone && dnf clean all \
  && rm -f /etc/httpd/conf.d/ssl.conf
 COPY --from=build /out/htc-ccb /opt/e2e/htc-ccb
-COPY contrib/glideinwms/htc_ccb_setup.sh /opt/e2e/htc_ccb_setup.sh
+COPY contrib/glideinwms/htc_ccb_setup.sh test/e2e-glideinwms/scripts/glidein_fast_updates.sh /opt/e2e/
 COPY --chown=frontend:frontend test/e2e-glideinwms/config/frontend.xml /etc/gwms-frontend/frontend.xml
 COPY test/e2e-glideinwms/scripts/frontend.sh /opt/e2e/
 CMD ["/bin/bash", "/opt/e2e/frontend.sh"]

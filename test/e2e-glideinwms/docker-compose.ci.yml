@@ -1,0 +1,19 @@
+# CI: names the images, so that docker/bake-action can build them with the
+# GitHub Actions cache and compose can then start them without building.
+# ap and worker reuse the pool and site images.
+
+services:
+  pool:
+    image: ccb-glideinwms-e2e/pool
+  ap:
+    image: ccb-glideinwms-e2e/pool
+  factory:
+    image: ccb-glideinwms-e2e/factory
+  frontend:
+    image: ccb-glideinwms-e2e/frontend
+  site:
+    image: ccb-glideinwms-e2e/site
+  worker:
+    image: ccb-glideinwms-e2e/site
+  squid:
+    image: ccb-glideinwms-e2e/squid

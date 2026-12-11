@@ -88,8 +88,10 @@ if [[ -z "$port" ]]; then
 fi
 addr="127.0.0.1:$port"
 
-# The broker is the master's first daemon, so it is up before the startd
-# tries to register.
+# The broker is the master's first daemon. The master starts the next one
+# without waiting for it, so -p in CCB_ARGS has the master create the broker's
+# port first: the startd's registration then waits for the broker instead of
+# failing and retrying a minute later.
 daemon_list=$(gconfig_get DAEMON_LIST "$glidein_config")
 [[ -n "$daemon_list" ]] || daemon_list="MASTER,STARTD"
 case ",${daemon_list// /}," in
@@ -99,7 +101,7 @@ esac
 gconfig_add DAEMON_LIST "$daemon_list"
 
 set_knob HTC_CCB_BINARY CCB "$ccb_dir/htc-ccb"
-set_knob HTC_CCB_ARGS CCB_ARGS "-listen $addr -public $addr"
+set_knob HTC_CCB_ARGS CCB_ARGS "-p $port -public $addr"
 set_knob HTC_CCB_DC_DAEMON_LIST DC_DAEMON_LIST "+CCB"
 set_knob HTC_CCB_LOG CCB_LOG "\$(LOG)/CcbLog"
 
