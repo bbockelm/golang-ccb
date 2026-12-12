@@ -71,9 +71,6 @@ const (
 	// first request. A SYN whose response was lost leaves a session the client
 	// will never use; this reclaims it.
 	unconfirmedTTL = 10 * time.Second
-	// maxUnconfirmed limits the sessions between their SYN and their first
-	// request, beyond the listener's shared session limit.
-	maxUnconfirmed = 64
 	// expirySlack is added to twice the hold time to get a session's idle
 	// lifetime.
 	expirySlack = 30 * time.Second

@@ -3,12 +3,14 @@ package httpcarrier
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,4 +247,80 @@ func TestFullDuplexTinyWindows(t *testing.T) {
 			wg.Wait()
 		})
 	}
+}
+
+// A broker restart: a few hundred nodes with tokens redial within one round
+// trip. Sessions opened with a token are bounded only by the shared session
+// limit while they wait for their first request, so none is refused.
+func TestReconnectBurstWithTokensIsNotRefused(t *testing.T) {
+	ts := startServer(t, serverOpts{verify: func(context.Context, string) (string, error) { return "pilot", nil }})
+	go func() {
+		for c := range ts.conns {
+			go func(c net.Conn) { _, _ = io.Copy(io.Discard, c); _ = c.Close() }(c)
+		}
+	}()
+	const nodes = 300
+	var refused, other atomic.Int64
+	var wg sync.WaitGroup
+	var conns sync.Map
+	for i := range nodes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Every SYN arrives within one 100 ms round trip, spread across it
+			// rather than in one instant, which would overflow the loopback
+			// listen queue -- a property of the test host, not the carrier.
+			time.Sleep(time.Duration(i) * 100 * time.Millisecond / nodes)
+			dt := &delayTransport{base: &http.Transport{}, delay: 100 * time.Millisecond}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			c, err := Dial(ctx, DialConfig{URL: ts.url, Token: "pilot-token", Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second})
+			var se *StatusError
+			switch {
+			case errors.As(err, &se) && se.StatusCode == http.StatusServiceUnavailable:
+				refused.Add(1)
+			case err != nil:
+				if other.Add(1) <= 3 {
+					t.Logf("node %d: %v", i, err)
+				}
+			default:
+				conns.Store(i, c)
+			}
+		}()
+	}
+	wg.Wait()
+	conns.Range(func(_, c any) bool { _ = c.(net.Conn).Close(); return true })
+	if refused.Load() > 0 || other.Load() > 0 {
+		t.Errorf("%d of %d nodes with tokens redialling within one round trip were refused (%d other errors)", refused.Load(), nodes, other.Load())
+	}
+}
+
+// A client with a token (8 MiB window) and a broker serving without one
+// (1 MiB) still move data both ways, each side within its own window.
+func TestMismatchedWindowsStillCarryData(t *testing.T) {
+	ln, err := wscarrier.Listen(wscarrier.ListenConfig{
+		Addr: "127.0.0.1:0", AllowUnauthenticated: true,
+		Mount: func(a wscarrier.Admission) http.Handler { return Handler(ServerConfig{Admission: a}) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, DialConfig{URL: "http://" + ln.Addr().String() + wscarrier.DefaultPath, Token: "unchecked", Proxy: wscarrier.NoProxy, Hold: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	sc := <-accepted
+	defer func() { _ = sc.Close() }()
+	echo(sc)
+	roundTrip(t, c, randomBytes(77, 6<<20), 30*time.Second)
 }

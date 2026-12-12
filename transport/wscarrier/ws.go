@@ -118,6 +118,9 @@ type Admission struct {
 	// ListenConfig.ReadLimit): DefaultUnauthReadLimit when it serves without a
 	// token, 0 for unlimited. A mounted carrier bounds its buffers by it.
 	ReadLimit int64
+	// MaxSessions is the listener's session limit (ListenConfig.MaxSessions,
+	// resolved), which a mounted carrier scales its own limits by.
+	MaxSessions int
 	// Acquire claims a session slot for a peer at source (see SourceOf),
 	// reporting whether one was free. Release returns it.
 	Acquire func(source string) bool
@@ -217,13 +220,14 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	mux.HandleFunc(path, l.handle)
 	if cfg.Mount != nil {
 		l.mounted = cfg.Mount(Admission{
-			Path:      path,
-			Verify:    cfg.Verify,
-			ReadLimit: readLimit,
-			Acquire:   l.acquire,
-			Release:   l.release,
-			Deliver:   l.deliver,
-			Done:      ctx.Done(),
+			Path:        path,
+			Verify:      cfg.Verify,
+			ReadLimit:   readLimit,
+			MaxSessions: maxSessions,
+			Acquire:     l.acquire,
+			Release:     l.release,
+			Deliver:     l.deliver,
+			Done:        ctx.Done(),
 		})
 		// Everything below the path goes to the mounted handler. A path that
 		// already ends in "/" is itself that subtree pattern, and handle

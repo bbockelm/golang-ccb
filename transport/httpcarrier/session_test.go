@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -25,10 +27,15 @@ type bubbleServer struct {
 	done  chan struct{}
 }
 
-func newBubbleServer() *bubbleServer {
+func newBubbleServer() *bubbleServer { return newBubbleServerVerifying(nil) }
+
+// newBubbleServerVerifying is a bubbleServer that requires a token verify
+// accepts; nil serves without one.
+func newBubbleServerVerifying(verify wscarrier.TokenVerifier) *bubbleServer {
 	b := &bubbleServer{conns: make(chan net.Conn, 4), done: make(chan struct{})}
 	b.srv = Handler(ServerConfig{Admission: wscarrier.Admission{
 		Path:    wscarrier.DefaultPath,
+		Verify:  verify,
 		Acquire: func(string) bool { b.held.Add(1); return true },
 		Release: func(string) { b.held.Add(-1) },
 		Deliver: func(ctx context.Context, c net.Conn) error {
@@ -44,8 +51,9 @@ func newBubbleServer() *bubbleServer {
 	return b
 }
 
-// bubbleSession names a session: its path, and the key its requests carry.
-type bubbleSession struct{ path, key string }
+// bubbleSession names a session: its path, and the key its requests carry,
+// and optionally the address requests come from and a bearer token.
+type bubbleSession struct{ path, key, from, token string }
 
 func (b *bubbleServer) post(t *testing.T, to bubbleSession, frames ...*frame.Frame) *httptest.ResponseRecorder {
 	t.Helper()
@@ -57,6 +65,12 @@ func (b *bubbleServer) post(t *testing.T, to bubbleSession, frames ...*frame.Fra
 	if to.key != "" {
 		req.Header.Set(KeyHeader, to.key)
 	}
+	if to.from != "" {
+		req.RemoteAddr = to.from
+	}
+	if to.token != "" {
+		req.Header.Set("Authorization", "Bearer "+to.token)
+	}
 	rec := httptest.NewRecorder()
 	b.srv.ServeHTTP(rec, req)
 	return rec
@@ -64,7 +78,21 @@ func (b *bubbleServer) post(t *testing.T, to bubbleSession, frames ...*frame.Fra
 
 func (b *bubbleServer) open(t *testing.T) bubbleSession {
 	t.Helper()
-	rec := b.post(t, bubbleSession{path: wscarrier.DefaultPath}, &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()})
+	return b.openAs(t, bubbleSession{})
+}
+
+// syn sends a SYN as as describes (its source and token) and returns the
+// answer.
+func (b *bubbleServer) syn(t *testing.T, as bubbleSession) *httptest.ResponseRecorder {
+	t.Helper()
+	as.path = wscarrier.DefaultPath
+	return b.post(t, as, &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()})
+}
+
+// openAs opens a session as as describes, which it then names.
+func (b *bubbleServer) openAs(t *testing.T, as bubbleSession) bubbleSession {
+	t.Helper()
+	rec := b.syn(t, as)
 	if rec.Code != http.StatusOK || rec.Header().Get(wscarrier.MarkerHeader) != "1" {
 		t.Fatalf("SYN answered %d, marker %q", rec.Code, rec.Header().Get(wscarrier.MarkerHeader))
 	}
@@ -76,7 +104,7 @@ func (b *bubbleServer) open(t *testing.T) bubbleSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bubbleSession{path: wscarrier.DefaultPath + "/" + syn.sessionID(), key: syn.sessionKey()}
+	return bubbleSession{path: wscarrier.DefaultPath + "/" + syn.sessionID(), key: syn.sessionKey(), from: as.from}
 }
 
 func pollFrame(hold time.Duration) *frame.Frame {
@@ -254,38 +282,50 @@ func TestEachSessionHasAKey(t *testing.T) {
 	})
 }
 
-// Sessions not yet in use -- answered SYNs with no request since -- have their
-// own limit and a short lifetime, while still holding a shared slot each.
+// Sessions not yet in use -- answered SYNs with no request since -- opened
+// without a token have their own limits, overall and from any one source, and
+// a short lifetime, while each still holds a shared slot. One source filling
+// its share does not keep others out.
 func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
+		overall, perSource := pendingLimits(0)
+		a := bubbleSession{from: "192.0.2.1:1000"}
 		var opened []bubbleSession
-		for range maxUnconfirmed {
-			opened = append(opened, b.open(t))
+		for range perSource {
+			opened = append(opened, b.openAs(t, a))
 		}
-		if b.srv.Unconfirmed() != maxUnconfirmed || b.held.Load() != maxUnconfirmed {
-			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), maxUnconfirmed)
+		if b.srv.Unconfirmed() != perSource || b.held.Load() != int64(perSource) {
+			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), perSource)
 		}
-		syn := &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()}
-		if rec := b.post(t, bubbleSession{path: wscarrier.DefaultPath}, syn); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("a SYN past the limit answered %d, want 503", rec.Code)
+		rec := b.syn(t, a)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a SYN past its source's share answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
 		}
-		if b.held.Load() != maxUnconfirmed {
+		if b.held.Load() != int64(perSource) {
 			t.Fatal("a refused SYN took a slot")
 		}
 
-		// One goes into use: it leaves this limit and keeps its slot.
+		// Other sources still get in, up to the overall limit.
+		for i := perSource; i < overall; i++ {
+			b.openAs(t, bubbleSession{from: fmt.Sprintf("198.51.100.%d:1000", i)})
+		}
+		if rec := b.syn(t, bubbleSession{from: "203.0.113.1:1000"}); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a SYN past the overall limit answered %d, want 503", rec.Code)
+		}
+
+		// One goes into use: it leaves these limits and keeps its slot.
 		b.post(t, opened[0], ackParams{limit: DefaultWindow}.frame())
 		<-b.conns
-		if b.srv.Unconfirmed() != maxUnconfirmed-1 {
+		if b.srv.Unconfirmed() != overall-1 {
 			t.Fatalf("%d sessions not in use after one's first request", b.srv.Unconfirmed())
 		}
-		b.open(t) // there is room again
+		b.openAs(t, a) // its source has room again
 
 		time.Sleep(unconfirmedTTL - time.Second)
 		synctest.Wait()
-		if b.srv.Unconfirmed() != maxUnconfirmed {
+		if b.srv.Unconfirmed() != overall {
 			t.Fatal("sessions not in use were reclaimed before their lifetime")
 		}
 		time.Sleep(2 * time.Second)
@@ -295,6 +335,131 @@ func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
 		}
 		if unconfirmedTTL >= 30*time.Second {
 			t.Fatalf("sessions not in use live %s; want well under the 30 s that held a slot before", unconfirmedTTL)
+		}
+		// With nothing pending, every source's share is back.
+		for range perSource {
+			b.openAs(t, a)
+		}
+	})
+}
+
+// The limits scale with the listener's session limit.
+func TestPendingLimitsScaleWithTheSessionLimit(t *testing.T) {
+	for _, tc := range []struct{ maxSessions, overall, perSource int }{
+		{0, 64, 16},
+		{wscarrier.DefaultMaxSessions, 256, 32},
+		{10000, 2500, 312},
+	} {
+		if o, p := pendingLimits(tc.maxSessions); o != tc.overall || p != tc.perSource {
+			t.Errorf("pendingLimits(%d) = %d, %d; want %d, %d", tc.maxSessions, o, p, tc.overall, tc.perSource)
+		}
+	}
+}
+
+// Sessions opened with a verified token are bounded only by the listener's
+// shared session limit, however many are not yet in use and from wherever.
+func TestSessionsOpenedWithATokenAreNotLimitedWhilePending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServerVerifying(func(_ context.Context, tok string) (string, error) {
+			if tok == "good" {
+				return "pilot", nil
+			}
+			return "", errors.New("bad token")
+		})
+		defer close(b.done)
+		overall, _ := pendingLimits(0)
+		as := bubbleSession{from: "192.0.2.1:1000", token: "good"}
+		for range 2 * overall {
+			b.openAs(t, as)
+		}
+		if b.srv.Unconfirmed() != 2*overall {
+			t.Fatalf("%d sessions not in use, want %d", b.srv.Unconfirmed(), 2*overall)
+		}
+		time.Sleep(unconfirmedTTL + time.Second)
+		synctest.Wait()
+		if b.srv.Unconfirmed() != 0 || b.held.Load() != 0 {
+			t.Fatalf("after the lifetime: %d not in use, %d slots", b.srv.Unconfirmed(), b.held.Load())
+		}
+	})
+}
+
+// The count of sessions not yet in use is exact on every way out: expiry,
+// removal before a first request, a request without the key (which leaves
+// the session as it was), removal after one, the listener closing, and a first
+// request racing the session's removal.
+func TestPendingCountIsExactOnEveryExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		b.open(t) // expires
+		s2 := b.open(t)
+		b.srv.remove(b.srv.lookup(s2.path[len(wscarrier.DefaultPath)+1:]), errors.New("test"))
+		s3 := b.open(t)
+		b.post(t, bubbleSession{path: s3.path, key: "00"}, ackParams{limit: DefaultWindow}.frame())
+		if got := b.srv.Unconfirmed(); got != 2 {
+			t.Fatalf("one expiring, one removed, one sent a wrong key: %d not in use, want 2", got)
+		}
+		s4 := b.open(t)
+		b.post(t, s4, ackParams{limit: DefaultWindow}.frame())
+		<-b.conns
+		b.srv.remove(b.srv.lookup(s4.path[len(wscarrier.DefaultPath)+1:]), errors.New("test"))
+		time.Sleep(unconfirmedTTL + 2*time.Second)
+		synctest.Wait()
+		if got := b.srv.Unconfirmed(); got != 0 {
+			t.Fatalf("after expiry: %d not in use, want 0", got)
+		}
+		b.open(t)
+		b.open(t)
+		close(b.done)
+		synctest.Wait()
+		if got := b.srv.Unconfirmed(); got != 0 || b.held.Load() != 0 {
+			t.Fatalf("after the listener closed: %d not in use, %d slots", got, b.held.Load())
+		}
+		_, perSource := pendingLimits(0)
+		if b.srv.pending != 0 || len(b.srv.pendingFrom) != 0 {
+			t.Fatalf("per-source accounting left %d pending across %d sources (share %d)", b.srv.pending, len(b.srv.pendingFrom), perSource)
+		}
+	})
+
+	b := newBubbleServer()
+	defer close(b.done)
+	go func() {
+		for range b.conns {
+		}
+	}()
+	for range 2000 {
+		s := b.open(t)
+		sess := b.srv.lookup(s.path[len(wscarrier.DefaultPath)+1:])
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); b.post(t, s, ackParams{limit: DefaultWindow}.frame()) }()
+		go func() { defer wg.Done(); b.srv.remove(sess, errors.New("race")) }()
+		wg.Wait()
+	}
+	eventually(t, 5*time.Second, "every raced session to be counted out", func() bool { return b.srv.Unconfirmed() == 0 })
+	b.srv.pendMu.Lock()
+	defer b.srv.pendMu.Unlock()
+	if b.srv.pending != 0 || len(b.srv.pendingFrom) != 0 {
+		t.Fatalf("after 2000 first-request/removal races: %d pending across %d sources", b.srv.pending, len(b.srv.pendingFrom))
+	}
+}
+
+// A request without the session's key does not move the session's clock: a
+// session that hears only such requests still expires on time.
+func TestRequestsWithoutTheKeyDoNotKeepASessionAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		b.post(t, s, pollFrame(time.Second))
+		<-b.conns
+		start := time.Now()
+		for time.Since(start) < 2*time.Second+expirySlack+5*time.Second {
+			b.post(t, bubbleSession{path: s.path, key: "ff" + s.key[2:]}, ackParams{limit: DefaultWindow}.frame())
+			time.Sleep(time.Second)
+		}
+		synctest.Wait()
+		if b.srv.Sessions() != 0 {
+			t.Fatal("requests without the key kept the session alive")
 		}
 	})
 }
