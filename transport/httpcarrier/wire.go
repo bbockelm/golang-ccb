@@ -81,10 +81,11 @@ const (
 	// bufferedRetry is how long a client that found its path buffering stays in
 	// buffered mode before trying to stream again.
 	bufferedRetry = 10 * time.Minute
-	// probeStreamHold is the hold while the client does not yet know that the
-	// path streams: on a path that buffers, it is how long every downstream
-	// byte waits. It is well below the ping wait of yamux's keepalive.
-	probeStreamHold = 2 * time.Second
+	// DefaultMaxStall bounds how long a streamed poll may deliver nothing
+	// (DialConfig.MaxStall): half yamux's default ping wait of 10 s.
+	DefaultMaxStall = 5 * time.Second
+	// minBeat is the shortest HEARTBEAT interval the broker honours.
+	minBeat = 50 * time.Millisecond
 	// bufferDetectMin is the shortest response that can show buffering: one
 	// that arrives all at once after less than this is just fast.
 	bufferDetectMin = time.Second
@@ -170,20 +171,27 @@ func decodeAck(b []byte) (ackParams, error) {
 }
 
 // pollParams is a POLL frame's payload: how long the server may hold the poll,
-// and the client's receive side, as in an ACK. The buffered-mode flag is in the
+// the client's receive side, as in an ACK, and how often a streamed response
+// should carry a HEARTBEAT (0 for none). The buffered-mode flag is in the
 // frame's Flags.
 type pollParams struct {
 	hold time.Duration
 	ack  ackParams
+	beat time.Duration
 }
 
-const pollLen = 4 + ackLen
+// pollLen is the payload's length; the beat, last, may be absent.
+const (
+	pollLen    = 4 + ackLen + 4
+	pollMinLen = 4 + ackLen
+)
 
 func (p pollParams) frame(buffered bool) *frame.Frame {
 	b := make([]byte, pollLen)
 	binary.BigEndian.PutUint32(b[0:4], uint32(p.hold/time.Millisecond))
 	binary.BigEndian.PutUint64(b[4:12], p.ack.recvd)
 	binary.BigEndian.PutUint64(b[12:20], p.ack.limit)
+	binary.BigEndian.PutUint32(b[20:24], uint32(p.beat/time.Millisecond))
 	f := &frame.Frame{Type: frame.POLL, Payload: b}
 	if buffered {
 		f.Flags |= pollBuffered
@@ -192,13 +200,17 @@ func (p pollParams) frame(buffered bool) *frame.Frame {
 }
 
 func decodePoll(b []byte) (pollParams, error) {
-	if len(b) < pollLen {
+	if len(b) < pollMinLen {
 		return pollParams{}, fmt.Errorf("httpcarrier: bad POLL payload length %d", len(b))
 	}
-	return pollParams{
+	p := pollParams{
 		hold: time.Duration(binary.BigEndian.Uint32(b[0:4])) * time.Millisecond,
 		ack:  ackParams{recvd: binary.BigEndian.Uint64(b[4:12]), limit: binary.BigEndian.Uint64(b[12:20])},
-	}, nil
+	}
+	if len(b) >= pollLen {
+		p.beat = time.Duration(binary.BigEndian.Uint32(b[20:24])) * time.Millisecond
+	}
+	return p, nil
 }
 
 func heartbeatFrame() *frame.Frame {

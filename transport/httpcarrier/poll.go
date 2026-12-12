@@ -51,6 +51,14 @@ type DialConfig struct {
 	// Grace is how long transient request failures are retried before the
 	// pipe fails (default DefaultGrace).
 	Grace time.Duration
+	// MaxStall is the longest a streamed poll may go without delivering a
+	// byte. The broker writes a HEARTBEAT more often than that, so a poll that
+	// stalls is one something in the path is holding back: the client drops it
+	// and polls in buffered mode, where a response ends as soon as it has
+	// anything. It bounds how long any downstream byte can wait, so it must be
+	// below the ping wait of whatever runs over the carrier (yamux's
+	// keepalive). Default DefaultMaxStall.
+	MaxStall time.Duration
 	// Logger receives the carrier's notable events: a switch to buffered
 	// polling, a lowered hold time, retried failures. Nil discards them.
 	Logger *slog.Logger
@@ -58,11 +66,9 @@ type DialConfig struct {
 	// TLS and Proxy.
 	Transport http.RoundTripper
 
-	// For tests: the buffered-mode retry interval, the buffering threshold, and
-	// the hold while the path is not yet known to stream.
+	// For tests: the buffered-mode retry interval and the buffering threshold.
 	bufferedRetry   time.Duration
 	bufferDetectMin time.Duration
-	probeHold       time.Duration
 }
 
 func (cfg DialConfig) proxyFunc() func(*http.Request) (*url.URL, error) {
@@ -166,11 +172,9 @@ type client struct {
 
 	// Written only by the poll loop; atomic so they can be observed.
 	hold atomic.Int64 // time.Duration
-	// The path's mode: buffered, streaming (confirmed by a response whose
-	// first byte arrived promptly), or neither yet -- probing, when polls are
-	// streamed but held only briefly.
+	// Whether the path buffers responses, so polls are made in buffered mode.
 	buffered      atomic.Bool
-	streaming     atomic.Bool
+	stalls        atomic.Int64 // streamed polls dropped for delivering nothing
 	bufferedSince time.Time
 	lastFail      time.Duration
 	holdLowered   time.Time // when adaptHold last lowered the hold; zero if it has not
@@ -201,8 +205,8 @@ func resolveDial(cfg DialConfig) DialConfig {
 	if cfg.bufferDetectMin <= 0 {
 		cfg.bufferDetectMin = bufferDetectMin
 	}
-	if cfg.probeHold <= 0 {
-		cfg.probeHold = probeStreamHold
+	if cfg.MaxStall <= 0 {
+		cfg.MaxStall = DefaultMaxStall
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -438,9 +442,9 @@ func (c *client) pollLoop() {
 			return
 		}
 		if c.buffered.Load() && time.Since(c.bufferedSince) >= c.cfg.bufferedRetry {
-			// Probe streaming again; the next response says whether it works.
+			// Try streaming again: if the path still buffers, the next poll
+			// stalls within MaxStall and the client is back in buffered mode.
 			c.buffered.Store(false)
-			c.streaming.Store(false)
 		}
 		if !c.holdLowered.IsZero() && time.Since(c.holdLowered) >= c.cfg.bufferedRetry {
 			// Whatever cut held polls may have gone: try the configured hold
@@ -451,6 +455,10 @@ func (c *client) pollLoop() {
 		start := time.Now()
 		first, err := c.poll()
 		elapsed := time.Since(start)
+		if errors.Is(err, errStalled) {
+			c.noteStall(elapsed)
+			continue // not a failure: poll again at once, in buffered mode
+		}
 		if err != nil {
 			c.adaptHold(elapsed)
 			if !c.retry("poll", err, &backoff) {
@@ -465,40 +473,61 @@ func (c *client) pollLoop() {
 	}
 }
 
-// pollHold is the hold to ask for. Until a response has shown the path
-// streams, polls are held only briefly: through a path that buffers, every
-// downstream byte waits for the poll to end, and a keepalive answer that waits
-// a full hold outlives the ping that asked for it.
-func (c *client) pollHold() time.Duration {
-	hold := time.Duration(c.hold.Load())
-	if !c.buffered.Load() && !c.streaming.Load() {
-		hold = min(hold, c.cfg.probeHold)
-	}
-	return hold
-}
+// errStalled is a streamed poll that delivered nothing for MaxStall.
+var errStalled = errors.New("httpcarrier: a streamed poll delivered nothing")
 
 // poll sends one POLL and applies its response as it streams in. It returns
 // when the first frame of the response arrived.
+//
+// A streamed poll asks the broker for a HEARTBEAT every MaxStall/3 and is
+// dropped, with errStalled, if MaxStall passes without a byte of it arriving.
+// Through a path that holds responses back, every downstream byte waits for
+// the response it rides in to end; the stall bound is what keeps that wait
+// below a keepalive's ping wait, however the path behaves and whenever it
+// changes.
 func (c *client) poll() (time.Time, error) {
 	ack := c.ackState()
 	c.advertised.Store(ack.limit)
-	hold := c.pollHold()
-	body := pollParams{hold: hold, ack: ack}.frame(c.buffered.Load()).AppendTo(nil)
+	hold := time.Duration(c.hold.Load())
+	buffered := c.buffered.Load()
+	pp := pollParams{hold: hold, ack: ack}
+	if !buffered {
+		pp.beat = c.cfg.MaxStall / 3
+	}
+	body := pp.frame(buffered).AppendTo(nil)
 	// The broker writes at least every hold; the slack covers a slow path. The
-	// timer restarts with every frame, so a long response that keeps
+	// timers restart with every byte, so a long response that keeps
 	// delivering is never cut.
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	idle := hold + 30*time.Second
 	timer := time.AfterFunc(idle, cancel)
 	defer timer.Stop()
+	var stalled atomic.Bool
+	var watch *time.Timer
+	if !buffered {
+		watch = time.AfterFunc(c.cfg.MaxStall, func() { stalled.Store(true); cancel() })
+		defer watch.Stop()
+	}
+	progress := func() {
+		timer.Reset(idle)
+		if watch != nil {
+			watch.Reset(c.cfg.MaxStall)
+		}
+	}
+	stall := func(err error) error {
+		if stalled.Load() {
+			return errStalled
+		}
+		return err
+	}
 	req, err := newRequest(ctx, c.sessURL, c.sessKey, body)
 	if err != nil {
 		return time.Time{}, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, stall(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK || resp.Header.Get(wscarrier.MarkerHeader) != "1" {
@@ -506,19 +535,18 @@ func (c *client) poll() (time.Time, error) {
 		return time.Time{}, statusError(c.sessURL, resp, b)
 	}
 	var first time.Time
-	r := frame.NewReader(resp.Body)
+	r := frame.NewReader(&progressReader{r: resp.Body, progress: progress})
 	for {
 		f, err := r.Next()
 		if errors.Is(err, io.EOF) {
 			return first, nil
 		}
 		if err != nil {
-			return first, err
+			return first, stall(err)
 		}
 		if first.IsZero() {
 			first = time.Now()
 		}
-		timer.Reset(idle)
 		if err := c.apply(f); err != nil {
 			return first, err
 		}
@@ -548,30 +576,42 @@ func (c *client) apply(f frame.Frame) error {
 	return nil
 }
 
-// noteTiming detects a path that buffers responses. A streamed response begins
-// with a HEARTBEAT the broker flushes at once; if that first byte arrived only
-// as the response ended, and the response took long enough to tell, something
-// in the path held the response until it was complete.
+// progressReader reports every read that returned bytes.
+type progressReader struct {
+	r        io.Reader
+	progress func()
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.progress()
+	}
+	return n, err
+}
+
+// noteStall switches to buffered mode after a streamed poll stalled.
+func (c *client) noteStall(after time.Duration) {
+	c.stalls.Add(1)
+	c.buffered.Store(true)
+	c.bufferedSince = time.Now()
+	c.log.Info("a streamed poll delivered nothing for too long, so the path to the broker holds responses back; polling in buffered mode (one round trip per burst of data)",
+		"stalled_after", after.Round(time.Millisecond), "max_stall", c.cfg.MaxStall, "retry_streaming_in", c.cfg.bufferedRetry)
+}
+
+// noteTiming detects a path that buffers responses from a response that ended
+// within MaxStall. A streamed response begins with a HEARTBEAT the broker
+// flushes at once; if that first byte arrived only as the response ended, and
+// the response took long enough to tell, something in the path held the
+// response until it was complete.
 func (c *client) noteTiming(start, first time.Time, elapsed time.Duration) {
-	if c.buffered.Load() || first.IsZero() {
-		return
-	}
-	if first.Sub(start) < c.cfg.bufferDetectMin {
-		if !c.streaming.Load() {
-			c.streaming.Store(true)
-			c.log.Debug("responses stream through the path; holding polls for the full hold time",
-				"first_byte_after", first.Sub(start).Round(time.Millisecond))
-		}
-		return
-	}
-	if elapsed < c.cfg.bufferDetectMin {
+	if c.buffered.Load() || first.IsZero() || elapsed < c.cfg.bufferDetectMin {
 		return
 	}
 	end := start.Add(elapsed)
 	if end.Sub(first) > elapsed/10 {
-		return // the first byte came well before the end, if late: inconclusive
+		return // the first byte came well before the end
 	}
-	c.streaming.Store(false)
 	c.buffered.Store(true)
 	c.bufferedSince = time.Now()
 	c.log.Info("the path to the broker buffers responses; polling in buffered mode (one round trip per burst of data)",

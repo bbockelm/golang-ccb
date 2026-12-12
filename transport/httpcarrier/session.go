@@ -396,93 +396,59 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx: do not buffer this response
-	rc := http.NewResponseController(w)
+	pw := &pollWriter{w: w, rc: http.NewResponseController(w), sess: sess, buffered: buffered,
+		cursor: poll.ack.recvd, deadline: time.Now().Add(hold)}
 	w.WriteHeader(http.StatusOK)
 
-	var buf []byte
-	flush := func() bool {
-		// A client that stops reading must not pin the handler, and with it
-		// the session, forever; one that keeps reading is never cut.
-		_ = rc.SetWriteDeadline(time.Now().Add(writeSlack))
-		if len(buf) > 0 {
-			if _, err := w.Write(buf); err != nil {
-				return false
-			}
-			buf = buf[:0]
-		}
-		return rc.Flush() == nil
-	}
 	if !buffered {
-		buf = heartbeatFrame().AppendTo(buf)
+		pw.add(heartbeatFrame())
 	}
 	ack := sess.p.ackState()
-	buf = ack.frame().AppendTo(buf)
-	if !buffered && !flush() {
+	pw.add(ack.frame())
+	if !buffered && !pw.flush() {
 		return
 	}
 	toldLimit := ack.limit
 
-	deadline := time.Now().Add(hold)
 	timer := time.NewTimer(hold)
 	defer timer.Stop()
-	cursor := poll.ack.recvd
-	written := 0
-	finSent := false
+	// A streamed response carries a HEARTBEAT as often as the client asked,
+	// which is how it tells a quiet poll from one the path is holding back.
+	var beat <-chan time.Time
+	if !buffered && poll.beat > 0 {
+		t := time.NewTicker(max(poll.beat, minBeat))
+		defer t.Stop()
+		beat = t.C
+	}
 	for {
 		ch := sess.p.wait()
 		if sess.supersededBy(gen) {
 			if err := sess.removedBecause(); err != nil {
 				// Tell the client why, so it stops rather than retrying
 				// against a session that is gone.
-				buf = errorFrame(err.Error()).AppendTo(buf)
-				_ = flush()
+				pw.fail(err)
 				return
 			}
 			break
 		}
-		progress := false
-		// Data, up to the cap: a streamed response flushes each chunk as it
-		// goes, a buffered one gathers everything there is.
-		for written < maxResponse && !finSent {
-			out := sess.p.sendable(cursor, min(chunk, maxResponse-written))
-			if len(out.data) > 0 {
-				buf = (&frame.Frame{Type: frame.DATA, DataOff: out.start, Payload: out.data}).AppendTo(buf)
-				cursor = out.start + uint64(len(out.data))
-				written += len(out.data)
-				progress = true
-			}
-			if out.fin {
-				buf = (&frame.Frame{Type: frame.FIN, DataOff: out.finOff}).AppendTo(buf)
-				finSent, progress = true, true
-				sess.markFinSent()
-			}
-			if len(out.data) == 0 {
-				break
-			}
-			if !buffered {
-				if !flush() {
-					return
-				}
-				if !time.Now().Before(deadline) {
-					break
-				}
-			}
+		progress, ok := pw.gather()
+		if !ok {
+			return
 		}
 		if a := sess.p.ackState(); a.limit-toldLimit >= s.window/4 {
-			buf = a.frame().AppendTo(buf)
+			pw.add(a.frame())
 			toldLimit = a.limit
 			progress = true
 		}
 		if err := sess.p.failure(); err != nil {
-			buf = errorFrame(err.Error()).AppendTo(buf)
-			_ = flush()
+			pw.fail(err)
 			return
 		}
 		if progress {
-			if !flush() {
+			if !pw.flush() {
 				return
 			}
-			if buffered || written >= maxResponse || finSent || !time.Now().Before(deadline) {
+			if pw.done() {
 				break
 			}
 			continue
@@ -490,20 +456,98 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 		select {
 		case <-ch:
 			continue
+		case <-beat:
+			pw.add(heartbeatFrame())
+			if !pw.flush() {
+				return
+			}
+			continue
 		case <-superseded:
 			continue // the check at the top says why
 		case <-timer.C:
 		case <-r.Context().Done():
 			return
 		case <-s.cfg.Admission.Done:
-			buf = errorFrame(errListenerClosed.Error()).AppendTo(buf)
-			_ = flush()
+			pw.fail(errListenerClosed)
 			return
 		}
 		break
 	}
-	buf = sess.p.ackState().frame().AppendTo(buf)
-	_ = flush()
+	pw.add(sess.p.ackState().frame())
+	_ = pw.flush()
+}
+
+// pollWriter is one poll response being written.
+type pollWriter struct {
+	w        http.ResponseWriter
+	rc       *http.ResponseController
+	sess     *session
+	buffered bool
+	buf      []byte
+	cursor   uint64 // the next downstream offset to send
+	written  int    // data bytes sent in this response
+	finSent  bool
+	deadline time.Time // the end of the hold
+}
+
+func (pw *pollWriter) add(f *frame.Frame) { pw.buf = f.AppendTo(pw.buf) }
+
+// flush writes what has been added. A client that stops reading must not pin
+// the handler, and with it the session, forever; one that keeps reading is
+// never cut.
+func (pw *pollWriter) flush() bool {
+	_ = pw.rc.SetWriteDeadline(time.Now().Add(writeSlack))
+	if len(pw.buf) > 0 {
+		if _, err := pw.w.Write(pw.buf); err != nil {
+			return false
+		}
+		pw.buf = pw.buf[:0]
+	}
+	return pw.rc.Flush() == nil
+}
+
+// fail ends the response with an ERROR frame naming err.
+func (pw *pollWriter) fail(err error) {
+	pw.add(errorFrame(err.Error()))
+	_ = pw.flush()
+}
+
+// gather adds the data there is to send, up to the response cap, and the FIN
+// after it. A streamed response flushes each chunk as it goes and stops at
+// the hold; a buffered one gathers everything there is. It reports whether
+// it added anything, and false for ok if a write failed.
+func (pw *pollWriter) gather() (progress, ok bool) {
+	for pw.written < maxResponse && !pw.finSent {
+		out := pw.sess.p.sendable(pw.cursor, min(chunk, maxResponse-pw.written))
+		if len(out.data) > 0 {
+			pw.add(&frame.Frame{Type: frame.DATA, DataOff: out.start, Payload: out.data})
+			pw.cursor = out.start + uint64(len(out.data))
+			pw.written += len(out.data)
+			progress = true
+		}
+		if out.fin {
+			pw.add(&frame.Frame{Type: frame.FIN, DataOff: out.finOff})
+			pw.finSent, progress = true, true
+			pw.sess.markFinSent()
+		}
+		if len(out.data) == 0 {
+			break
+		}
+		if !pw.buffered {
+			if !pw.flush() {
+				return progress, false
+			}
+			if !time.Now().Before(pw.deadline) {
+				break
+			}
+		}
+	}
+	return progress, true
+}
+
+// done reports whether the response should end after what it has sent.
+func (pw *pollWriter) done() bool {
+	return pw.buffered || pw.written >= maxResponse || pw.finSent || !time.Now().Before(pw.deadline)
 }
 
 // begin and end bracket a request, which keeps the session from expiring
