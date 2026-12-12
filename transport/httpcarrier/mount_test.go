@@ -78,3 +78,56 @@ func TestMountedOnTheWebSocketListener(t *testing.T) {
 	// sends; it is not what this test is about.
 	go func() { _ = ws.Close() }()
 }
+
+// A carrier path with a trailing slash, or the root, is served as before: the
+// WebSocket upgrade and the HTTPS carrier both.
+func TestListenPathWithTrailingSlash(t *testing.T) {
+	for _, path := range []string{"/ccb/tunnel/", "/"} {
+		t.Run(path, func(t *testing.T) {
+			ln, err := wscarrier.Listen(wscarrier.ListenConfig{
+				Addr:                 "127.0.0.1:0",
+				AllowUnauthenticated: true,
+				Path:                 path,
+				Mount: func(a wscarrier.Admission) http.Handler {
+					return Handler(ServerConfig{Admission: a})
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			accepted := make(chan net.Conn, 2)
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					accepted <- c
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			base := ln.Addr().String() + path
+
+			c, err := Dial(ctx, DialConfig{URL: "http://" + base, Unauthenticated: true, Proxy: wscarrier.NoProxy, Hold: time.Second})
+			if err != nil {
+				t.Fatalf("HTTPS carrier at %q: %v", path, err)
+			}
+			defer func() { _ = c.Close() }()
+			select {
+			case sc := <-accepted:
+				echo(sc)
+			case <-ctx.Done():
+				t.Fatal("the HTTPS session never reached Accept")
+			}
+			roundTrip(t, c, []byte("trailing slash"), 10*time.Second)
+
+			ws, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: "ws://" + base, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+			if err != nil {
+				t.Fatalf("WebSocket at %q: %v", path, err)
+			}
+			go func() { _ = ws.Close() }()
+		})
+	}
+}

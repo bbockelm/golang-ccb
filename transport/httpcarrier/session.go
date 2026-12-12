@@ -50,13 +50,13 @@ type Server struct {
 func Handler(cfg ServerConfig) *Server {
 	s := &Server{
 		cfg:      cfg,
-		path:     strings.TrimSuffix(cfg.Admission.Path, "/"),
+		path:     strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
 		maxBody:  cfg.MaxBody,
 		window:   uint64(cfg.Window),
 		log:      cfg.Logger,
 		sessions: make(map[string]*session),
 	}
-	if s.path == "" {
+	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
 	}
 	if s.maxBody <= 0 {
@@ -97,10 +97,31 @@ type session struct {
 	removed   bool
 	pollGen   uint64
 	pollCh    chan struct{} // closed when a newer poll supersedes the held one
+	finSent   bool          // a poll response has carried the broker side's FIN
+	removeErr error         // why the session was removed, if not a clean close
 }
 
-// writeSlack bounds how long a response may take to write, beyond a poll's
-// hold time.
+func (sess *session) markFinSent() {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.finSent = true
+}
+
+func (sess *session) finWasSent() bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.finSent
+}
+
+// removedBecause is why the session was removed, or nil if it was not, or
+// was closed cleanly by both ends.
+func (sess *session) removedBecause() error {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.removeErr
+}
+
+// writeSlack bounds how long any one write of a response may take.
 const writeSlack = 30 * time.Second
 
 var (
@@ -110,6 +131,9 @@ var (
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(wscarrier.MarkerHeader, "1")
+	// Every response gets a write deadline of its own. One left by an earlier
+	// response on a kept-alive connection would otherwise apply to this one.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeSlack))
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		refuse(w, http.StatusMethodNotAllowed, "the HTTPS carrier takes POST")
@@ -301,8 +325,19 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		s.remove(sess, net.ErrClosed)
 	}
 
+	if done, finOff := sess.p.drained(); poll != nil && done && sess.finWasSent() {
+		// The broker side closed, its FIN went out, and the client has
+		// acknowledged everything before it: answer with the FIN once more and
+		// end the session, rather than holding its slot until expiry.
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		body := (&frame.Frame{Type: frame.FIN, DataOff: finOff}).AppendTo(nil)
+		_, _ = w.Write(sess.p.ackState().frame().AppendTo(body))
+		s.remove(sess, net.ErrClosed)
+		return
+	}
 	if poll == nil {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeSlack))
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -318,8 +353,10 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 //
 // A streamed response (the default) writes and flushes each frame as it is
 // ready, beginning with a HEARTBEAT so the client can tell a path that passes
-// it through from one that buffers. It ends after the hold time or maxResponse
-// bytes of data. A buffered response ends as soon as it has anything to say.
+// it through from one that buffers. It ends at the hold time even while data
+// is flowing, or after maxResponse bytes of data, so that on a slow link it
+// still ends well before either side gives up on it. A buffered response ends
+// as soon as it has anything to say.
 func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session, poll pollParams, buffered bool) {
 	hold := min(max(poll.hold, 100*time.Millisecond), MaxHold)
 	gen, superseded := sess.beginPoll(hold)
@@ -328,13 +365,13 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx: do not buffer this response
 	rc := http.NewResponseController(w)
-	// A client that stops reading must not pin the handler, and with it the
-	// session, forever.
-	_ = rc.SetWriteDeadline(time.Now().Add(hold + writeSlack))
 	w.WriteHeader(http.StatusOK)
 
 	var buf []byte
 	flush := func() bool {
+		// A client that stops reading must not pin the handler, and with it
+		// the session, forever; one that keeps reading is never cut.
+		_ = rc.SetWriteDeadline(time.Now().Add(writeSlack))
 		if len(buf) > 0 {
 			if _, err := w.Write(buf); err != nil {
 				return false
@@ -353,6 +390,7 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 	}
 	toldLimit := ack.limit
 
+	deadline := time.Now().Add(hold)
 	timer := time.NewTimer(hold)
 	defer timer.Stop()
 	cursor := poll.ack.recvd
@@ -361,6 +399,13 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 	for {
 		ch := sess.p.wait()
 		if sess.supersededBy(gen) {
+			if err := sess.removedBecause(); err != nil {
+				// Tell the client why, so it stops rather than retrying
+				// against a session that is gone.
+				buf = errorFrame(err.Error()).AppendTo(buf)
+				_ = flush()
+				return
+			}
 			break
 		}
 		progress := false
@@ -377,12 +422,18 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 			if out.fin {
 				buf = (&frame.Frame{Type: frame.FIN, DataOff: out.finOff}).AppendTo(buf)
 				finSent, progress = true, true
+				sess.markFinSent()
 			}
 			if len(out.data) == 0 {
 				break
 			}
-			if !buffered && !flush() {
-				return
+			if !buffered {
+				if !flush() {
+					return
+				}
+				if !time.Now().Before(deadline) {
+					break
+				}
 			}
 		}
 		if a := sess.p.ackState(); a.limit-toldLimit >= s.window/4 {
@@ -399,7 +450,7 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 			if !flush() {
 				return
 			}
-			if buffered || written >= maxResponse || finSent {
+			if buffered || written >= maxResponse || finSent || !time.Now().Before(deadline) {
 				break
 			}
 			continue
@@ -408,10 +459,13 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 		case <-ch:
 			continue
 		case <-superseded:
+			continue // the check at the top says why
 		case <-timer.C:
 		case <-r.Context().Done():
 			return
 		case <-s.cfg.Admission.Done:
+			buf = errorFrame(errListenerClosed.Error()).AppendTo(buf)
+			_ = flush()
 			return
 		}
 		break
@@ -510,9 +564,13 @@ func (s *Server) remove(sess *session, err error) {
 		delete(s.sessions, sess.id)
 	}
 	s.mu.Unlock()
+	clean := errors.Is(err, net.ErrClosed)
 	sess.mu.Lock()
 	already := sess.removed
 	sess.removed = true
+	if !already && !clean {
+		sess.removeErr = err
+	}
 	if !already {
 		sess.pollGen++
 		close(sess.pollCh)
@@ -522,7 +580,9 @@ func (s *Server) remove(sess *session, err error) {
 	if already {
 		return
 	}
-	sess.p.fail(err)
+	if !clean {
+		sess.p.fail(err)
+	}
 	s.cfg.Admission.Release(sess.source)
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }

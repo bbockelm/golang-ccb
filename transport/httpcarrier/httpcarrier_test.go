@@ -392,8 +392,8 @@ func TestOutageWithinAndBeyondGrace(t *testing.T) {
 	})
 }
 
-// A session the broker no longer knows ends the pipe at once: no retrying
-// against a 404 that will never change.
+// A session the broker removes ends the pipe at once: the held poll carries
+// the reason, and any later request gets a 404. Neither is retried.
 func TestUnknownSessionEndsThePipe(t *testing.T) {
 	ts := startServer(t, serverOpts{})
 	c := dial(t, ts, DialConfig{Hold: time.Second})
@@ -404,8 +404,10 @@ func TestUnknownSessionEndsThePipe(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	_, err := c.Read(make([]byte, 1))
 	var se *StatusError
-	if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound {
-		t.Fatalf("Read after the session vanished: %v, want a 404 from the broker", err)
+	got404 := errors.As(err, &se) && se.StatusCode == http.StatusNotFound
+	gotReason := err != nil && strings.Contains(err.Error(), "test removed it")
+	if !got404 && !gotReason {
+		t.Fatalf("Read after the session vanished: %v, want the broker's reason or a 404", err)
 	}
 }
 

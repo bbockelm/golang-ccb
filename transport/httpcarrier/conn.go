@@ -137,12 +137,15 @@ func (p *pipe) Write(b []byte) (int, error) {
 }
 
 // Close ends the pipe locally. Buffered data and a FIN are still sent to the
-// peer by whichever loop or handler carries this side's data.
+// peer by whichever loop or handler carries this side's data. Unread received
+// data is discarded, and so is anything more the peer sends, which opens the
+// window: a peer blocked on it can deliver the rest of its data and its FIN.
 func (p *pipe) Close() error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		p.closed = true
 		p.closing = true
+		p.rbuf = nil
 		p.notifyLocked()
 		p.mu.Unlock()
 		if p.onClose != nil {
@@ -312,6 +315,14 @@ func (p *pipe) finished() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.rfin && p.rrecvd >= p.rfinOff
+}
+
+// drained reports whether Close has been called and the peer has acknowledged
+// every byte written, and if so the offset of the FIN that follows them.
+func (p *pipe) drained() (bool, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closing && len(p.sbuf) == 0, p.sbase
 }
 
 // isClosed reports whether Close has been called.

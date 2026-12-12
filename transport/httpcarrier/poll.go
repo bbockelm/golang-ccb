@@ -58,9 +58,11 @@ type DialConfig struct {
 	// TLS and Proxy.
 	Transport http.RoundTripper
 
-	// For tests: the buffered-mode retry interval and the buffering threshold.
+	// For tests: the buffered-mode retry interval, the buffering threshold, and
+	// the hold while the path is not yet known to stream.
 	bufferedRetry   time.Duration
 	bufferDetectMin time.Duration
+	probeHold       time.Duration
 }
 
 func (cfg DialConfig) proxyFunc() func(*http.Request) (*url.URL, error) {
@@ -151,13 +153,19 @@ type client struct {
 	wg     sync.WaitGroup
 
 	lastOK     atomic.Int64 // unix nanos of the last successful exchange
+	failures   atomic.Int64 // exchanges that failed and were retried
 	advertised atomic.Uint64
 
 	// Written only by the poll loop; atomic so they can be observed.
-	hold          atomic.Int64 // time.Duration
+	hold atomic.Int64 // time.Duration
+	// The path's mode: buffered, streaming (confirmed by a response whose
+	// first byte arrived promptly), or neither yet -- probing, when polls are
+	// streamed but held only briefly.
 	buffered      atomic.Bool
+	streaming     atomic.Bool
 	bufferedSince time.Time
 	lastFail      time.Duration
+	holdLowered   time.Time // when adaptHold last lowered the hold; zero if it has not
 }
 
 func resolveDial(cfg DialConfig) DialConfig {
@@ -179,6 +187,9 @@ func resolveDial(cfg DialConfig) DialConfig {
 	}
 	if cfg.bufferDetectMin <= 0 {
 		cfg.bufferDetectMin = bufferDetectMin
+	}
+	if cfg.probeHold <= 0 {
+		cfg.probeHold = probeStreamHold
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -369,6 +380,7 @@ func (c *client) retry(what string, err error, backoff *time.Duration) bool {
 		c.cancel()
 		return false
 	}
+	c.failures.Add(1)
 	since := time.Since(time.Unix(0, c.lastOK.Load()))
 	if since > c.cfg.Grace {
 		c.fail(fmt.Errorf("httpcarrier: no exchange with %s succeeded for %s; last error: %w", c.cfg.URL, since.Round(time.Second), err))
@@ -391,17 +403,27 @@ const initialBackoff = 50 * time.Millisecond
 
 // --- the poll loop: downstream data ---
 
-// It stops once the broker's FIN has arrived, leaving the sender to deliver
-// this side's own FIN when the pipe is closed.
+// It runs until the pipe fails or the sender, having delivered this side's
+// FIN after Close, stops everything. Polling continues after Close, and after
+// the broker's FIN: the window updates the sender needs to deliver what is
+// left arrive in poll responses.
 func (c *client) pollLoop() {
 	defer c.wg.Done()
 	backoff := initialBackoff
 	for c.ctx.Err() == nil {
-		if c.failure() != nil || c.finished() || c.isClosed() {
+		if c.failure() != nil {
 			return
 		}
 		if c.buffered.Load() && time.Since(c.bufferedSince) >= c.cfg.bufferedRetry {
-			c.buffered.Store(false) // try streaming again; the next response says whether it works
+			// Probe streaming again; the next response says whether it works.
+			c.buffered.Store(false)
+			c.streaming.Store(false)
+		}
+		if !c.holdLowered.IsZero() && time.Since(c.holdLowered) >= c.cfg.bufferedRetry {
+			// Whatever cut held polls may have gone: try the configured hold
+			// again. adaptHold lowers it once more if not.
+			c.hold.Store(int64(c.cfg.Hold))
+			c.holdLowered = time.Time{}
 		}
 		start := time.Now()
 		first, err := c.poll()
@@ -420,16 +442,33 @@ func (c *client) pollLoop() {
 	}
 }
 
+// pollHold is the hold to ask for. Until a response has shown the path
+// streams, polls are held only briefly: through a path that buffers, every
+// downstream byte waits for the poll to end, and a keepalive answer that waits
+// a full hold outlives the ping that asked for it.
+func (c *client) pollHold() time.Duration {
+	hold := time.Duration(c.hold.Load())
+	if !c.buffered.Load() && !c.streaming.Load() {
+		hold = min(hold, c.cfg.probeHold)
+	}
+	return hold
+}
+
 // poll sends one POLL and applies its response as it streams in. It returns
 // when the first frame of the response arrived.
 func (c *client) poll() (time.Time, error) {
 	ack := c.ackState()
 	c.advertised.Store(ack.limit)
-	hold := time.Duration(c.hold.Load())
+	hold := c.pollHold()
 	body := pollParams{hold: hold, ack: ack}.frame(c.buffered.Load()).AppendTo(nil)
-	// The server answers by the hold time; the slack covers a slow path.
-	ctx, cancel := context.WithTimeout(c.ctx, hold+30*time.Second)
+	// The broker writes at least every hold; the slack covers a slow path. The
+	// timer restarts with every frame, so a long response that keeps
+	// delivering is never cut.
+	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
+	idle := hold + 30*time.Second
+	timer := time.AfterFunc(idle, cancel)
+	defer timer.Stop()
 	req, err := newRequest(ctx, c.sessURL, body)
 	if err != nil {
 		return time.Time{}, err
@@ -456,9 +495,11 @@ func (c *client) poll() (time.Time, error) {
 		if first.IsZero() {
 			first = time.Now()
 		}
+		timer.Reset(idle)
 		if err := c.apply(f); err != nil {
 			return first, err
 		}
+		c.markOK() // a frame from the broker is progress, however the response ends
 	}
 }
 
@@ -489,13 +530,25 @@ func (c *client) apply(f frame.Frame) error {
 // as the response ended, and the response took long enough to tell, something
 // in the path held the response until it was complete.
 func (c *client) noteTiming(start, first time.Time, elapsed time.Duration) {
-	if c.buffered.Load() || first.IsZero() || elapsed < c.cfg.bufferDetectMin {
+	if c.buffered.Load() || first.IsZero() {
+		return
+	}
+	if first.Sub(start) < c.cfg.bufferDetectMin {
+		if !c.streaming.Load() {
+			c.streaming.Store(true)
+			c.log.Debug("responses stream through the path; holding polls for the full hold time",
+				"first_byte_after", first.Sub(start).Round(time.Millisecond))
+		}
+		return
+	}
+	if elapsed < c.cfg.bufferDetectMin {
 		return
 	}
 	end := start.Add(elapsed)
 	if end.Sub(first) > elapsed/10 {
-		return // the first byte came well before the end: the path streams
+		return // the first byte came well before the end, if late: inconclusive
 	}
+	c.streaming.Store(false)
 	c.buffered.Store(true)
 	c.bufferedSince = time.Now()
 	c.log.Info("the path to the broker buffers responses; polling in buffered mode (one round trip per burst of data)",
@@ -526,6 +579,7 @@ func (c *client) adaptHold(elapsed time.Duration) {
 		c.log.Info("held polls keep failing after the same time; lowering the hold time",
 			"failed_after", elapsed.Round(time.Millisecond), "hold", lowered.Round(time.Millisecond))
 		c.hold.Store(int64(lowered))
+		c.holdLowered = time.Now()
 		c.lastFail = 0
 	}
 }

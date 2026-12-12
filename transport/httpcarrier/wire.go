@@ -78,6 +78,10 @@ const (
 	// bufferedRetry is how long a client that found its path buffering stays in
 	// buffered mode before trying to stream again.
 	bufferedRetry = 10 * time.Minute
+	// probeStreamHold is the hold while the client does not yet know that the
+	// path streams: on a path that buffers, it is how long every downstream
+	// byte waits. It is well below the ping wait of yamux's keepalive.
+	probeStreamHold = 2 * time.Second
 	// bufferDetectMin is the shortest response that can show buffering: one
 	// that arrives all at once after less than this is just fast.
 	bufferDetectMin = time.Second
