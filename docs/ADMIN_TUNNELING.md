@@ -194,21 +194,36 @@ CCB_OUTBOUND_NEXT_HOP = wss://ccb1.example.org/ccb/tunnel, wss://ccb2.example.or
 
 The inside broker keeps a tunnel to every entry at once, each with its own
 carrier, registration and reconnect. Entries may mix carriers and plain
-`host:port` brokers. A `cmd:` entry takes the rest of the value, so it must come
-last; an `fs:` path in a list cannot contain a comma or whitespace.
+`host:port` brokers. A `cmd:` or `fs:` entry takes the rest of the value, so a
+list has at most one of them and it comes last. The broker refuses to start if
+an entry is not a `host:port`, a `<sinful>` or a carrier address.
 
 - **Inbound.** A daemon that registers receives one contact per outside broker
   and advertises all of them. HTCondor clients try the contacts in random order
   and move to the next when one fails, so the daemon stays reachable while any
   one tunnel is up.
 - **Issued contacts.** A daemon keeps its contacts while an outside broker is
-  down. That contact works again once the tunnel returns; the daemon does not
-  re-register. A daemon that registers while an outside broker's tunnel has not
-  yet come up gets no contact through that broker until it next registers.
-- **Startup.** The broker reports itself ready, and registers daemons, once
-  every outside broker has accepted it, or 10 seconds after the first one did.
+  down, and does not re-register. A contact through that broker works again
+  once the tunnel returns if the outside broker gives the inside broker back
+  the same id. It does so when it has kept running; after a restart, only if it
+  has `CCB_SESSION_CACHE_FILE`. The inside broker must also reconnect from the
+  address it registered from, unless the outside broker sets
+  `CCB_RECONNECT_ALLOWED_FROM_ANY_IP`. Set `CCB_SESSION_CACHE_FILE` on every
+  outside broker that serves tunnels. When the id changes, the inside broker
+  logs a warning; daemons that registered before keep the old contact for that
+  broker until they next register.
+- **Late brokers.** A daemon that registers while an outside broker's tunnel
+  has not yet come up gets no contact through that broker until it next
+  registers.
+- **Startup.** The broker reports itself ready, registers daemons and answers
+  `CCB_GET_TUNNEL_ADDRESS` once every outside broker has accepted it, or 10
+  seconds after the first one did. It does not wait for the carrier checks,
+  which run alongside and are logged when they finish.
 - **Outbound.** A connection goes through the first outside broker in the list
-  whose tunnel is up, and through the next one if that fails.
+  whose tunnel is up. If that broker fails, or has not answered within 2
+  seconds, the next one is tried alongside it, and the first to connect is
+  used. A broker that failed or was overtaken is tried after the others for the
+  next 30 seconds.
 
 The credential is found the way a glidein already carries one: `BEARER_TOKEN`,
 `BEARER_TOKEN_FILE`, `$XDG_RUNTIME_DIR/bt_u<uid>`, `/tmp/bt_u<uid>`, then an
@@ -947,6 +962,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_TLS_CERT` / `CCB_CARRIER_TLS_KEY` | the certificate for that endpoint |
 | `CCB_OUTBOUND_PROXY` | enable relaying tunneled nodes' outbound connections |
 | `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach — deny by default |
+| `CCB_SESSION_CACHE_FILE` | keeps registrations across a restart, so an inside broker gets its id back and the contacts it handed out keep working (§4.2) |
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (1024) |
 | `CCB_CARRIER_MAX_PER_SOURCE` | concurrent tunnels from one address (0 = off; leave off behind a proxy) |

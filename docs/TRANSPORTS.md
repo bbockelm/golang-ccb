@@ -567,7 +567,8 @@ URL and a token the node already had.
 ### 5.1 The command is not run through a shell
 
 The command line is everything after `cmd:` in `CCB_OUTBOUND_NEXT_HOP` or
-`CCB_CARRIER_LISTEN`, so in a list of next hops a `cmd:` entry comes last. It is split with shell-like quoting — single quotes
+`CCB_CARRIER_LISTEN`, so in a list of next hops a `cmd:` entry comes last.
+An `fs:` entry likewise takes the rest of the value. It is split with shell-like quoting — single quotes
 literal, double quotes literal but for `\"` and `\\`, backslash escapes outside
 quotes — and then executed directly. There is no shell, so no variable
 expansion, no globbing, no pipelines, no redirection.
