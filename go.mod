@@ -3,7 +3,7 @@ module github.com/bbockelm/golang-ccb
 go 1.26.0
 
 require (
-	github.com/PelicanPlatform/classad v0.50.0
+	github.com/PelicanPlatform/classad v0.54.1
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
 	github.com/htcondor/cedar v0.7.25
@@ -11,8 +11,8 @@ require (
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/net v0.64.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.16.0
 )
@@ -34,6 +34,7 @@ require (
 	github.com/jcmturner/goidentity/v6 v6.0.1 // indirect
 	github.com/jcmturner/gokrb5/v8 v8.4.4 // indirect
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
+	github.com/klauspost/compress v1.20.1 // indirect
 	github.com/mattn/go-isatty v0.0.23 // indirect
 	github.com/mfridman/interpolate v0.0.2 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
@@ -60,7 +61,7 @@ require (
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/htcondor/golang-htcondor v0.31.0
+	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/pkg/errors v0.9.1 // indirect
 	golang.org/x/crypto v0.60.0
 )
