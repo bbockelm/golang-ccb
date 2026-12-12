@@ -371,10 +371,13 @@ whose codec lives in `transport/frame`, plus one frame type:
 | `SYN` | version, window, the broker's largest request body, the session ID | opens a session |
 | `ACK` | the sender's received offset and receive limit | flow control and retransmit |
 
-`DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used. All
-control data is in frames, none in headers or query strings. The session ID is
-128 random bits in the path, `/ccb/tunnel/<id>`; the source address is not pinned,
-since proxy farms send successive requests from different addresses. Every
+`DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
+Control data is in frames, not query strings. The session ID is 128 random bits
+in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Each
+session also has a key, 256 random bits from the `SYN`'s answer, sent with every
+later request in the `X-HTC-CCB-Key` header; a request without the right key is
+answered `404`, as for a session that does not exist. The source address is not
+pinned, since proxy farms send successive requests from different addresses. Every
 response from the listener carries `X-HTC-CCB: 1`, which is how the client tells
 the broker's own answer from an intermediary's. Responses are `200` with
 `Content-Type: application/octet-stream` and `Cache-Control: no-store`; an
@@ -392,7 +395,9 @@ every request safe to repeat.
   poll.
 - A poll arriving while another is held ends the held one, which covers a client
   that gave up on a poll a proxy was still holding.
-- Each direction has a window, 8 MiB, and `Write` blocks while it is full. Each
+- Each direction has a window, 8 MiB (unauthenticated sessions use the same
+  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`), and
+  `Write` blocks while it is full. Each
   `ACK` and `POLL` carries the receiver's limit (bytes consumed plus window); data
   past it is not sent. The window bounds the retransmit buffer on both sides.
 - Transient failures are retried with backoff for 60 s before the pipe fails;
@@ -430,7 +435,9 @@ per H, plus one sender request per yamux keepalive.
 
 **Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
 session ID stands for it. A session reaches `Accept` with its first request after
-the `SYN`; one never used (its `SYN` answer lost) is reclaimed after 30 s. A
+the `SYN`. Sessions not yet in use have their own limit, 64 at once, on top of
+`CCB_CARRIER_MAX_SESSIONS`, and one never used (its `SYN` answer lost) is
+reclaimed after 10 s. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
 capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
@@ -439,7 +446,11 @@ a load balancer in front of several brokers must route by the session path.
 **Throughput.** Upstream is one request of up to the body cap in flight, so about
 20 MiB/s at a 50 ms round trip through a proxy. Downstream, a streamed poll is
 limited only by the 4 MiB response cap; buffered mode moves up to 4 MiB per round
-trip.
+trip. Unauthenticated, the 1 MiB window bounds both directions: about 10 MiB/s
+each way with 50 ms added per exchange on loopback.
+
+**Redirects** are not followed. A carrier request answered with one fails, naming
+where it pointed; the health check's `session` stage says so.
 
 **Fallback.** With `CCB_CARRIER_FALLBACK = https`, a `wss://` next hop whose
 upgrade fails in the path retries the same URL as an HTTPS carrier, and logs the

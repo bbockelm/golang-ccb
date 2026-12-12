@@ -734,7 +734,9 @@ is off by default; `-carrier-check` (§6) tells you whether it would help.
 **What it costs.** A quiet tunnel makes one request every 25 seconds, plus one
 per keepalive. Through a proxy that buffers responses, the carrier notices and
 switches to one round trip per burst of data. Data from the node travels one
-request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`). While jobs run the node holds two
+request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`,
+which also uses a 1 MiB window, as the WebSocket carrier does). Redirects are
+not followed: if your broker's URL moved, update the next hop. While jobs run the node holds two
 connections to the proxy rather than one (one, if the path speaks HTTP/2).
 
 If a load balancer in front of your broker cuts requests sooner than 25 seconds,
