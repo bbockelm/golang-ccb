@@ -66,7 +66,12 @@ func Handler(cfg ServerConfig) *Server {
 		}
 	}
 	if s.window == 0 {
+		// Unauthenticated sessions use the WebSocket carrier's read limit as
+		// their window, as a WebSocket pipe does for one message.
 		s.window = DefaultWindow
+		if rl := cfg.Admission.ReadLimit; rl > 0 {
+			s.window = uint64(rl)
+		}
 	}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)

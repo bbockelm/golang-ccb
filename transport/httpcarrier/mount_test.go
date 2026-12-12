@@ -134,6 +134,60 @@ func TestListenPathWithTrailingSlash(t *testing.T) {
 	}
 }
 
+// Unauthenticated sessions use the same 1 MiB buffer as a WebSocket pipe
+// allows an unauthenticated peer; with a token they get the full window. Both
+// ends follow it.
+func TestBufferSizesFollowTheAuthMode(t *testing.T) {
+	verify := func(_ context.Context, tok string) (string, error) { return "pilot", nil }
+	for _, tc := range []struct {
+		name   string
+		verify wscarrier.TokenVerifier
+		want   uint64
+	}{
+		{"none", nil, wscarrier.DefaultUnauthReadLimit},
+		{"token", verify, DefaultWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := wscarrier.Listen(wscarrier.ListenConfig{
+				Addr:                 "127.0.0.1:0",
+				Verify:               tc.verify,
+				AllowUnauthenticated: tc.verify == nil,
+				Mount: func(a wscarrier.Admission) http.Handler {
+					return Handler(ServerConfig{Admission: a})
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cfg := DialConfig{URL: "http://" + ln.Addr().String() + wscarrier.DefaultPath, Proxy: wscarrier.NoProxy, Hold: time.Second}
+			if tc.verify == nil {
+				cfg.Unauthenticated = true
+			} else {
+				cfg.Token = "a-token"
+			}
+			c, err := Dial(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			sc, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = sc.Close() }()
+			if got := sc.(*pipe).window; got != tc.want {
+				t.Errorf("the broker's window is %d, want %d", got, tc.want)
+			}
+			if got := asClient(t, c).window; got != tc.want {
+				t.Errorf("the client's window is %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // Redirects are not followed: a carrier URL that answers with one is refused,
 // with the redirect named, and nothing reaches where it points.
 func TestRedirectsAreNotFollowed(t *testing.T) {

@@ -185,6 +185,11 @@ func resolveDial(cfg DialConfig) DialConfig {
 	cfg.Hold = min(max(cfg.Hold, minHold), MaxHold)
 	if cfg.Window <= 0 {
 		cfg.Window = DefaultWindow
+		if cfg.Unauthenticated {
+			// The same buffer a WebSocket carrier allows an unauthenticated
+			// peer for one message.
+			cfg.Window = wscarrier.DefaultUnauthReadLimit
+		}
 	}
 	if cfg.Grace <= 0 {
 		cfg.Grace = DefaultGrace
