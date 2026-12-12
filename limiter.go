@@ -223,6 +223,13 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 	return lm, nil
 }
 
+// setStats sets where the limiter counts refusals and lockouts. It is
+// called once, before the limiter is used.
+func (l *limiter) setStats(st *brokerStats) {
+	l.refusals.stats = st
+	l.rep.stats = st
+}
+
 // setPolicy installs a new policy. Buckets restart full; counts of what is
 // held (registrations, splices, pending connections) carry over, so a cap
 // lowered by a reconfig applies to what already exists.
@@ -721,9 +728,10 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 // kind in a class is logged as it happens; the rest are counted and
 // summarised, with the busiest sources, on each flush.
 type refusalLog struct {
-	log *slog.Logger
-	mu  sync.Mutex
-	agg map[string]*refusalAgg
+	log   *slog.Logger
+	stats *brokerStats // counts the refusals that are not lockouts
+	mu    sync.Mutex
+	agg   map[string]*refusalAgg
 }
 
 type refusalAgg struct {
@@ -736,6 +744,9 @@ type refusalAgg struct {
 const maxSummarisedSources = 256
 
 func (r *refusalLog) note(e *LimitError) {
+	if e.Scope != scopeLockedOut {
+		r.stats.inc(statLimitRefusals)
+	}
 	if r.log == nil {
 		return
 	}

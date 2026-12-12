@@ -216,7 +216,8 @@ func TestNextHopSecurityLeavesTheCallersConfig(t *testing.T) {
 }
 
 // TestTracingOffAddsNoAllocations: with no Tracing, every trace site on the
-// request and relay paths is a nil check. The relay's copy loop has no trace
+// request and relay paths is a nil check, and counting the request in the
+// broker's statistics allocates nothing. The relay's copy loop has no trace
 // site at all; the hooks run only when a splice starts and ends.
 func TestTracingOffAddsNoAllocations(t *testing.T) {
 	ctx := context.Background()
@@ -226,12 +227,14 @@ func TestTracingOffAddsNoAllocations(t *testing.T) {
 		// A journal with registrations and requests not selected.
 		"audit off": {AuditJournal: &fakeJournal{}},
 	} {
-		s := &Server{cfg: cfg}
+		s := &Server{cfg: cfg, stats: newBrokerStats(0, 0, nil)}
 		ad := ccb.NewAd(map[string]any{ccb.AttrCommand: ccb.CommandRequest})
 		var conn cedarserver.Conn
 		tgt := &target{id: 7, registeredAt: time.Now()}
 		allocs := testing.AllocsPerRun(200, func() {
-			rctx, rt := s.traceRequest(ctx, OpRequest, nil)
+			var rtv requestTrace
+			rctx := s.traceRequest(ctx, OpRequest, nil, &rtv)
+			rt := &rtv
 			rt.target(tgt)
 			rt.result().Mode = ModeProxy
 			s.injectTraceParent(rctx, ad)

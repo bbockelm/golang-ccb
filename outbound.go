@@ -2,6 +2,7 @@ package ccbserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -130,7 +131,9 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 // while the requester runs a full end-to-end CEDAR handshake to the real target
 // through the relay (the broker never holds the end-to-end keys).
 func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) error {
-	ctx, rt := s.traceRequest(ctx, OpProxyConnect, c)
+	var rtv requestTrace
+	ctx = s.traceRequest(ctx, OpProxyConnect, c, &rtv)
+	rt := &rtv
 	defer rt.end(TraceError) // every path below that does not report its own outcome
 	if err := s.authorize(c, ccb.CommandProxyConnect); err != nil {
 		rt.end(TraceDenied)
@@ -190,9 +193,12 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		rt.result().Transport = TransportNextHop
 	}
 	dialStart := time.Now()
+	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, 1)
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
+	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
 	if err != nil {
+		rt.result().targetRefused = errors.As(err, new(targetRefused))
 		rt.end(TraceUnreachable)
 		s.log.Warn("proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
 			"via", s.outbound.describe(), "error", err)
@@ -256,11 +262,11 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 func (s *Server) outboundTargetAllowed(target string) (string, string, error) {
 	info, err := addresses.ParseSinful(target)
 	if err != nil {
-		return "", "", fmt.Errorf("bad target sinful %q", target)
+		return "", "", targetRefused{fmt.Errorf("bad target sinful %q", target)}
 	}
 	host, port := info.Host, info.Port
 	if host == "" || port == "" {
-		return "", "", fmt.Errorf("target %q has no host:port", target)
+		return "", "", targetRefused{fmt.Errorf("target %q has no host:port", target)}
 	}
 
 	// Refuse broker-local scopes so a hostile-but-authenticated requester cannot
@@ -269,17 +275,22 @@ func (s *Server) outboundTargetAllowed(target string) (string, string, error) {
 	// (RefuseLocalAddresses).
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return "", "", fmt.Errorf("target %q is loopback/link-local (refused)", host)
+			return "", "", targetRefused{fmt.Errorf("target %q is loopback/link-local (refused)", host)}
 		}
 	} else if strings.EqualFold(host, "localhost") {
-		return "", "", fmt.Errorf("target %q is loopback (refused)", host)
+		return "", "", targetRefused{fmt.Errorf("target %q is loopback (refused)", host)}
 	}
 
 	if !s.matchAllowlist(host) {
-		return "", "", fmt.Errorf("target host %q not permitted by CCB_OUTBOUND_TARGET_ALLOWLIST", host)
+		return "", "", targetRefused{fmt.Errorf("target host %q not permitted by CCB_OUTBOUND_TARGET_ALLOWLIST", host)}
 	}
 	return net.JoinHostPort(host, port), info.SharedPortID, nil
 }
+
+// targetRefused is outboundTargetAllowed's refusal of a target.
+type targetRefused struct{ error }
+
+func (e targetRefused) Unwrap() error { return e.error }
 
 // matchAllowlist reports whether host matches any allow-list entry. An entry is a
 // CIDR ("10.0.0.0/8"), a glob ("*.example.com", "192.168.*"), or an exact
