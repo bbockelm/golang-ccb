@@ -25,9 +25,9 @@ import (
 // connections, one that intercepts TLS and refuses Upgrade, and a plain-HTTP
 // forward proxy with no CONNECT.
 
-// testPollHold keeps held polls short, so a buffering proxy (which holds each
-// response for the whole hold) costs seconds rather than the default 25.
-const testPollHold = 2 * time.Second
+// The brokers run with the default hold and keepalive: a buffering proxy then
+// meets the same timings it would in production, and the carrier has to keep
+// downstream latency inside yamux's ping wait on its own.
 
 type httpsCarrierEnv struct {
 	listenURL string // what the outside broker serves (ws:// or wss://)
@@ -88,7 +88,6 @@ func insideCarrierConfig(env httpsCarrierEnv) Config {
 		OutboundNextHopSecurity: plaintextSec(),
 		CarrierClientTLS:        env.clientTLS,
 		CarrierProxy:            env.proxyFn,
-		CarrierPollHold:         testPollHold,
 		CarrierFallback:         env.fallback,
 	}
 	if env.unauth {

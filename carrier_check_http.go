@@ -15,11 +15,12 @@ import (
 //
 //   - The upgrade works: the HTTPS stages are informational, and a failure
 //     among them is only a warning.
-//   - The upgrade fails in the path, the HTTPS carrier works, and fallback is
-//     on: the upgrade failure becomes a warning, since the carrier will fall
-//     back and work.
+//   - The upgrade fails in the path (wscarrier.FailedInPath, the same test the
+//     fallback applies), the HTTPS carrier works, and fallback is on: the
+//     upgrade failure becomes a warning, since the carrier will fall back and
+//     work.
 //   - Otherwise the upgrade failure stands, with advice naming the HTTPS
-//     carrier when it would have worked.
+//     carrier when it failed in the path and the HTTPS carrier would work.
 func (c *carrierClient) probeHTTP(ctx context.Context) wscarrier.ProbeResult {
 	if c.ref.scheme == "https" {
 		return httpcarrier.Probe(ctx, c.httpDialConfig(c.ref.url))
@@ -38,6 +39,7 @@ func (c *carrierClient) probeHTTP(ctx context.Context) wscarrier.ProbeResult {
 		return res
 	}
 	wsOK := res.Stages[upgrade].Err == nil
+	inPath := !wsOK && wscarrier.FailedInPath(res.Stages[upgrade].Err)
 	poll := httpcarrier.ProbeSession(ctx, c.httpDialConfig(pollURL(c.ref.url)))
 	pollOK := len(poll) > 0 && poll[0].Err == nil
 
@@ -46,9 +48,9 @@ func (c *carrierClient) probeHTTP(ctx context.Context) wscarrier.ProbeResult {
 		for i := range poll {
 			poll[i] = asWarning(poll[i], "matters only with CCB_CARRIER_FALLBACK = https; the WebSocket carrier works")
 		}
-	case pollOK && c.fallback:
+	case pollOK && inPath && c.fallback:
 		res.Stages[upgrade] = asWarning(res.Stages[upgrade], "CCB_CARRIER_FALLBACK = https is set and the HTTPS carrier works, so the tunnel will run over HTTPS requests")
-	case pollOK:
+	case pollOK && inPath:
 		res.Stages[upgrade].Advice += "; the HTTPS carrier works on this path: set CCB_CARRIER_FALLBACK = https, or use an https:// next hop"
 	}
 	for _, st := range poll {
