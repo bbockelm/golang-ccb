@@ -59,8 +59,10 @@ type DialConfig struct {
 	// stalls is one something in the path is holding back: the client drops it
 	// and polls in buffered mode, where a response ends as soon as it has
 	// anything. It bounds how long any downstream byte can wait, so it must be
-	// below the ping wait of whatever runs over the carrier (yamux's
-	// keepalive). Default DefaultMaxStall.
+	// below the ping wait of whatever runs over the carrier: use
+	// StallBound(pingWait). The default, DefaultMaxStall, suits yamux's
+	// default 10 s ping wait (its ConnectionWriteTimeout); a caller whose ping
+	// wait is shorter must set this.
 	MaxStall time.Duration
 	// Logger receives the carrier's notable events: a switch to buffered
 	// polling, a lowered hold time, retried failures. Nil discards them.
@@ -70,9 +72,10 @@ type DialConfig struct {
 	Transport http.RoundTripper
 
 	// For tests: the buffered-mode retry interval, the buffering threshold,
-	// and the budget for retrying a refused SYN.
+	// the first retry after a stall, and the budget for retrying a refused SYN.
 	bufferedRetry   time.Duration
 	bufferDetectMin time.Duration
+	stallRetry      time.Duration
 	synRetryBudget  time.Duration
 }
 
@@ -183,6 +186,8 @@ type client struct {
 	buffered      atomic.Bool
 	stalls        atomic.Int64 // streamed polls dropped for delivering nothing
 	bufferedSince time.Time
+	bufferedFor   time.Duration // how long to stay in buffered mode before streaming again
+	stallBackoff  time.Duration // the next bufferedFor after a stall
 	lastFail      time.Duration
 	holdLowered   time.Time // when adaptHold last lowered the hold; zero if it has not
 }
@@ -214,6 +219,9 @@ func resolveDial(cfg DialConfig) DialConfig {
 	}
 	if cfg.MaxStall <= 0 {
 		cfg.MaxStall = DefaultMaxStall
+	}
+	if cfg.stallRetry <= 0 {
+		cfg.stallRetry = stallRetry
 	}
 	if cfg.synRetryBudget <= 0 {
 		cfg.synRetryBudget = synRetryBudget
@@ -493,7 +501,7 @@ func (c *client) pollLoop() {
 		if c.failure() != nil {
 			return
 		}
-		if c.buffered.Load() && time.Since(c.bufferedSince) >= c.cfg.bufferedRetry {
+		if c.buffered.Load() && time.Since(c.bufferedSince) >= c.bufferedFor {
 			// Try streaming again: if the path still buffers, the next poll
 			// stalls within MaxStall and the client is back in buffered mode.
 			c.buffered.Store(false)
@@ -505,6 +513,7 @@ func (c *client) pollLoop() {
 			c.holdLowered = time.Time{}
 		}
 		start := time.Now()
+		streamed := !c.buffered.Load()
 		first, err := c.poll()
 		elapsed := time.Since(start)
 		if errors.Is(err, errStalled) {
@@ -521,6 +530,9 @@ func (c *client) pollLoop() {
 		backoff = initialBackoff
 		c.lastFail = 0
 		c.markOK()
+		if streamed {
+			c.stallBackoff = 0 // a streamed poll ran its course: stalls start over
+		}
 		c.noteTiming(start, first, elapsed)
 	}
 }
@@ -643,12 +655,22 @@ func (p *progressReader) Read(b []byte) (int, error) {
 }
 
 // noteStall switches to buffered mode after a streamed poll stalled.
+//
+// One stall may be a hiccup -- a retransmitted segment, a pause somewhere --
+// rather than a path that holds responses back, so the client tries streaming
+// again soon: after stallRetry, doubling with each stall that follows with no
+// streamed poll completing in between, up to bufferedRetry.
 func (c *client) noteStall(after time.Duration) {
 	c.stalls.Add(1)
+	if c.stallBackoff == 0 {
+		c.stallBackoff = c.cfg.stallRetry
+	}
+	c.bufferedFor = c.stallBackoff
+	c.stallBackoff = min(2*c.stallBackoff, c.cfg.bufferedRetry)
 	c.buffered.Store(true)
 	c.bufferedSince = time.Now()
-	c.log.Info("a streamed poll delivered nothing for too long, so the path to the broker holds responses back; polling in buffered mode (one round trip per burst of data)",
-		"stalled_after", after.Round(time.Millisecond), "max_stall", c.cfg.MaxStall, "retry_streaming_in", c.cfg.bufferedRetry)
+	c.log.Info("a streamed poll delivered nothing for too long; polling in buffered mode (one round trip per burst of data) in case the path to the broker holds responses back",
+		"stalled_after", after.Round(time.Millisecond), "max_stall", c.cfg.MaxStall, "retry_streaming_in", c.bufferedFor)
 }
 
 // noteTiming detects a path that buffers responses from a response that ended
@@ -664,6 +686,7 @@ func (c *client) noteTiming(start, first time.Time, elapsed time.Duration) {
 	if end.Sub(first) > elapsed/10 {
 		return // the first byte came well before the end
 	}
+	c.bufferedFor = c.cfg.bufferedRetry
 	c.buffered.Store(true)
 	c.bufferedSince = time.Now()
 	c.log.Info("the path to the broker buffers responses; polling in buffered mode (one round trip per burst of data)",

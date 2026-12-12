@@ -79,8 +79,11 @@ const (
 	// buffered mode before trying to stream again.
 	bufferedRetry = 10 * time.Minute
 	// DefaultMaxStall bounds how long a streamed poll may deliver nothing
-	// (DialConfig.MaxStall): half yamux's default ping wait of 10 s.
-	DefaultMaxStall = 5 * time.Second
+	// (DialConfig.MaxStall): StallBound of yamux's default 10 s ping wait.
+	DefaultMaxStall = 4 * time.Second
+	// stallRetry is how soon a client tries streaming again after a stall;
+	// it doubles with stalls in a row, up to bufferedRetry.
+	stallRetry = 30 * time.Second
 	// synRetryBudget bounds how long Dial retries a SYN the broker refuses as
 	// busy.
 	synRetryBudget = 10 * time.Second
@@ -162,6 +165,14 @@ func (a ackParams) frame() *frame.Frame {
 	binary.BigEndian.PutUint64(b[8:16], a.limit)
 	return &frame.Frame{Type: frame.ACK, Payload: b}
 }
+
+// StallBound is the MaxStall for a carrier whose keepalive pings wait
+// pingWait for an answer: two fifths of it. A downstream byte the path holds
+// back reaches the client at most MaxStall plus a round trip after it was
+// written -- the stall, then a buffered poll -- and an answer to a ping first
+// crosses half a round trip the other way, so this leaves the rest, a round
+// trip of up to two fifths of the ping wait, for the path.
+func StallBound(pingWait time.Duration) time.Duration { return pingWait * 2 / 5 }
 
 func decodeAck(b []byte) (ackParams, error) {
 	if len(b) < ackLen {

@@ -361,9 +361,9 @@ func (c *carrierClient) httpDialConfig(rawURL string) httpcarrier.DialConfig {
 		Proxy:           c.proxy,
 		Unauthenticated: c.unauthenticated,
 		Hold:            c.pollHold,
-		// No downstream byte may wait in a held-back poll longer than half a
-		// keepalive ping's wait.
-		MaxStall: carrier.PingWait(c.keepalive) / 2,
+		// No downstream byte may wait in a held-back poll so long that a
+		// keepalive ping's answer misses its wait.
+		MaxStall: httpcarrier.StallBound(carrier.PingWait(c.keepalive)),
 		Logger:   c.log,
 	}
 }

@@ -129,16 +129,16 @@ func TestCarrierListenWithTrailingSlash(t *testing.T) {
 	_ = ln.Close()
 }
 
-// The HTTPS carrier's stall bound follows the keepalive: no downstream byte may
-// wait in a held-back poll for more than half a keepalive ping's wait.
+// The HTTPS carrier's stall bound follows the keepalive: two fifths of a
+// keepalive ping's wait.
 func TestHTTPSCarrierStallBoundFollowsTheKeepalive(t *testing.T) {
 	for _, tc := range []struct {
 		keepalive, want time.Duration
 	}{
-		{0, 5 * time.Second},                // the default 20 s keepalive waits 10 s for a ping
-		{20 * time.Second, 5 * time.Second}, // the same, set explicitly
-		{4 * time.Second, 2 * time.Second},  // a short keepalive waits only that long
-		{2 * time.Second, 1 * time.Second},
+		{0, 4 * time.Second},                       // the default 20 s keepalive waits 10 s for a ping
+		{20 * time.Second, 4 * time.Second},        // the same, set explicitly
+		{4 * time.Second, 1600 * time.Millisecond}, // a short keepalive waits only that long
+		{time.Second, 400 * time.Millisecond},
 	} {
 		c := &carrierClient{keepalive: tc.keepalive}
 		if got := c.httpDialConfig("https://cm.example.org/ccb/tunnel").MaxStall; got != tc.want {
