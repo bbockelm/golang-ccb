@@ -360,7 +360,16 @@ func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
 			dt := &delayTransport{base: &http.Transport{}, delay: 100 * time.Millisecond}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			c, err := Dial(ctx, DialConfig{URL: ts.url, Unauthenticated: true, Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second})
+			cfg := DialConfig{URL: ts.url, Unauthenticated: true, Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second}
+			c, err := Dial(ctx, cfg)
+			// A connection the test host's listen queue refused is redialled,
+			// as the carrier does after any failed dial; that queue's size is
+			// the host's, not the broker's. A refusal from the broker is not.
+			var se *StatusError
+			for attempt := 0; err != nil && !errors.As(err, &se) && attempt < 5; attempt++ {
+				time.Sleep(200 * time.Millisecond)
+				c, err = Dial(ctx, cfg)
+			}
 			if err != nil {
 				if failed.Add(1) <= 3 {
 					t.Logf("node %d: %v", i, err)
