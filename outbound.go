@@ -122,6 +122,54 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 	return conn, nil
 }
 
+// multiHopTransport is an inside CCB with several next hops. A request goes to
+// the hops whose upstream registration is up first, in configured order, then
+// to the rest; a hop that fails passes the request to the next.
+type multiHopTransport struct {
+	hops []*nextHopTransport
+	up   func(addr string) bool
+}
+
+func (t *multiHopTransport) describe() string {
+	names := make([]string, len(t.hops))
+	for i, h := range t.hops {
+		names[i] = h.broker
+	}
+	return "next-hops " + strings.Join(names, ", ")
+}
+
+// order returns the hops in the order to try them.
+func (t *multiHopTransport) order() []*nextHopTransport {
+	out := make([]*nextHopTransport, 0, len(t.hops))
+	var down []*nextHopTransport
+	for _, h := range t.hops {
+		if t.up(h.broker) {
+			out = append(out, h)
+		} else {
+			down = append(down, h)
+		}
+	}
+	return append(out, down...)
+}
+
+func (t *multiHopTransport) connect(ctx context.Context, target string, ttl int) (net.Conn, error) {
+	if ttl <= 0 {
+		return nil, fmt.Errorf("outbound proxy TTL expired")
+	}
+	var errs []string
+	for _, h := range t.order() {
+		conn, err := h.connect(ctx, target, ttl)
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, err.Error())
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("%s", strings.Join(errs, "; "))
+}
+
 // handleProxyConnect services CCB_PROXY_CONNECT -- CCB tunneling's outbound mode.
 // An authenticated requester, authorized at DAEMON or an ADVERTISE_* level, asks the broker to dial a target
 // (addressed by Sinful, not a registered CCBID) and splice. The broker validates

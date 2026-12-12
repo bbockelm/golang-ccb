@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -75,7 +76,7 @@ func run() error {
 	// connect at once. The master leaves -p in the arguments.
 	_ = flag.Int("p", 0, "command port, for condor_master to create before starting the broker (set it in CCB_ARGS). The socket is inherited via CONDOR_INHERIT.")
 	carrierSplice := flag.Bool("carrier-splice", false, "run as a splice helper: accept connections on -listen and copy each onto its own stream of the carrier taken from stdin. Terminates no CEDAR, reads no configuration and holds no credentials -- the authorization boundary stays at the broker that started it. This is what an SSH carrier runs when it stages this binary instead of the smaller htc-ccb-splice; `ssh <node> htc-ccb -carrier-splice -listen <addr>`. Starts no daemon.")
-	carrierStdio := flag.Bool("carrier-stdio", false, "take this process's stdin and stdout as the carrier to the outside CCB, and run as the inside broker over it. This is what `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a cmd: carrier: the broker joins the pool through the pipe it was started with and binds no port of its own to reach the outside. Equivalent to CCB_OUTBOUND_NEXT_HOP = stdio:.")
+	carrierStdio := flag.Bool("carrier-stdio", false, "take this process's stdin and stdout as the carrier to the outside CCB, and run as the inside broker over it. This is what `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a cmd: carrier: the broker joins the pool through the pipe it was started with and binds no port of its own to reach the outside. Adds stdio: to the front of CCB_OUTBOUND_NEXT_HOP.")
 	finishLogin := flag.String("finish-login", "", "attach to the broker at this `address` and finish a login it is waiting on: the broker's ssh carrier asks for a password or a one-time code, this prints the question and sends back the answer. Attaching also releases a carrier that parked for want of a person, so it retries at once. Starts no daemon.")
 	carrierCheck := flag.Bool("carrier-check", false, "check that the configured carrier can reach the outside CCB (proxy, CONNECT, TLS, token, CEDAR handshake), print a per-stage report, and exit non-zero if any stage fails. Starts no daemon; a diagnostic to run by hand when a node cannot reach its broker.")
 	flag.Parse()
@@ -267,7 +268,7 @@ func run() error {
 	// inbound tunneling (§5). Both make this broker a CCB *client* of the next hop,
 	// so build a client-side security config (this daemon's own credentials)
 	// under SEC_CLIENT_*, as an HTCondor daemon's CCB client does.
-	outboundNextHop, nextHopSec, upstream, err := insideRole(d, *carrierStdio, log)
+	nextHops, nextHopSec, upstream, err := insideRole(d, *carrierStdio, log)
 	if err != nil {
 		return err
 	}
@@ -276,7 +277,7 @@ func run() error {
 	// this (outside) CCB accept inside CCBs over a filesystem ("fs:<dir>") or
 	// WebSocket ("ws://" / "wss://") carrier; a ws/wss Upstream/next-hop makes
 	// this (inside) CCB dial one.
-	cc, err := buildCarrierSettings(d.Config(), sec, outboundNextHop, upstream, d.Slog())
+	cc, err := buildCarrierSettings(d.Config(), sec, strings.Join(nextHops, ", "), upstream, d.Slog())
 	if err != nil {
 		return err
 	}
@@ -307,7 +308,7 @@ func run() error {
 		ReconnectAllowAnyIP:     configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
 		OutboundProxy:           outboundProxy,
 		OutboundTargetAllowlist: outboundAllowlist,
-		OutboundNextHop:         outboundNextHop,
+		OutboundNextHops:        nextHops,
 		OutboundNextHopSecurity: nextHopSec,
 		Upstream:                upstream,
 		CarrierListen:           cc.listen,
@@ -398,32 +399,38 @@ func logCarrierCheck(log *logging.Logger, srv *ccbserver.Server, ctx context.Con
 	if !srv.HasCarrier() {
 		return
 	}
-	res := srv.CheckCarrier(ctx)
-	if err := res.Err(); err != nil {
-		log.Warn(logging.DestinationGeneral, "carrier health check failed; the broker will keep retrying",
-			"carrier", res.URL, "route", res.Route, "error", err)
-	} else {
-		log.Info(logging.DestinationGeneral, "carrier health check passed",
-			"carrier", res.URL, "route", res.Route)
-	}
-	for _, line := range strings.Split(strings.TrimRight(res.String(), "\n"), "\n") {
-		log.Info(logging.DestinationGeneral, "carrier check: "+line)
+	for _, res := range srv.CheckCarriers(ctx) {
+		if err := res.Err(); err != nil {
+			log.Warn(logging.DestinationGeneral, "carrier health check failed; the broker will keep retrying",
+				"carrier", res.URL, "route", res.Route, "error", err)
+		} else {
+			log.Info(logging.DestinationGeneral, "carrier health check passed",
+				"carrier", res.URL, "route", res.Route)
+		}
+		for _, line := range strings.Split(strings.TrimRight(res.String(), "\n"), "\n") {
+			log.Info(logging.DestinationGeneral, "carrier check: "+line)
+		}
 	}
 }
 
 // runCarrierCheck implements -carrier-check: print the per-stage report to
-// stdout and exit non-zero on the first failure. This is a diagnostic an
-// administrator runs on a node that cannot reach its broker, so the failure it
-// reports is the one a human reads.
+// stdout, for each carrier, and exit non-zero if any failed. This is a
+// diagnostic an administrator runs on a node that cannot reach its broker, so
+// the failure it reports is the one a human reads.
 func runCarrierCheck(srv *ccbserver.Server) error {
 	if !srv.HasCarrier() {
 		return fmt.Errorf("-carrier-check: no carrier is configured (set CCB_OUTBOUND_NEXT_HOP or the upstream broker to a ws://, wss:// or fs: address)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), carrierCheckTimeout)
 	defer cancel()
-	res := srv.CheckCarrier(ctx)
-	fmt.Print(res.String())
-	return res.Err()
+	var errs []error
+	for _, res := range srv.CheckCarriers(ctx) {
+		fmt.Print(res.String())
+		if err := res.Err(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // newBroker creates the CCB server with the daemon's ALLOW_/DENY_ policy and
@@ -779,7 +786,11 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 	}
 
 	// Client side: token + CA for dialing a ws/wss upstream or next hop.
-	if isWSCarrier(outboundNextHop) || (upstream != nil && isWSCarrier(upstream.BrokerAddr)) {
+	hops := ccbserver.SplitNextHops(outboundNextHop)
+	if upstream != nil {
+		hops = append(append(hops, upstream.BrokerAddrs...), upstream.BrokerAddr)
+	}
+	if slices.ContainsFunc(hops, isWSCarrier) {
 		if cc.unauthenticated {
 			// Deliberately no discovery: a node with no token still dials, and
 			// nothing reaches a proxy on the path.
@@ -988,39 +999,43 @@ func carrierAuthName(unauthenticated bool) string {
 	return "token"
 }
 
-// insideRole resolves this broker's inside-CCB role: the next hop it forwards
-// outbound proxy requests to, and the upstream it registers with for inbound
-// tunneling. Both make this broker a CCB *client* of the next hop, so the
-// security config is built under SEC_CLIENT_*, as an HTCondor daemon's CCB
-// client does. Returns zero values when no next hop is configured, which is the
-// ordinary outside-or-standalone broker.
-func insideRole(d *daemon.Daemon, carrierStdio bool, log *logging.Logger) (string, *security.SecurityConfig, *ccbserver.UpstreamConfig, error) {
-	hop, ok := d.Config().Get("CCB_OUTBOUND_NEXT_HOP")
-	if carrierStdio {
-		// The flag is sugar for the config knob, so everything downstream --
-		// upstream registration, outbound forwarding -- is wired exactly as it
-		// is for any other carrier.
-		if ok && hop != "" && hop != "stdio:" && hop != "stdio" {
-			return "", nil, nil, fmt.Errorf("-carrier-stdio conflicts with CCB_OUTBOUND_NEXT_HOP = %q; the broker has one carrier, so set one or the other", hop)
+// insideRole resolves this broker's inside-CCB role: the next hops it forwards
+// outbound proxy requests to, and the upstreams it registers with for inbound
+// tunneling -- the same list, from CCB_OUTBOUND_NEXT_HOP. Both make this broker
+// a CCB *client* of the next hops, so the security config is built under
+// SEC_CLIENT_*, as an HTCondor daemon's CCB client does. Returns zero values
+// when no next hop is configured, which is the ordinary outside-or-standalone
+// broker.
+func insideRole(d *daemon.Daemon, carrierStdio bool, log *logging.Logger) ([]string, *security.SecurityConfig, *ccbserver.UpstreamConfig, error) {
+	v, _ := d.Config().Get("CCB_OUTBOUND_NEXT_HOP")
+	hops := ccbserver.SplitNextHops(v)
+	for i, h := range hops {
+		if h == "stdio" {
+			hops[i] = "stdio:"
 		}
-		hop, ok = "stdio:", true
 	}
-	if !ok || hop == "" {
-		return "", nil, nil, nil
+	if carrierStdio && !slices.Contains(hops, "stdio:") {
+		// The flag is sugar for a stdio: entry in the knob, so everything
+		// downstream -- upstream registration, outbound forwarding -- is wired
+		// exactly as it is for any other carrier.
+		hops = append([]string{"stdio:"}, hops...)
+	}
+	if len(hops) == 0 {
+		return nil, nil, nil, nil
 	}
 
 	sec, err := htcondor.GetSecurityConfig(d.Config(), ccb.CommandRegister, "CLIENT")
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("building next-hop client security config: %w", err)
+		return nil, nil, nil, fmt.Errorf("building next-hop client security config: %w", err)
 	}
 	sec.RemoteVersion = streamingVersionString
 	readyFile, _ := d.Config().Get("CCB_TUNNEL_READY_FILE")
 	log.Info(logging.DestinationGeneral, "inside CCB: tunneling through next hop",
-		"next_hop", hop, "ready_file", readyFile)
-	return hop, sec, &ccbserver.UpstreamConfig{
-		BrokerAddr: hop,
-		Security:   sec,
-		ReadyFile:  readyFile,
+		"next_hop", strings.Join(hops, ", "), "ready_file", readyFile)
+	return hops, sec, &ccbserver.UpstreamConfig{
+		BrokerAddrs: hops,
+		Security:    sec,
+		ReadyFile:   readyFile,
 	}, nil
 }
 

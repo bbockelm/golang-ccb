@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -153,6 +154,9 @@ type carrierClient struct {
 	exhausted     chan struct{}
 	exhaustedOnce sync.Once
 
+	// closed is closed by close.
+	closed chan struct{}
+
 	mu       sync.Mutex
 	md       *carrier.MuxDialer
 	lastPipe net.Conn
@@ -170,6 +174,7 @@ func newCarrierClient(ref carrierRef, cfg Config, log *slog.Logger, gate *carrie
 		proxy:           cfg.CarrierProxy,
 		keepalive:       cfg.CarrierKeepalive,
 		exhausted:       make(chan struct{}),
+		closed:          make(chan struct{}),
 		gate:            gate,
 	}
 	src, err := c.pipeSource(cfg)
@@ -356,6 +361,11 @@ func (s *Server) canAskAnOperator() bool {
 	if s.carrier != nil && s.carrier.ref.scheme == "ssh" {
 		return true
 	}
+	for _, cc := range s.hopCarriers {
+		if cc.ref.scheme == "ssh" {
+			return true
+		}
+	}
 	if r, ok := parseCarrierRef(s.cfg.CarrierListen); ok && r.scheme == "ssh" {
 		return true
 	}
@@ -455,6 +465,9 @@ func (c *carrierClient) pipeDiagnostics() string {
 func (c *carrierClient) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.done && c.closed != nil {
+		close(c.closed)
+	}
 	c.done = true
 	if c.md != nil {
 		_ = c.md.Close()
@@ -465,38 +478,60 @@ func (c *carrierClient) close() {
 	}
 }
 
-// detectCarrier inspects the inside-CCB knobs (Upstream.BrokerAddr and
-// OutboundNextHop) for a carrier scheme and, if present, returns a shared
-// carrierClient. Both knobs typically point at the same outside CCB; if both name
-// carriers they must name the same one (a single point-to-point pipe).
-func (s *Server) detectCarrier() (*carrierClient, error) {
-	var refs []carrierRef
+// detectCarriers inspects the inside-CCB knobs (the upstreams and the outbound
+// next hops) for carrier schemes and returns one carrierClient per distinct
+// carrier, in the order they first appear. An upstream and a next hop that
+// name the same carrier share it: it is one point-to-point pipe to one
+// outside CCB.
+func (s *Server) detectCarriers() ([]*carrierClient, error) {
+	var addrs []string
 	if s.cfg.Upstream != nil {
-		if r, ok := parseCarrierRef(s.cfg.Upstream.BrokerAddr); ok {
+		addrs = append(addrs, s.cfg.Upstream.brokers()...)
+	}
+	addrs = append(addrs, s.cfg.nextHops()...)
+	var refs []carrierRef
+	for _, a := range addrs {
+		if r, ok := parseCarrierRef(a); ok && !slices.Contains(refs, r) {
 			refs = append(refs, r)
 		}
 	}
-	if r, ok := parseCarrierRef(s.cfg.OutboundNextHop); ok {
-		refs = append(refs, r)
+	var out []*carrierClient
+	for _, r := range refs {
+		// A stdio carrier is one pipe, so it can back one role. Configured on
+		// both the inside and the outside knobs it would be handed to each of
+		// them, and the two would interleave yamux frames on the same
+		// descriptors -- a failure that looks like a corrupt peer rather than
+		// a misconfiguration.
+		if r.scheme == "stdio" {
+			if lr, ok := parseCarrierRef(s.cfg.CarrierListen); ok && lr.scheme == "stdio" {
+				return nil, fmt.Errorf("ccbserver: stdio: is configured as both this broker's carrier to its outside CCB and its CarrierListen; one inherited pipe cannot carry both roles")
+			}
+		}
+		cc, err := newCarrierClient(r, s.cfg, s.log, s.gate)
+		if err != nil {
+			for _, c := range out {
+				c.close()
+			}
+			return nil, err
+		}
+		out = append(out, cc)
 	}
-	if len(refs) == 0 {
-		return nil, nil
+	return out, nil
+}
+
+// carrierFor returns the carrier that reaches addr, or nil when addr is not a
+// carrier address.
+func (s *Server) carrierFor(addr string) *carrierClient {
+	r, ok := parseCarrierRef(addr)
+	if !ok {
+		return nil
 	}
-	for _, r := range refs[1:] {
-		if r != refs[0] {
-			return nil, fmt.Errorf("ccbserver: Upstream and OutboundNextHop name different carriers (%v vs %v); a single carrier pipe is required", refs[0], r)
+	for _, cc := range s.hopCarriers {
+		if cc.ref == r {
+			return cc
 		}
 	}
-	// A stdio carrier is one pipe, so it can back one role. Configured on both
-	// the inside and the outside knobs it would be handed to each of them, and
-	// the two would interleave yamux frames on the same descriptors -- a
-	// failure that looks like a corrupt peer rather than a misconfiguration.
-	if refs[0].scheme == "stdio" {
-		if lr, ok := parseCarrierRef(s.cfg.CarrierListen); ok && lr.scheme == "stdio" {
-			return nil, fmt.Errorf("ccbserver: stdio: is configured as both this broker's carrier to its outside CCB and its CarrierListen; one inherited pipe cannot carry both roles")
-		}
-	}
-	return newCarrierClient(refs[0], s.cfg, s.log, s.gate)
+	return nil
 }
 
 // startCarrierListener runs an outside CCB's acceptor for inside CCBs arriving

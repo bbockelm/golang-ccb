@@ -106,8 +106,15 @@ type Config struct {
 	// Mirrors config CCB_OUTBOUND_NEXT_HOP. Only meaningful with OutboundProxy.
 	OutboundNextHop string
 
+	// OutboundNextHops lists next-hop CCBs for an inside CCB with several
+	// outside brokers; OutboundNextHop, if set, is appended. A request goes to
+	// the first hop, in this order, whose upstream registration (Upstream) is
+	// up -- or to the first hop when none is known to be up -- and moves on to
+	// the next hop when that one fails.
+	OutboundNextHops []string
+
 	// OutboundNextHopSecurity authenticates this broker (as a CCB client, at
-	// DAEMON) to OutboundNextHop. Required when OutboundNextHop is set.
+	// DAEMON) to every next hop. Required when a next hop is set.
 	OutboundNextHopSecurity *security.SecurityConfig
 
 	// OutboundTTL bounds the outbound-proxy hop count. It is the fallback applied
@@ -346,18 +353,35 @@ type SSHCarrierConfig struct {
 // UpstreamConfig configures an inside CCB's registration with its upstream
 // (outside) CCB for inbound tunneling.
 type UpstreamConfig struct {
-	// BrokerAddr is the upstream CCB's address ("host:port"). Required.
+	// BrokerAddr is the upstream CCB's address ("host:port"). Required unless
+	// BrokerAddrs is set; if both are set it is appended to BrokerAddrs.
 	BrokerAddr string
+
+	// BrokerAddrs lists several upstream CCBs. The inside CCB registers with
+	// every one, each with its own registration, heartbeat and reconnect loop,
+	// and the contact it hands a local registrant lists one nested contact per
+	// upstream.
+	BrokerAddrs []string
+
+	// SettleTime bounds how long WaitTunnelReady waits for the remaining
+	// upstreams once the first has registered. 0 means 10 seconds.
+	SettleTime time.Duration
 	// Security authenticates the registration (as a CCB client) to the upstream.
 	// Required.
 	Security *security.SecurityConfig
 	// HeartbeatInterval is the upstream registration heartbeat (default 1200s).
 	HeartbeatInterval time.Duration
 
-	// ReadyFile, if set, is written with this inside CCB's derived tunnel contact
-	// once upstream registration completes -- the readiness barrier a local master
-	// waits on before injecting the child daemons' CCB_ADDRESS (Model 1,
-	// CCB_TUNNEL_READY_FILE in §7). Written atomically (temp + rename).
+	// ReconnectInterval bounds the jittered wait before re-registering with an
+	// upstream after its registration drops (default 60s).
+	ReconnectInterval time.Duration
+
+	// ReadyFile, if set, is written with this inside CCB's derived tunnel
+	// contacts (space-separated, one per upstream) once WaitTunnelReady would
+	// return, and rewritten whenever they change -- the readiness barrier a
+	// local master waits on before injecting the child daemons' CCB_ADDRESS
+	// (Model 1, CCB_TUNNEL_READY_FILE in §7). Written atomically (temp +
+	// rename).
 	ReadyFile string
 }
 
@@ -387,19 +411,26 @@ type Server struct {
 	// limits derived from it always come from the same reconfig.
 	setLimits sync.Mutex
 
-	// Inbound tunneling (Config.Upstream). tunnelContact is this inside CCB's own
-	// contact via the upstream ("<outside>#<id>"), used as the broker prefix when
-	// stamping local registrants' contacts so they nest; empty until the upstream
-	// registration completes. tunnelReady is closed at that point.
-	upstream        *ccb.Listener
-	tunnelContact   atomic.Pointer[string]
+	// Inbound tunneling (Config.Upstream). hops holds one registration per
+	// upstream (upstream.go). tunnelContacts are this inside CCB's own contacts
+	// via its upstreams ("<outside>#<id>"), the broker prefixes stamped into
+	// local registrants' contacts so they nest; empty until an upstream
+	// registration completes. tunnelReady is closed once every upstream has
+	// registered, or Upstream.SettleTime after the first did.
+	hops            []*upstreamHop
+	tunnelMu        sync.Mutex // serializes publishing tunnelContacts
+	tunnelContacts  atomic.Pointer[[]string]
 	tunnelReady     chan struct{}
 	tunnelReadyOnce sync.Once
+	settleOnce      sync.Once
 
-	// carrier, when non-nil, is this inside CCB's shared non-TCP link to its
-	// outside CCB (see carrier.go); its dial hook backs both the upstream
-	// registration and the outbound next-hop forwarding.
-	carrier *carrierClient
+	// hopCarriers are this inside CCB's non-TCP links to its outside CCBs, one
+	// per distinct carrier address among the next hops and upstreams (see
+	// carrier.go). A carrier's dial hook backs both the upstream registration
+	// and the outbound forwarding for its hop. carrier is the first of them,
+	// or nil when no hop is a carrier.
+	hopCarriers []*carrierClient
+	carrier     *carrierClient
 
 	// console rendezvouses a carrier that needs a person with an administrator
 	// who has attached to finish the login.
@@ -507,58 +538,39 @@ func New(cfg Config) (*Server, error) {
 		gate:             &carrier.HumanGate{},
 	}
 	s.SetAuditEvents(cfg.AuditEvents)
-	// Detect a non-TCP carrier on the inside-CCB knobs (a shared pipe to the
-	// outside CCB backing both upstream registration and outbound forwarding).
-	cc, err := s.detectCarrier()
+	// Detect the non-TCP carriers on the inside-CCB knobs: one shared pipe per
+	// outside CCB, backing both upstream registration and outbound forwarding.
+	ccs, err := s.detectCarriers()
 	if err != nil {
 		return nil, err
 	}
-	if cc != nil {
+	for _, cc := range ccs {
 		cc.prompter = s.console
-	}
-	s.carrier = cc
-	if cc != nil {
 		// The inside role notices an exhausted pipe on its next dial; the
 		// outside role notices it on accept. Either way the daemon watches one
 		// channel.
 		go func() {
-			<-cc.Exhausted()
-			s.markCarrierExhausted()
+			select {
+			case <-cc.Exhausted():
+				s.markCarrierExhausted()
+			case <-cc.closed:
+			}
 		}()
+	}
+	s.hopCarriers = ccs
+	if len(ccs) > 0 {
+		s.carrier = ccs[0]
 	}
 
 	// Choose how an outbound proxy reaches a target: forward to a next-hop CCB
 	// (inside CCB, two-CCB tunnel) or dial directly (exit CCB).
-	if cfg.OutboundNextHop != "" {
-		if cfg.OutboundNextHopSecurity == nil {
-			return nil, fmt.Errorf("ccbserver: OutboundNextHopSecurity is required when OutboundNextHop is set")
-		}
-		// Trivial self-loop guard. A deeper A->B->A cycle is a misconfiguration
-		// bounded by the connect timeout; the wire format carries no hop counter,
-		// so we cannot detect it here without breaking §4.1 compatibility.
-		// (Skipped for a carrier next-hop, which is not a "host:port" self.)
-		if !isCarrier(cfg.OutboundNextHop) {
-			if hop := strings.Trim(cfg.OutboundNextHop, "<>"); hop == cfg.PublicAddress || hop == s.proxyAddrSinful() {
-				return nil, fmt.Errorf("ccbserver: OutboundNextHop %q points at this broker (routing loop)", cfg.OutboundNextHop)
-			}
-		}
-		nt := &nextHopTransport{
-			broker:  cfg.OutboundNextHop,
-			sec:     nextHopSecurity(cfg.OutboundNextHopSecurity, cfg.Tracing),
-			timeout: cfg.RequestTimeout,
-		}
-		if cc != nil && isCarrier(cfg.OutboundNextHop) {
-			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
-		}
-		s.outbound = nt
-	} else {
-		s.outbound = &tcpDirectTransport{s: s}
+	out, err := s.outboundTransport()
+	if err != nil {
+		return nil, err
 	}
-	if cfg.Upstream != nil {
-		if cfg.Upstream.BrokerAddr == "" || cfg.Upstream.Security == nil {
-			return nil, fmt.Errorf("ccbserver: Upstream requires BrokerAddr and Security")
-		}
-		s.tunnelReady = make(chan struct{})
+	s.outbound = out
+	if err := s.upstreamHops(); err != nil {
+		return nil, err
 	}
 	if err := s.loadReconnects(); err != nil {
 		return nil, err
@@ -651,10 +663,12 @@ func (s *Server) startBackground(ctx context.Context) {
 	if s.cfg.CarrierListen != "" {
 		s.startCarrierListener(ctx)
 	}
-	if s.carrier != nil {
+	if len(s.hopCarriers) > 0 {
 		go func() {
 			<-ctx.Done()
-			s.carrier.close()
+			for _, cc := range s.hopCarriers {
+				cc.close()
+			}
 		}()
 	}
 	if s.cfg.Upstream != nil {
@@ -715,16 +729,28 @@ func (s *Server) sweepLoop(ctx context.Context) {
 	}
 }
 
-// contactString builds the contact string advertised to a local registrant.
-// For an inside CCB (Upstream configured) that has completed upstream
-// registration, the broker prefix is this CCB's own tunnel contact
-// ("<outside>#<id>"), so the registrant's contact nests ("<outside>#<id>#<its
+// contactString builds the contact string advertised to a local registrant
+// whose route from this broker is ids (the registrant's own id, or a carrier's
+// id and then the registrant's). For an inside CCB (Upstream configured) that
+// has completed upstream registration, the broker prefix is each of this CCB's
+// tunnel contacts ("<outside>#<id>"), so the registrant's contact lists one
+// nested contact per upstream ("<outsideA>#<a>#<its id> <outsideB>#<b>#<its
 // id>"); otherwise it is this CCB's own public address.
-func (s *Server) contactString(id uint64) string {
-	if tc := s.tunnelContact.Load(); tc != nil && *tc != "" {
-		return *tc + "#" + strconv.FormatUint(id, 10)
+func (s *Server) contactString(ids ...uint64) string {
+	var route strings.Builder
+	for _, id := range ids {
+		route.WriteByte('#')
+		route.WriteString(strconv.FormatUint(id, 10))
 	}
-	return ccb.ContactString(s.cfg.PublicAddress, id)
+	tcs := s.TunnelContacts()
+	if len(tcs) == 0 {
+		return s.cfg.PublicAddress + route.String()
+	}
+	parts := make([]string, len(tcs))
+	for i, tc := range tcs {
+		parts[i] = tc + route.String()
+	}
+	return strings.Join(parts, " ")
 }
 
 // authorize applies the configured ALLOW_/DENY_ policy for command, verifying
@@ -1144,4 +1170,69 @@ func (s *Server) beginTargetRequest(ctx context.Context, t *target) (end func(),
 // proxyAddrSinful returns the broker's rendezvous address as an HTCondor sinful.
 func (s *Server) proxyAddrSinful() string {
 	return "<" + strings.Trim(s.cfg.PublicAddress, "<>") + ">"
+}
+
+// outboundTransport builds how an outbound proxy reaches its target: through
+// the next hops, or directly when there are none.
+func (s *Server) outboundTransport() (outboundTransport, error) {
+	cfg := s.cfg
+	hops := cfg.nextHops()
+	if len(hops) == 0 {
+		return &tcpDirectTransport{s: s}, nil
+	}
+	if cfg.OutboundNextHopSecurity == nil {
+		return nil, fmt.Errorf("ccbserver: OutboundNextHopSecurity is required when OutboundNextHop is set")
+	}
+	var nts []*nextHopTransport
+	for _, hop := range hops {
+		// Trivial self-loop guard. A deeper A->B->A cycle is a
+		// misconfiguration bounded by the connect timeout; the wire format
+		// carries no hop counter, so we cannot detect it here without
+		// breaking §4.1 compatibility. (Skipped for a carrier next-hop,
+		// which is not a "host:port" self.)
+		if !isCarrier(hop) {
+			if h := strings.Trim(hop, "<>"); h == cfg.PublicAddress || h == s.proxyAddrSinful() {
+				return nil, fmt.Errorf("ccbserver: OutboundNextHop %q points at this broker (routing loop)", hop)
+			}
+		}
+		nt := &nextHopTransport{
+			broker:  hop,
+			sec:     nextHopSecurity(cfg.OutboundNextHopSecurity, cfg.Tracing),
+			timeout: cfg.RequestTimeout,
+		}
+		if cc := s.carrierFor(hop); cc != nil {
+			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
+		}
+		nts = append(nts, nt)
+	}
+	if len(nts) == 1 {
+		return nts[0], nil
+	}
+	return &multiHopTransport{hops: nts, up: s.hopUp}, nil
+}
+
+// upstreamHops sets up one upstream registration per configured upstream.
+func (s *Server) upstreamHops() error {
+	up := s.cfg.Upstream
+	if up == nil {
+		return nil
+	}
+	brokers := up.brokers()
+	if len(brokers) == 0 || up.Security == nil {
+		return fmt.Errorf("ccbserver: Upstream requires BrokerAddr and Security")
+	}
+	seen := map[string]bool{}
+	for _, b := range brokers {
+		key := strings.Trim(strings.TrimSpace(b), "<>")
+		if r, ok := parseCarrierRef(b); ok {
+			key = r.describe()
+		}
+		if seen[key] {
+			return fmt.Errorf("ccbserver: upstream %q is listed twice", b)
+		}
+		seen[key] = true
+		s.hops = append(s.hops, &upstreamHop{addr: b})
+	}
+	s.tunnelReady = make(chan struct{})
+	return nil
 }
