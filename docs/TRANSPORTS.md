@@ -378,7 +378,9 @@ in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Eac
 session also has a key, 256 random bits from the `SYN`'s answer, sent with every
 later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
 body (for a proxy that passes only the headers it knows); a request with neither
-is answered `404`, as for a session that does not exist. The source address is not
+is answered `404`, as for a session that does not exist. Without the key in the
+header, the broker reads only the leading `KEY` frame before answering, whatever
+the session ID. `SYN` bodies are limited to 4 KiB. The source address is not
 pinned, since proxy farms send successive requests from different addresses. Every
 response from the listener carries `X-HTC-CCB: 1`, which is how the client tells
 the broker's own answer from an intermediary's. Responses are `200` with
@@ -417,20 +419,26 @@ every request safe to repeat.
 **Streaming and buffered modes.** A streamed poll response is written and flushed
 frame by frame, and ends at H, even while data is flowing, or after 4 MiB of
 data. It begins with a `HEARTBEAT` and carries another every third of the stall
-bound, which the client sets. On a path that holds responses back, every
+bound, which the client sets; the interval has a floor of 100 ms. On a path that holds responses back, every
 downstream byte waits for the response it rides in to end, and a yamux keepalive
 answer that waited a full H would outlive its ping. So a streamed poll that
 delivers nothing for the stall bound is dropped, and the client polls in
 buffered mode: the broker ends a response as soon as it has anything to send, so
 latency is one round trip per burst. This holds however the path behaves and
-whenever it changes, mid-session included. A response whose first byte arrives
-only as it ends, after more than a second, also switches to buffered mode. The
-client tries streaming again every 10 minutes.
+whenever it changes, mid-session included. One stall may be a hiccup -- a
+retransmitted segment, a pause somewhere -- so the client tries streaming again
+after 30 s, doubling the wait with each stall in a row up to 10 minutes; a
+streamed poll that runs its course starts the count over. A response whose
+first byte arrives only as it ends, after more than a second, is clearer
+evidence, and the client then tries streaming again after 10 minutes.
 
-The stall bound is half a keepalive ping's wait: yamux waits `min(10 s,
-CCB_CARRIER_KEEPALIVE)` for an answer, so the bound is 5 s by default and shrinks
-with a short keepalive. A slow path that streams is unaffected: its bytes keep
-arriving, however late the first.
+The stall bound is two fifths of a keepalive ping's wait. yamux waits `min(10 s,
+CCB_CARRIER_KEEPALIVE)` for an answer, so the bound is 4 s by default and shrinks
+with a short keepalive. A byte held back reaches the client at most the bound
+plus a round trip after it was written (the stall, then a buffered poll), and an
+answer to a ping first crosses half a round trip the other way, which leaves a
+round trip of up to two fifths of the ping wait for the path. A slow path that
+streams is unaffected: its bytes keep arriving, however late the first.
 
 **Hold time.** H is 25 s by default (`CCB_CARRIER_POLL_HOLD`), below the 30–60 s
 idle timeouts of common load balancers. If held polls fail at a consistent elapsed
@@ -443,12 +451,14 @@ per H, plus one sender request per yamux keepalive.
 session ID stands for it. A session reaches `Accept` with its first request after
 the `SYN`. One never used (its `SYN` answer lost) is reclaimed after 10 s.
 Sessions opened with a verified token are bounded only by
-`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have their own limits
-while not yet in use: a quarter of `CCB_CARRIER_MAX_SESSIONS` overall (at least
-64) and an eighth of that from any one address (at least 16), each still holding
-a shared slot. A `SYN` past a limit is answered `503` with `Retry-After`, and the
-node redials; nodes behind one proxy with `CCB_CARRIER_AUTH = none` are admitted
-at that address's share per round trip. A
+`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have a limit of their
+own while not yet in use, a quarter of `CCB_CARRIER_MAX_SESSIONS` (at least 64),
+each still holding a shared slot. There is no built-in limit per address, since
+behind a site proxy or an ingress every node arrives from one;
+`CCB_CARRIER_MAX_PER_SOURCE`, when set, counts sessions not yet in use like any
+other. A `SYN` past a limit is answered `503` with `Retry-After`, and the client
+retries it after that long, with jitter, for up to 10 s before the dial fails, so
+a burst of nodes redialling after a broker restart gets in within seconds. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
 capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
