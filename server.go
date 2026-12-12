@@ -209,6 +209,17 @@ type Config struct {
 	// direct dial. A proxied carrier must be wss:// (CONNECT). Mirrors config
 	// CCB_CARRIER_PROXY.
 	CarrierProxy func(*http.Request) (*url.URL, error)
+
+	// CarrierFallback lets a wss:// (or ws://) carrier whose upgrade fails in
+	// the path -- answered by something other than the broker, or reset once
+	// sent -- fall back to the HTTPS request/response carrier at the same URL.
+	// Off by default. Mirrors config CCB_CARRIER_FALLBACK = https.
+	CarrierFallback bool
+
+	// CarrierPollHold is how long the HTTPS carrier asks the far broker to hold
+	// a poll with nothing to return. 0 uses httpcarrier.DefaultHold. Mirrors
+	// config CCB_CARRIER_POLL_HOLD.
+	CarrierPollHold time.Duration
 	// CarrierCommandEnv is the environment of a cmd: carrier's child process.
 	// Nil inherits the broker's own, which is what lets ssh find HOME (for
 	// ~/.ssh/config), SSH_AUTH_SOCK and KRB5CCNAME. Mirrors config
