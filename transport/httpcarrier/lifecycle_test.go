@@ -222,8 +222,7 @@ func TestFullDuplexTinyWindows(t *testing.T) {
 			sc := ts.accept(t)
 			if lossy != nil {
 				lossy.enabled.Store(true)
-				defer lossy.replays.Wait()
-				defer lossy.enabled.Store(false)
+				defer lossy.stop(t, c)
 			}
 			up, down := randomBytes(lossySeed+100, 1<<20), randomBytes(lossySeed+200, 1<<20)
 			var wg sync.WaitGroup

@@ -181,6 +181,17 @@ func (l *lossyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return l.base.RoundTrip(req)
 }
 
+// stop ends injection, closes c, and waits for the client's loops and then for
+// any late replays still in flight. Only once the loops have stopped can no new
+// replay start, which is what makes waiting for the replays sound.
+func (l *lossyTransport) stop(t *testing.T, c net.Conn) {
+	t.Helper()
+	l.enabled.Store(false)
+	_ = c.Close()
+	asClient(t, c).wg.Wait()
+	l.replays.Wait()
+}
+
 // cutBody fails like a reset connection after left bytes.
 type cutBody struct {
 	rc   io.ReadCloser
@@ -239,8 +250,7 @@ func TestReliabilityUnderInjectedFailures(t *testing.T) {
 			if faults < 6 {
 				t.Errorf("only %d kinds of fault were injected; the test exercised too little", faults)
 			}
-			_ = c.Close()
-			lossy.replays.Wait()
+			lossy.stop(t, c)
 		})
 	}
 }
