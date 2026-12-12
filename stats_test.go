@@ -301,26 +301,67 @@ func TestStatsStreamingRelayFailed(t *testing.T) {
 	}
 }
 
-// TestStatsBytesWithoutReadFrom: a relay between connections with no
-// ReadFrom (a carrier's streams) counts its bytes too.
-func TestStatsBytesWithoutReadFrom(t *testing.T) {
-	st := newBrokerStats(0, 0, nil)
-	reqSide, reqPeer := net.Pipe()
-	tgtSide, tgtPeer := net.Pipe()
-	done := make(chan spliceStats)
-	go func() { done <- spliceConnsCounting(reqSide, tgtSide, st) }()
-	go func() {
-		_, _ = tgtPeer.Write([]byte("hello"))
-		_ = tgtPeer.Close()
-	}()
-	buf := make([]byte, 5)
-	if _, err := io.ReadFull(reqPeer, buf); err != nil {
-		t.Fatal(err)
+// TestStatsBytesCountedWhileRelaying: a relay counts its bytes while it
+// runs, whether it copies through userspace (a carrier's streams, which
+// have no ReadFrom, on either side) or the kernel moves them (TCP to TCP).
+func TestStatsBytesCountedWhileRelaying(t *testing.T) {
+	const n = 3 * spliceChunk
+	for _, tc := range []struct {
+		name     string
+		req, tgt func(*testing.T) (net.Conn, net.Conn) // relay side, peer
+	}{
+		{"pipe to pipe", pipePair, pipePair},
+		{"pipe to TCP", tcpPair, pipePair},
+		{"TCP to pipe", pipePair, tcpPair},
+		{"TCP to TCP", tcpPair, tcpPair},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newBrokerStats(0, 0, nil)
+			st.bytesEvery = 10 * time.Millisecond
+			reqSide, reqPeer := tc.req(t)
+			tgtSide, tgtPeer := tc.tgt(t)
+			done := make(chan spliceStats, 1)
+			go func() { done <- spliceConnsCounting(reqSide, tgtSide, st) }()
+			go func() { _, _ = tgtPeer.Write(make([]byte, n)) }()
+			if _, err := io.ReadFull(reqPeer, make([]byte, n)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, fmt.Sprintf("CCBStreamingBytes = %d with the relay open", n), func() bool {
+				return st.snapshot().total[statStreamingBytes] == n
+			})
+			_ = tgtPeer.Close()
+			_ = reqPeer.Close()
+			<-done
+			if got := st.snapshot().total[statStreamingBytes]; got != n {
+				t.Errorf("CCBStreamingBytes = %d after the relay, want %d", got, n)
+			}
+		})
 	}
-	_ = reqPeer.Close()
-	<-done
-	if got := st.snapshot().total[statStreamingBytes]; got != 5 {
-		t.Errorf("CCBStreamingBytes = %d, want 5", got)
+}
+
+func pipePair(*testing.T) (net.Conn, net.Conn) { return net.Pipe() }
+
+// TestStatsBytesCountedByRelayEnd: a relay's bytes are in CCBStreamingBytes
+// by the time it returns, without waiting for the next periodic count.
+func TestStatsBytesCountedByRelayEnd(t *testing.T) {
+	st := newBrokerStats(0, 0, nil) // counts every 10 s: longer than this test
+	for i := range 50 {
+		reqSide, reqPeer := net.Pipe()
+		tgtSide, tgtPeer := net.Pipe()
+		done := make(chan spliceStats, 1)
+		go func() { done <- spliceConnsCounting(reqSide, tgtSide, st) }()
+		go func() {
+			_, _ = tgtPeer.Write([]byte("hello"))
+			_ = tgtPeer.Close()
+		}()
+		if _, err := io.ReadFull(reqPeer, make([]byte, 5)); err != nil {
+			t.Fatal(err)
+		}
+		_ = reqPeer.Close()
+		<-done
+		if got, want := st.snapshot().total[statStreamingBytes], int64(5*(i+1)); got != want {
+			t.Fatalf("relay %d: CCBStreamingBytes = %d when it returned, want %d", i, got, want)
+		}
 	}
 }
 
@@ -341,7 +382,8 @@ func TestStatsCarriers(t *testing.T) {
 
 // TestStatsOutbound: a proxy-connect the exit relays is an outbound request,
 // an outbound session and a request succeeded; one to a target the allow-list
-// refuses is an outbound failure and a request failed; an inside broker's is
+// refuses is an outbound request alone; one to a target that cannot be
+// reached is an outbound failure and a request failed; an inside broker's is
 // forwarded.
 func TestStatsOutbound(t *testing.T) {
 	targetIP := nonLoopbackIPv4(t)
@@ -380,8 +422,23 @@ func TestStatsOutbound(t *testing.T) {
 	if err := outboundDCNop(ctx, exitAddr, "<192.0.2.1:9618>"); err == nil {
 		t.Fatal("a target the allow-list refuses was reached")
 	}
+	// As HTCondor's CCB counts it: an outbound request, and nothing else.
 	wantStats(t, exit, map[string]int64{
-		"CCBOutboundRequests": 2, "CCBOutboundFailed": 1, "CCBRequestsFailed": 1, "CCBOutboundSessions": 1,
+		"CCBOutboundRequests": 2, "CCBOutboundFailed": 0, "CCBRequestsFailed": 0, "CCBOutboundSessions": 1,
+	})
+
+	// A closed port on a permitted host.
+	closed, err := net.Listen("tcp", net.JoinHostPort(targetIP, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closed.Addr().String()
+	_ = closed.Close()
+	if err := outboundDCNop(ctx, exitAddr, "<"+closedAddr+">"); err == nil {
+		t.Fatal("a closed port was reached")
+	}
+	wantStats(t, exit, map[string]int64{
+		"CCBOutboundRequests": 3, "CCBOutboundFailed": 1, "CCBRequestsFailed": 1, "CCBOutboundSessions": 1,
 	})
 }
 
@@ -423,6 +480,7 @@ func TestStatsRequestAccounting(t *testing.T) {
 		{"proxy-connect limited", OpProxyConnect, RequestResult{Outcome: TraceLimited}, []statID{statOutboundRequests}},
 		{"proxy-connect direct ok", OpProxyConnect, RequestResult{Outcome: TraceOK, Transport: TransportDirect}, []statID{statOutboundRequests, statRequestsSucceeded}},
 		{"proxy-connect forwarded ok", OpProxyConnect, RequestResult{Outcome: TraceOK, Transport: TransportNextHop}, []statID{statOutboundRequests, statOutboundForwarded, statRequestsSucceeded}},
+		{"proxy-connect target refused", OpProxyConnect, RequestResult{Outcome: TraceUnreachable, Transport: TransportDirect, targetRefused: true}, []statID{statOutboundRequests}},
 		{"proxy-connect unreachable", OpProxyConnect, RequestResult{Outcome: TraceUnreachable, Transport: TransportNextHop}, []statID{statOutboundRequests, statOutboundForwarded, statOutboundFailed, statRequestsFailed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -550,6 +608,16 @@ func TestStatsUpstreamStates(t *testing.T) {
 	if got := b.snapshot().total[statUpstreamReconnects]; got != 1 {
 		t.Errorf("CCBUpstreamReconnects = %d, want 1", got)
 	}
+
+	// Lost and made again between two looks, under a new ccbid.
+	now = now.Add(time.Minute)
+	b.observeUpstream(i, "<ccb.example.org:443>#8")
+	if u := up(); u.state != UpstreamConnected || u.reconnects != 2 || !u.since.Equal(now) || u.contact != "<ccb.example.org:443>#8" {
+		t.Fatalf("registered under a new contact: %+v", u)
+	}
+	if got := b.snapshot().total[statUpstreamReconnects]; got != 2 {
+		t.Errorf("CCBUpstreamReconnects = %d, want 2", got)
+	}
 }
 
 // TestStatsInsideBrokerAd: an inside broker's ad reports its upstream
@@ -640,19 +708,34 @@ func TestStatsPublishNoSecrets(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"<ccb.example.org:9618>", "<ccb.example.org:9618>"},
 		{"ccb.example.org:9618", "ccb.example.org:9618"},
+		{"[2001:db8::1]:9618", "[2001:db8::1]:9618"},
 		{"<10.0.0.1:9618?sock=collector&alias=ccb.example.org>", "<10.0.0.1:9618?sock=collector&alias=ccb.example.org>"},
-		{"wss://ccb.example.org/ccb/tunnel", "wss://ccb.example.org/ccb/tunnel"},
-		{"wss://user:" + secret + "@ccb.example.org:443/ccb/tunnel?token=" + secret + "#" + secret, "wss://ccb.example.org:443/ccb/tunnel"},
-		{"ws://" + secret + "@ccb.example.org/t", "ws://ccb.example.org/t"},
+		{"wss://ccb.example.org/ccb/tunnel", "wss://ccb.example.org"},
+		{"wss://user:" + secret + "@ccb.example.org:443/ccb/tunnel?token=" + secret + "#" + secret, "wss://ccb.example.org:443"},
+		{"wss://ccb.example.org/t/" + secret, "wss://ccb.example.org"},
+		{"ws://" + secret + "@ccb.example.org/t", "ws://ccb.example.org"},
 		{"tcp://user:" + secret + "@127.0.0.1:9700", "tcp://127.0.0.1:9700"},
 		{"ssh://ccb:" + secret + "@login.cluster.edu", "ssh://login.cluster.edu"},
 		{"ssh://ccb@login.cluster.edu:2222", "ssh://login.cluster.edu:2222"},
+		{"wss://[2001:db8::1]:443/t", "wss://[2001:db8::1]:443"},
+		// Not cleanly a URL: the scheme alone.
+		{"wss://user:" + secret + "@[::1", "wss://"},
+		{"wss://user:9618/" + secret + "@ccb.example.org", "wss://"},
+		{"wss://user:1234?" + secret + "@ccb.example.org", "wss://"},
+		{"wss://user:" + secret + "/x@ccb.example.org", "wss://"},
+		{"wss://", "wss://"},
 		{"cmd:/usr/bin/ssh -o IdentityFile=/k --token " + secret + " bastion", "cmd:ssh"},
 		{"cmd:env TOKEN=" + secret + " ssh bastion", "cmd:env"},
+		{"cmd:TOKEN=" + secret + " ssh bastion", "cmd:ssh"},
+		{"cmd:TOKEN=" + secret + " A_1=" + secret + " /opt/bin/ssh-tunnel", "cmd:ssh-tunnel"},
+		{"cmd:TOKEN=" + secret, "cmd:"},
 		{"cmd:", "cmd:"},
 		{"fs:/gpfs/pool/ccb-tunnel", "fs:/gpfs/pool/ccb-tunnel"},
 		{"stdio:", "stdio:"},
-		{"wss://user:" + secret + "@[::1", "wss://[::1"},
+		// Neither a Sinful nor a host:port.
+		{"user:" + secret + "@ccb.example.org:9618", ""},
+		{"<user:" + secret + "@ccb.example.org:9618>", ""},
+		{secret, ""},
 	} {
 		if got := PublishableAddress(tc.in); got != tc.want {
 			t.Errorf("PublishableAddress(%q) = %q, want %q", tc.in, got, tc.want)
@@ -672,7 +755,7 @@ func TestStatsPublishNoSecrets(t *testing.T) {
 	if text := ad.String(); strings.Contains(text, secret) {
 		t.Errorf("the ad publishes the secret: %s", text)
 	}
-	if got, _ := ad.EvaluateAttrString("CCBOutboundNextHop"); got != "wss://127.0.0.1:1/ccb/tunnel" {
+	if got, _ := ad.EvaluateAttrString("CCBOutboundNextHop"); got != "wss://127.0.0.1:1" {
 		t.Errorf("CCBOutboundNextHop = %q", got)
 	}
 }

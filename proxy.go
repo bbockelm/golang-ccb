@@ -355,8 +355,8 @@ type closeWriter interface{ CloseWrite() error }
 type spliceStats struct {
 	// ToRequester and ToTarget count bytes written to each side. On a
 	// truncated relay the still-running direction reports what it had written
-	// so far, which on a kernel fast path is 0 until the copy completes --
-	// read them together with Truncated.
+	// so far, short by up to spliceChunk on the kernel fast path -- read
+	// them together with Truncated.
 	ToRequester int64
 	ToTarget    int64
 	Duration    time.Duration
@@ -427,50 +427,43 @@ const (
 	sideToTarget    = "to target"
 )
 
-// countingConn counts the bytes written to a connection.
-//
-// It implements io.ReaderFrom so io.Copy still reaches the underlying
-// connection's own ReadFrom -- on Linux a TCP-to-TCP relay uses splice(2)
-// there, and quietly dropping to a userspace copy would be a real cost in a
-// daemon whose whole job is moving bytes. The trade is that the fast path
-// reports its count only when the copy finishes, where the per-Write path
-// updates as it goes. That falls the right way round: the fast path exists
-// only for plain TCP, and the carrier transports that have no fast path are
-// exactly the ones where an in-flight count is worth having.
-//
-// stats, when set, counts the same bytes as the broker's CCBStreamingBytes.
+// countingConn counts the bytes written to a connection, as they are
+// written.
 type countingConn struct {
 	net.Conn
-	n     *atomic.Int64
-	stats *brokerStats
+	n *atomic.Int64
 }
 
 func (c countingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	c.n.Add(int64(n))
-	c.stats.add(statStreamingBytes, int64(n))
 	return n, err
 }
 
-func (c countingConn) ReadFrom(r io.Reader) (int64, error) {
-	if rf, ok := c.Conn.(io.ReaderFrom); ok {
-		n, err := rf.ReadFrom(r)
-		c.n.Add(n)
-		c.stats.add(statStreamingBytes, n)
-		return n, err
-	}
-	// No fast path underneath. This MUST do the copy itself: io.Copy calls
-	// ReadFrom and returns whatever it gets, with no fallback, so an error
-	// here would silently relay nothing -- which is every carrier relay, since
-	// a yamux stream has no ReadFrom.
-	//
-	// writeOnly hides this type's own ReadFrom from io.Copy's probe, so the
-	// copy below goes through Write (which counts) instead of recursing.
-	return io.Copy(writeOnly{Writer: c}, r)
-}
+// spliceChunk is how many bytes one kernel splice call moves before the
+// relay counts them.
+const spliceChunk = 1 << 20
 
-// writeOnly exposes nothing but Write, so io.Copy cannot find a ReadFrom on it.
-type writeOnly struct{ io.Writer }
+// copyCounting copies src to dst until src ends, adding the bytes written to
+// n as it goes. r is src, or src paced. Between two TCP connections, unpaced,
+// it lets the kernel move the bytes (splice(2) on Linux), a chunk at a time;
+// otherwise it copies through Write.
+func copyCounting(dst, src net.Conn, n *atomic.Int64, r io.Reader, paced bool) error {
+	if d, ok := dst.(*net.TCPConn); ok && !paced {
+		if s, ok := src.(*net.TCPConn); ok {
+			for {
+				w, err := d.ReadFrom(&io.LimitedReader{R: s, N: spliceChunk})
+				n.Add(w)
+				if err != nil || w == 0 {
+					return err
+				}
+			}
+		}
+	}
+	// countingConn has no ReadFrom, so io.Copy writes through it.
+	_, err := io.Copy(countingConn{Conn: dst, n: n}, r)
+	return err
+}
 
 // spliceConns copies bytes bidirectionally between two connections until both
 // directions are finished, then closes both. c1 is the requester and c2 the
@@ -495,8 +488,8 @@ func spliceConns(c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
 	return spliceConnsCounting(c1, c2, nil, lims...)
 }
 
-// spliceConnsCounting is spliceConns, adding the bytes relayed to stats as
-// they are written.
+// spliceConnsCounting is spliceConns, adding the bytes relayed to stats
+// while the relay runs, every stats.bytesEvery, and when it ends.
 func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limiter) spliceStats {
 	start := time.Now()
 	pace, stopPacing := context.WithCancel(context.Background())
@@ -516,7 +509,7 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limi
 
 	pipe := func(dst, src net.Conn, n *atomic.Int64, side string) {
 		defer wg.Done()
-		_, err := io.Copy(countingConn{Conn: dst, n: n, stats: stats}, newThrottledReader(pace, src, lims))
+		err := copyCounting(dst, src, n, newThrottledReader(pace, src, lims), len(lims) > 0)
 		if err != nil {
 			errMu.Lock()
 			if firstErr == nil {
@@ -545,6 +538,7 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limi
 
 	both := make(chan struct{})
 	go func() { wg.Wait(); close(both) }()
+	counted := stats.countBytes(both, &toRequester, &toTarget)
 
 	<-firstDone
 	truncated := false
@@ -556,6 +550,9 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limi
 	_ = c1.Close()
 	_ = c2.Close()
 	stopPacing() // a direction still waiting on a bucket gives up now
+	if !truncated {
+		<-counted
+	}
 
 	errMu.Lock()
 	err, side, half, first := firstErr, firstSide, noHalfClose, finishedFirst

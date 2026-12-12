@@ -129,6 +129,73 @@ func TestBrokerAdvertises(t *testing.T) {
 	}
 }
 
+// nextNamed returns the next command of kind cmd for the ad named name.
+func nextNamed(t *testing.T, updates <-chan collectorUpdate, cmd commands.CommandType, name string) {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for {
+		select {
+		case u := <-updates:
+			if n, _ := u.ad.EvaluateAttrString("Name"); u.cmd == int(cmd) && n == name {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("the collector received no command %d for %q", cmd, name)
+		}
+	}
+}
+
+// TestAdvertiseFollowsReconfig: a reconfig that changes the update interval,
+// the collector or the ad's name takes effect without a restart; the ad is
+// withdrawn from the old collector, and under its old name.
+func TestAdvertiseFollowsReconfig(t *testing.T) {
+	collA, updA := fakeCollector(t)
+	collB, updB := fakeCollector(t)
+	knobs := map[string]string{
+		"COLLECTOR_HOST":      collA,
+		"CCB_UPDATE_INTERVAL": "3600",
+		"CCB_NAME":            "ccb-one@example.org",
+		"ALLOW_READ":          "*",
+		"ALLOW_DAEMON":        "*",
+	}
+	b := startTestBroker(t, knobs)
+	reconfig := func() {
+		t.Helper()
+		b.writeConfig(knobs)
+		if !b.reconfig(b.as(authz.FamilyFQU)) {
+			t.Fatal("DC_RECONFIG refused")
+		}
+	}
+	nextNamed(t, updA, commands.UPDATE_AD_GENERIC, "ccb-one@example.org")
+
+	// Every second now: two more updates, where an hour's interval sends none.
+	knobs["CCB_UPDATE_INTERVAL"] = "1"
+	reconfig()
+	nextNamed(t, updA, commands.UPDATE_AD_GENERIC, "ccb-one@example.org")
+	nextNamed(t, updA, commands.UPDATE_AD_GENERIC, "ccb-one@example.org")
+
+	knobs["COLLECTOR_HOST"] = collB
+	reconfig()
+	nextNamed(t, updA, commands.INVALIDATE_ADS_GENERIC, "ccb-one@example.org")
+	nextNamed(t, updB, commands.UPDATE_AD_GENERIC, "ccb-one@example.org")
+
+	knobs["CCB_NAME"] = "ccb-two@example.org"
+	reconfig()
+	nextNamed(t, updB, commands.INVALIDATE_ADS_GENERIC, "ccb-one@example.org")
+	nextNamed(t, updB, commands.UPDATE_AD_GENERIC, "ccb-two@example.org")
+}
+
+// TestAdvertiserStopIsFinal: once stopped, a reconfig turning the ad on
+// starts nothing.
+func TestAdvertiserStopIsFinal(t *testing.T) {
+	a := &advertiser{parent: context.Background()}
+	a.stop()
+	a.set(true, adKey{collectors: "<127.0.0.1:1>", name: "ccb@example.org"})
+	if a.running != nil || a.last != nil {
+		t.Fatal("a loop started after stop")
+	}
+}
+
 // TestAdvertiseDefault: an outside broker advertises unless told not to; an
 // inside broker does not unless told to.
 func TestAdvertiseDefault(t *testing.T) {

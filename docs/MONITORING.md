@@ -18,10 +18,14 @@ condor_status -subsystem CCB -af Name CCBEndpointsConnected RecentCCBRequestsFai
 |---|---|---|
 | `CCB_ADVERTISE` | `true` on an outside broker, `false` on an inside broker | Send the ad. An inside broker is one with `CCB_OUTBOUND_NEXT_HOP` set, or started with `-carrier-stdio`. A reconfig applies it: turned off, the ad is withdrawn. |
 | `CCB_UPDATE_INTERVAL` | `UPDATE_INTERVAL`, else 300 | Seconds between updates. |
-| `CCB_NAME` | `ccb@<full hostname>` | The ad's `Name`. Two brokers on one host need different names. |
+| `CCB_NAME` | `ccb@<full hostname>` | The ad's `Name`. Two brokers on one host need different names. A reconfig that changes it withdraws the ad under the old name. |
 | `CCB_ATTRS` | | Configuration macros to add to the ad, as for any daemon. |
 | `STATISTICS_WINDOW_SECONDS` | 1200 | The span the `Recent*` values cover. |
 | `STATISTICS_WINDOW_QUANTUM` | 240 | The step that span advances by. |
+
+A reconfig applies `CCB_ADVERTISE`, `CCB_UPDATE_INTERVAL`, `CCB_NAME`,
+`CCB_ATTRS` and `COLLECTOR_HOST`; a collector dropped from `COLLECTOR_HOST`
+has the ad withdrawn. The `STATISTICS_WINDOW_*` knobs are read at startup.
 
 ## What it carries
 
@@ -48,16 +52,16 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBRequests` | counter | `CCB_REQUEST`s answered in standard mode, plus those naming a ccbid nothing is registered under. |
 | `CCBRequestsNotFound` | counter | `CCB_REQUEST`s naming a ccbid nothing is registered under. |
 | `CCBRequestsSucceeded` | counter | Requests completed: the target connected back to the requester, or the broker spliced the two. Counts every kind of request below. |
-| `CCBRequestsFailed` | counter | Requests passed to their target, or for `CCB_PROXY_CONNECT` dialed, that did not complete. A request refused before that (unauthorized, malformed, over a rate limit) is not counted here. |
+| `CCBRequestsFailed` | counter | Requests whose target was found, or for `CCB_PROXY_CONNECT` dialed, that did not complete, including those a limit refused after that (`CCB_LIMIT_TARGET_REQUEST_RATE`, the relay caps). A request refused before that (unauthorized, malformed, over a connection or command limit, or to an outbound target this broker does not permit) is not counted here. |
 | `CCBStreamingRequests` | counter | Requests the broker proxies, including relay hops of an inbound tunnel. |
 | `CCBStreamingSessions` | counter | Relays started: proxied requests and outbound proxy connections. |
 | `CCBStreamingActive` | gauge | Relays running now. |
 | `CCBStreamingFailed` | counter | Relays that ended on an error, or cut off with data still in flight, rather than closing cleanly. |
-| `CCBStreamingBytes` | counter | Bytes relayed, both directions together. A relay between two TCP connections adds its bytes when it closes. |
+| `CCBStreamingBytes` | counter | Bytes relayed, both directions together. A running relay adds its bytes every 10 seconds; between two TCP connections, in steps of up to 1 MiB. |
 | `CCBStreamingHandshakesActive` | gauge | Relays being set up: waiting for the target to connect back, or for the outbound target to answer. |
 | `CCBOutboundRequests` | counter | Authorized `CCB_PROXY_CONNECT`s. |
 | `CCBOutboundForwarded` | counter | `CCB_PROXY_CONNECT`s an inside broker passed to its next hop. |
-| `CCBOutboundFailed` | counter | `CCB_PROXY_CONNECT`s whose target or next hop could not be reached, including targets `CCB_OUTBOUND_TARGET_ALLOWLIST` refuses. |
+| `CCBOutboundFailed` | counter | `CCB_PROXY_CONNECT`s whose target or next hop could not be reached. A target this broker does not permit (`CCB_OUTBOUND_TARGET_ALLOWLIST`, loopback, link-local) counts in `CCBOutboundRequests` alone. |
 | `CCBTunnelRelays` | counter | Inbound tunnel connections this broker relayed to a daemon registered with it. |
 | `CCBTunnelRelaysFailed` | counter | Inbound tunnel connections whose route named nothing registered here. |
 
@@ -84,8 +88,9 @@ reconfig that changes the mode moves the lockouts in force between
 ### Inside broker
 
 Published only by a broker with an upstream. No address in the ad carries
-credentials: a URL loses its user information, query and fragment, and a
-`cmd:` carrier is published as the program's name alone.
+credentials: a URL is published as its scheme, host and port; a `cmd:`
+carrier as the program's name alone; an address that does not parse
+cleanly as its scheme alone.
 
 | Attribute | Meaning |
 |---|---|
@@ -95,8 +100,9 @@ credentials: a URL loses its user information, query and fragment, and a
 | `CCBUpstreamReconnects` | Registrations made after one was lost, all upstreams together (a counter). |
 | `CCBUpstreams` | A list with an ad per upstream: `Address`; `State`, one of `Connecting` (never registered), `Connected` or `Disconnected`; `ConnectedSince`, the Unix time of the current registration; `Contact`, this broker's contact through it; and `Reconnects`. `ConnectedSince` and `Contact` are present only while connected. |
 
-The registration state is read once a second, so a registration lost and
-made again within a second is not seen.
+The registration state is read once a second. A registration lost and made
+again between two reads is a reconnect if it has a new contact, and is not
+seen if it has the same one.
 
 ```sh
 condor_status -subsystem CCB -af Name CCBUpstreamsConnected 'CCBUpstreams[0].State'

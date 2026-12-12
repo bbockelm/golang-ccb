@@ -2,13 +2,16 @@ package ccbserver
 
 import (
 	"context"
+	"net"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/addresses"
 )
 
 // The broker's statistics, published in its collector ad (PublishStats).
@@ -118,6 +121,9 @@ type brokerStats struct {
 	now     func() time.Time
 	start   time.Time
 	quantum time.Duration
+	// bytesEvery is how often a running relay adds the bytes it has moved
+	// to CCBStreamingBytes.
+	bytesEvery time.Duration
 
 	mu    sync.Mutex
 	slot  int64 // quanta since start that the head slot stands for
@@ -153,11 +159,51 @@ func newBrokerStats(window, quantum time.Duration, now func() time.Time) *broker
 	}
 	slots := int((window + quantum - 1) / quantum)
 	return &brokerStats{
-		now:     now,
-		start:   now(),
-		quantum: quantum,
-		ring:    make([][numStats]int64, slots),
+		now:        now,
+		start:      now(),
+		quantum:    quantum,
+		bytesEvery: min(defaultBytesEvery, quantum),
+		ring:       make([][numStats]int64, slots),
 	}
+}
+
+// defaultBytesEvery is how often a running relay adds the bytes it has moved
+// to CCBStreamingBytes.
+const defaultBytesEvery = 10 * time.Second
+
+// countBytes adds the bytes counted in each of dirs to CCBStreamingBytes
+// every bytesEvery until done is closed, and once more then. The returned
+// channel is closed after that last count.
+func (b *brokerStats) countBytes(done <-chan struct{}, dirs ...*atomic.Int64) <-chan struct{} {
+	counted := make(chan struct{})
+	if b == nil {
+		close(counted)
+		return counted
+	}
+	go func() {
+		defer close(counted)
+		var added int64
+		flush := func() {
+			var sum int64
+			for _, d := range dirs {
+				sum += d.Load()
+			}
+			b.add(statStreamingBytes, sum-added)
+			added = sum
+		}
+		tick := time.NewTicker(b.bytesEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				flush()
+			case <-done:
+				flush()
+				return
+			}
+		}
+	}()
+	return counted
 }
 
 // advanceLocked moves the head to the quantum now falls in, clearing the
@@ -235,12 +281,15 @@ func (b *brokerStats) setGaugeLocked(id gaugeID, v int64) {
 //     no route at all, is a failed tunnel relay; one passed to its next hop
 //     is a tunnel relay and a streaming request, and succeeds or fails.
 //   - CCB_PROXY_CONNECT: every authorized one is an outbound request; one
-//     handed to the next-hop broker is forwarded; one whose target or next
-//     hop could not be reached is an outbound failure; one that got as far as
-//     reaching for its target succeeds or fails.
+//     whose target this broker does not permit is that alone; one handed to
+//     the next-hop broker is forwarded; one whose target or next hop could
+//     not be reached is an outbound failure; one that got as far as reaching
+//     for its target succeeds or fails.
 //
-// A request refused before any of that (unauthorized, malformed, refused by
-// a rate limit) counts in none of these.
+// A request refused before its target is found, or for CCB_PROXY_CONNECT
+// dialed (unauthorized, malformed, refused by a connection or command
+// limit), counts in none of the request counters but CCBOutboundRequests;
+// one a limit refuses after that (a per-target or relay limit) fails.
 func (b *brokerStats) requestEnded(op string, r *RequestResult) {
 	if b == nil {
 		return
@@ -282,6 +331,9 @@ func (b *brokerStats) requestEnded(op string, r *RequestResult) {
 			break
 		}
 		count(statOutboundRequests)
+		if r.targetRefused {
+			break
+		}
 		if r.Transport == TransportNextHop {
 			count(statOutboundForwarded)
 		}
@@ -382,7 +434,8 @@ func (b *brokerStats) addUpstream(addr string) int {
 
 // observeUpstream records what upstream i's registration looks like now:
 // registered under contact, or not registered when contact is "". A
-// registration seen after one was lost is a reconnect.
+// registration seen after one was lost, or under a new contact, is a
+// reconnect.
 func (b *brokerStats) observeUpstream(i int, contact string) {
 	if b == nil {
 		return
@@ -395,7 +448,7 @@ func (b *brokerStats) observeUpstream(i int, contact string) {
 	now := b.now()
 	u := &b.upstreams[i]
 	switch {
-	case contact != "" && u.state != UpstreamConnected:
+	case contact != "" && (u.state != UpstreamConnected || contact != u.contact):
 		if u.connected {
 			u.reconnects++
 			b.advanceLocked(now)
@@ -404,7 +457,6 @@ func (b *brokerStats) observeUpstream(i int, contact string) {
 		u.state, u.since, u.connected = UpstreamConnected, now, true
 		u.contact = contact
 	case contact != "":
-		u.contact = contact
 	case u.state == UpstreamConnected:
 		u.state, u.since, u.contact = UpstreamDisconnected, time.Time{}, ""
 	}
@@ -507,40 +559,57 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	classad.InsertAttrList(ad, "CCBUpstreams", list)
 }
 
-// PublishableAddress renders a broker address for publication, with anything
-// that can carry a credential removed: the user information, query and
-// fragment of a URL, and the arguments of a cmd: carrier, which keeps only
-// the program's name. A Sinful, an fs: path and stdio: are kept as they are.
+// PublishableAddress renders a broker address for publication, keeping only
+// what cannot carry a credential: a URL becomes its scheme, host and port; a
+// cmd: carrier the name of its program; a Sinful, a host:port, an fs: path
+// and stdio: are kept as they are. An address that is none of these cleanly
+// is published as its scheme alone, or as "".
 func PublishableAddress(addr string) string {
 	addr = strings.TrimSpace(addr)
 	if c, ok := strings.CutPrefix(addr, "cmd:"); ok {
-		fields := strings.Fields(c)
-		if len(fields) == 0 {
-			return "cmd:"
+		for _, f := range strings.Fields(c) {
+			if !isEnvAssignment(f) {
+				return "cmd:" + filepath.Base(f)
+			}
 		}
-		return "cmd:" + filepath.Base(fields[0])
+		return "cmd:"
 	}
 	if strings.HasPrefix(addr, "fs:") || addr == "stdio:" || addr == "stdio" {
 		return addr
 	}
 	if scheme, rest, ok := strings.Cut(addr, "://"); ok {
 		u, err := url.Parse(addr)
-		if err != nil || u.Host == "" {
-			// Not a URL we can take apart; keep the scheme and the host part
-			// after any user information, and nothing after it.
-			host := rest
-			if at := strings.LastIndex(host, "@"); at >= 0 {
-				host = host[at+1:]
-			}
-			if cut := strings.IndexAny(host, "/?#"); cut >= 0 {
-				host = host[:cut]
-			}
-			return scheme + "://" + host
+		if err != nil || u.Host == "" || u.Opaque != "" ||
+			(u.User == nil && strings.Contains(rest, "@")) {
+			return scheme + "://"
 		}
-		u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
-		return u.String()
+		return u.Scheme + "://" + u.Host
 	}
-	return addr
+	if strings.Contains(addr, "@") {
+		return ""
+	}
+	if _, err := addresses.ParseSinful(addr); err == nil && strings.HasPrefix(addr, "<") {
+		return addr
+	}
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return ""
+}
+
+// isEnvAssignment reports whether a command-line word is a NAME=value
+// environment assignment, as a shell or env(1) takes before the program.
+func isEnvAssignment(w string) bool {
+	name, _, ok := strings.Cut(w, "=")
+	if !ok || name == "" {
+		return false
+	}
+	for i, r := range name {
+		if r != '_' && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (i == 0 || r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // PublicAddress is the broker's externally reachable address

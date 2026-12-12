@@ -224,6 +224,11 @@ type RequestResult struct {
 	// proxy request, and Dial how long reaching the target took.
 	Transport string
 	Dial      time.Duration
+
+	// targetRefused marks an outbound proxy request whose target this broker
+	// does not permit (see outboundTargetAllowed); the statistics count it
+	// as HTCondor's CCB does.
+	targetRefused bool
 }
 
 // TracedRelay describes a splice as it starts.
