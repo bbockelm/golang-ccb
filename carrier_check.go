@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/htcondor/cedar/commands"
@@ -40,12 +41,19 @@ func (s *Server) CheckCarrier(ctx context.Context) wscarrier.ProbeResult {
 }
 
 // CheckCarriers runs CheckCarrier's stages against each of this broker's
-// carriers, in configured order.
+// carriers at once, each bounded by ctx on its own, and returns the reports
+// in configured order.
 func (s *Server) CheckCarriers(ctx context.Context) []wscarrier.ProbeResult {
-	out := make([]wscarrier.ProbeResult, 0, len(s.hopCarriers))
-	for _, cc := range s.hopCarriers {
-		out = append(out, s.checkCarrier(ctx, cc))
+	out := make([]wscarrier.ProbeResult, len(s.hopCarriers))
+	var wg sync.WaitGroup
+	for i, cc := range s.hopCarriers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = s.checkCarrier(ctx, cc)
+		}()
 	}
+	wg.Wait()
 	return out
 }
 

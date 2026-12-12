@@ -537,8 +537,8 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	return d.ServeListeners(ctx, serve, lns...)
 }
 
-// awaitCarrierReady verifies the carrier and waits for the tunnel before the
-// daemon reports itself ready.
+// awaitCarrierReady waits for the tunnel before the daemon reports itself
+// ready, and checks the carriers alongside.
 //
 // It is deliberately not fatal. A broker that refused to start would be
 // restarted by condor_master in a loop, destroying the very diagnosis the staged
@@ -547,28 +547,42 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 // failure here is loud and the daemon carries on; what protects correctness is
 // that an inside CCB refuses to hand out a contact until it is tunnel-ready, so
 // an EP cannot be given an unroutable address in the meantime.
+//
+// The carrier checks run in the background and are logged when they finish:
+// readiness waits only for the tunnel, so a dead carrier does not hold it back
+// when another has already carried the registration.
 func awaitCarrierReady(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server) {
+	awaitTunnel(ctx, d.Logger(), srv, carrierReadyTimeout(d.Config()))
+}
+
+// awaitTunnel is awaitCarrierReady's body. The channel it returns is closed
+// when the carrier checks have finished.
+func awaitTunnel(ctx context.Context, log *logging.Logger, srv *ccbserver.Server, timeout time.Duration) <-chan struct{} {
+	checked := make(chan struct{})
 	if !srv.HasCarrier() {
-		return
+		close(checked)
+		return checked
 	}
-	log := d.Logger()
-	timeout := carrierReadyTimeout(d.Config())
+	go func() {
+		defer close(checked)
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		logCarrierCheck(log, srv, cctx)
+	}()
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	logCarrierCheck(log, srv, cctx)
-
 	// The authoritative signal for an inside CCB: upstream registration has
 	// completed, so the contacts it hands out will nest. Returns at once for a
-	// broker with no upstream, where the check above was the whole story.
+	// broker with no upstream, where the check above is the whole story.
 	if err := srv.WaitTunnelReady(cctx); err != nil {
 		log.Warn(logging.DestinationGeneral,
 			"reporting ready without a tunnel: this broker has not registered with its outside CCB, so it cannot hand out routable contacts yet",
 			"waited", timeout, "error", err)
-		return
+		return checked
 	}
 	log.Info(logging.DestinationGeneral, "carrier ready", "tunnel_contact", srv.TunnelContact())
+	return checked
 }
 
 // carrierKeepalive is how often an idle carrier sends a keepalive.
@@ -1172,6 +1186,9 @@ func promptOnTerminal(c ccbserver.OperatorChallenge) ([]string, error) {
 	fmt.Fprintf(os.Stderr, "\nThe broker is logging in to %s", c.Host)
 	if c.User != "" {
 		fmt.Fprintf(os.Stderr, " as %s", c.User)
+	}
+	if c.Carrier != "" {
+		fmt.Fprintf(os.Stderr, " for carrier %s", c.Carrier)
 	}
 	fmt.Fprintln(os.Stderr, ".")
 	if c.Instruction != "" {

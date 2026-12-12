@@ -52,13 +52,13 @@ func (c *Config) nextHops() []string {
 
 // SplitNextHops splits a CCB_OUTBOUND_NEXT_HOP value into its next hops.
 // Entries are separated by commas or whitespace. An entry that starts with
-// "cmd:" is a command line, which has spaces of its own, so it runs to the end
-// of the value: it is the last entry.
+// "cmd:" (a command line) or "fs:" (a path) may contain either, so it runs to
+// the end of the value: it is the last entry.
 func SplitNextHops(v string) []string {
 	var out []string
 	rest := strings.TrimSpace(v)
 	for rest != "" {
-		if strings.HasPrefix(rest, "cmd:") {
+		if strings.HasPrefix(rest, "cmd:") || strings.HasPrefix(rest, "fs:") {
 			out = append(out, rest)
 			break
 		}
@@ -165,8 +165,8 @@ func (s *Server) hopUp(addr string) bool {
 
 // handleGetTunnelAddress serves CCB_GET_TUNNEL_ADDRESS: a master (off-host CCB,
 // Model 2) asks this inside CCB for its derived tunnel address (§4.5). Replies
-// {Result:true, CCBAddress:<outside>#<inside_id>} once registered upstream, else
-// {Result:false}. With several upstreams CCBAddress lists one contact per
+// {Result:true, CCBAddress:<outside>#<inside_id>} once tunnel-ready
+// (WaitTunnelReady), else {Result:false}. With several upstreams CCBAddress lists one contact per
 // upstream, separated by spaces. Authenticated at DAEMON.
 func (s *Server) handleGetTunnelAddress(ctx context.Context, c *cedarserver.Conn) error {
 	if err := s.authorize(c, ccb.CommandGetTunnelAddress); err != nil {
@@ -181,7 +181,12 @@ func (s *Server) handleGetTunnelAddress(ctx context.Context, c *cedarserver.Conn
 	if _, err := ccb.ReadControlAd(ctx, c.Stream); err != nil {
 		return err
 	}
-	tc := s.TunnelContact()
+	// Answer only once tunnel-ready, as registrations and the ready file do:
+	// before that the list may lack an upstream.
+	tc := ""
+	if s.isTunnelReady() {
+		tc = s.TunnelContact()
+	}
 	if tc == "" {
 		return ccb.WriteControlAd(ctx, c.Stream, ccb.NewAd(map[string]any{
 			ccb.AttrResult:      false,
@@ -375,6 +380,19 @@ func (s *Server) publishTunnelContacts(ctx context.Context) {
 
 // markTunnelReady releases WaitTunnelReady and writes the ready file. The
 // caller holds tunnelMu.
+// isTunnelReady reports whether WaitTunnelReady would return now.
+func (s *Server) isTunnelReady() bool {
+	if s.tunnelReady == nil {
+		return false
+	}
+	select {
+	case <-s.tunnelReady:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) markTunnelReady() {
 	s.tunnelReadyOnce.Do(func() {
 		tc := s.TunnelContact()

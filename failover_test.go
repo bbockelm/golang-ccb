@@ -327,26 +327,33 @@ func TestSplitNextHops(t *testing.T) {
 }
 
 // TestMultiHopOrder checks which next hop an outbound request tries first:
-// the hops whose upstream registration is up, in configured order, then the
-// others.
+// the hops whose upstream registration is up and that are not demoted, in
+// configured order, then the demoted ones, then the ones that are down.
 func TestMultiHopOrder(t *testing.T) {
-	a, b, c := &nextHopTransport{broker: "a"}, &nextHopTransport{broker: "b"}, &nextHopTransport{broker: "c"}
+	hops := []hopTransport{{broker: "a"}, {broker: "b"}, {broker: "c"}}
 	for _, tc := range []struct {
-		up   []string
-		want []string
+		up      []string
+		demoted []string
+		want    []string
 	}{
-		{[]string{"a", "b", "c"}, []string{"a", "b", "c"}},
-		{[]string{"b", "c"}, []string{"b", "c", "a"}},
-		{[]string{"c"}, []string{"c", "a", "b"}},
-		{nil, []string{"a", "b", "c"}},
+		{[]string{"a", "b", "c"}, nil, []string{"a", "b", "c"}},
+		{[]string{"b", "c"}, nil, []string{"b", "c", "a"}},
+		{[]string{"c"}, nil, []string{"c", "a", "b"}},
+		{nil, nil, []string{"a", "b", "c"}},
+		{[]string{"a", "b", "c"}, []string{"a"}, []string{"b", "c", "a"}},
+		{[]string{"a", "b"}, []string{"a"}, []string{"b", "a", "c"}},
+		{[]string{"a", "b", "c"}, []string{"a", "b"}, []string{"c", "a", "b"}},
 	} {
-		m := &multiHopTransport{hops: []*nextHopTransport{a, b, c}, up: func(addr string) bool { return slices.Contains(tc.up, addr) }}
+		m := newMultiHopTransport(hops, func(addr string) bool { return slices.Contains(tc.up, addr) }, 0, 0, 0)
+		for _, d := range tc.demoted {
+			m.demote(d)
+		}
 		var got []string
 		for _, h := range m.order() {
 			got = append(got, h.broker)
 		}
 		if !slices.Equal(got, tc.want) {
-			t.Errorf("up=%v: order %v, want %v", tc.up, got, tc.want)
+			t.Errorf("up=%v demoted=%v: order %v, want %v", tc.up, tc.demoted, got, tc.want)
 		}
 	}
 }

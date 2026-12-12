@@ -109,9 +109,13 @@ type Config struct {
 	// OutboundNextHops lists next-hop CCBs for an inside CCB with several
 	// outside brokers; OutboundNextHop, if set, is appended. A request goes to
 	// the first hop, in this order, whose upstream registration (Upstream) is
-	// up -- or to the first hop when none is known to be up -- and moves on to
-	// the next hop when that one fails.
+	// up and that has not failed in the last 30 seconds. The next hop is
+	// tried alongside it when it fails or has not answered within 2 seconds;
+	// the first to connect is used. RequestTimeout bounds the whole request.
 	OutboundNextHops []string
+
+	// outboundHopStagger overrides defaultHopStagger (tests).
+	outboundHopStagger time.Duration
 
 	// OutboundNextHopSecurity authenticates this broker (as a CCB client, at
 	// DAEMON) to every next hop. Required when a next hop is set.
@@ -436,10 +440,9 @@ type Server struct {
 	// who has attached to finish the login.
 	console *operatorConsole
 
-	// gate holds carrier attempts that failed for a reason only a person can
-	// clear. It lives here rather than on the carrier client because a broker
-	// has one carrier but may reach it in either role, and the console has to
-	// release whichever one exists.
+	// gate holds CarrierListen attempts that failed for a reason only a
+	// person can clear. Each next-hop carrier has a gate of its own; the
+	// console releases them all.
 	gate *carrier.HumanGate
 
 	// carrierExhausted is closed when this broker's carrier can never be
@@ -538,14 +541,34 @@ func New(cfg Config) (*Server, error) {
 		gate:             &carrier.HumanGate{},
 	}
 	s.SetAuditEvents(cfg.AuditEvents)
+	for _, a := range cfg.nextHops() {
+		if err := checkBrokerAddr(a); err != nil {
+			return nil, fmt.Errorf("next hop: %w", err)
+		}
+	}
+	if cfg.Upstream != nil {
+		for _, a := range cfg.Upstream.brokers() {
+			if err := checkBrokerAddr(a); err != nil {
+				return nil, fmt.Errorf("upstream: %w", err)
+			}
+		}
+	}
 	// Detect the non-TCP carriers on the inside-CCB knobs: one shared pipe per
 	// outside CCB, backing both upstream registration and outbound forwarding.
 	ccs, err := s.detectCarriers()
 	if err != nil {
 		return nil, err
 	}
+	built := false
+	defer func() {
+		if !built {
+			for _, cc := range ccs {
+				cc.close()
+			}
+		}
+	}()
 	for _, cc := range ccs {
-		cc.prompter = s.console
+		cc.prompter = s.console.promptFor(cc.describe())
 		// The inside role notices an exhausted pipe on its next dial; the
 		// outside role notices it on accept. Either way the daemon watches one
 		// channel.
@@ -583,6 +606,7 @@ func New(cfg Config) (*Server, error) {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}
 	s.RegisterOn(s.srv)
+	built = true
 	return s, nil
 }
 
@@ -1183,7 +1207,7 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 	if cfg.OutboundNextHopSecurity == nil {
 		return nil, fmt.Errorf("ccbserver: OutboundNextHopSecurity is required when OutboundNextHop is set")
 	}
-	var nts []*nextHopTransport
+	var nts []hopTransport
 	for _, hop := range hops {
 		// Trivial self-loop guard. A deeper A->B->A cycle is a
 		// misconfiguration bounded by the connect timeout; the wire format
@@ -1203,12 +1227,12 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		if cc := s.carrierFor(hop); cc != nil {
 			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
 		}
-		nts = append(nts, nt)
+		nts = append(nts, hopTransport{broker: hop, t: nt})
 	}
 	if len(nts) == 1 {
-		return nts[0], nil
+		return nts[0].t, nil
 	}
-	return &multiHopTransport{hops: nts, up: s.hopUp}, nil
+	return newMultiHopTransport(nts, s.hopUp, cfg.outboundHopStagger, 0, cfg.RequestTimeout), nil
 }
 
 // upstreamHops sets up one upstream registration per configured upstream.

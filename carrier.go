@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/htcondor/cedar/addresses"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/cmdcarrier"
@@ -90,6 +93,24 @@ func isCarrier(addr string) bool {
 	return ok
 }
 
+// checkBrokerAddr reports an error unless addr names a broker: a carrier
+// address, a sinful, or a host:port.
+func checkBrokerAddr(addr string) error {
+	if isCarrier(addr) {
+		return nil
+	}
+	if strings.HasPrefix(addr, "<") {
+		if info, err := addresses.ParseSinful(addr); err == nil && strings.HasSuffix(addr, ">") && info.Host != "" && info.Port != "" {
+			return nil
+		}
+	} else if host, port, err := net.SplitHostPort(addr); err == nil && host != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("ccbserver: %q is not a broker address (host:port, <sinful> or a carrier address)", addr)
+}
+
 // spawns reports whether this carrier obtains its pipe by running a command or
 // inheriting one, rather than by binding or dialing an address. Such a carrier
 // has no notion of listening, so an outside broker configured with one obtains
@@ -144,8 +165,8 @@ type carrierClient struct {
 	proxy           func(*http.Request) (*url.URL, error)
 	keepalive       time.Duration
 
-	// gate is the broker's; see Server.gate. Never nil -- every construction
-	// site passes one, and the dial closure dereferences it.
+	// gate parks this carrier when a login needs a person. Never nil --
+	// every construction site passes one, and the dial closure dereferences it.
 	gate *carrier.HumanGate
 
 	// exhausted is closed when the pipe source can never produce another pipe,
@@ -156,6 +177,11 @@ type carrierClient struct {
 
 	// closed is closed by close.
 	closed chan struct{}
+
+	// establishing admits one session establishment at a time; a caller
+	// waiting for it gives up when its context does.
+	establishing     chan struct{}
+	establishingOnce sync.Once
 
 	mu       sync.Mutex
 	md       *carrier.MuxDialer
@@ -396,17 +422,19 @@ func (c *carrierClient) dial(ctx context.Context, brokerAddr string) (net.Conn, 
 // session returns a live yamux client session, establishing (or re-establishing)
 // the underlying pipe if there is none or the previous one has died.
 func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.done {
-		return nil, net.ErrClosed
+	if md, err := c.liveSession(); md != nil || err != nil {
+		return md, err
 	}
-	if c.md != nil && !c.md.Closed() {
-		return c.md, nil
+	c.establishingOnce.Do(func() { c.establishing = make(chan struct{}, 1) })
+	select {
+	case c.establishing <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("carrier %s: waiting for the session another caller is establishing: %w", c.describe(), ctx.Err())
 	}
-	if c.md != nil {
-		_ = c.md.Close()
-		c.md = nil
+	defer func() { <-c.establishing }()
+	// Someone else may have established it while this caller waited.
+	if md, err := c.liveSession(); md != nil || err != nil {
+		return md, err
 	}
 	pipe, err := c.src.Pipe(ctx)
 	if err != nil {
@@ -423,14 +451,39 @@ func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error)
 		_ = pipe.Close()
 		return nil, fmt.Errorf("carrier %s: yamux client: %w", c.describe(), err)
 	}
+	c.mu.Lock()
+	if c.done {
+		c.mu.Unlock()
+		_ = md.Close()
+		return nil, net.ErrClosed
+	}
 	c.md = md
 	c.lastPipe = pipe
+	c.mu.Unlock()
 	attrs := []any{"carrier", c.describe()}
 	if r := c.route(); r != "" {
 		attrs = append(attrs, "route", r)
 	}
 	c.log.Info("carrier session established", attrs...)
 	return md, nil
+}
+
+// liveSession returns the current session if it is live. With none it
+// returns nil, nil, having discarded a dead one.
+func (c *carrierClient) liveSession() (*carrier.MuxDialer, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return nil, net.ErrClosed
+	}
+	if c.md != nil && !c.md.Closed() {
+		return c.md, nil
+	}
+	if c.md != nil {
+		_ = c.md.Close()
+		c.md = nil
+	}
+	return nil, nil
 }
 
 // pipeDiagnostics describes why the underlying pipe is unhealthy, when the
@@ -495,7 +548,6 @@ func (s *Server) detectCarriers() ([]*carrierClient, error) {
 			refs = append(refs, r)
 		}
 	}
-	var out []*carrierClient
 	for _, r := range refs {
 		// A stdio carrier is one pipe, so it can back one role. Configured on
 		// both the inside and the outside knobs it would be handed to each of
@@ -507,7 +559,12 @@ func (s *Server) detectCarriers() ([]*carrierClient, error) {
 				return nil, fmt.Errorf("ccbserver: stdio: is configured as both this broker's carrier to its outside CCB and its CarrierListen; one inherited pipe cannot carry both roles")
 			}
 		}
-		cc, err := newCarrierClient(r, s.cfg, s.log, s.gate)
+	}
+	var out []*carrierClient
+	for _, r := range refs {
+		// Each carrier parks on its own: one waiting for an operator does
+		// not hold back another.
+		cc, err := newCarrierClient(r, s.cfg, s.log, &carrier.HumanGate{})
 		if err != nil {
 			for _, c := range out {
 				c.close()

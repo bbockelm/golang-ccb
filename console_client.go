@@ -15,6 +15,9 @@ import (
 // OperatorChallenge is a login a broker is stuck on, as the console presents
 // it to whoever has come to finish it.
 type OperatorChallenge struct {
+	// Carrier names the broker's carrier that is logging in, when it has
+	// several.
+	Carrier string
 	// Host and User say which login this is, so an operator answering for a
 	// fleet can tell one from another before typing a secret into it.
 	Host string
@@ -89,6 +92,7 @@ func FinishLogin(ctx context.Context, brokerAddr string, sec *security.SecurityC
 	prompts := splitUnit(ccb.AdString(ask, attrChallengeQuestions))
 	echoes := splitUnit(ccb.AdString(ask, attrChallengeEcho))
 	c := OperatorChallenge{
+		Carrier:     ccb.AdString(ask, attrChallengeCarrier),
 		Host:        ccb.AdString(ask, attrChallengeHost),
 		User:        ccb.AdString(ask, attrChallengeUser),
 		Instruction: ccb.AdString(ask, attrChallengeInstruction),
