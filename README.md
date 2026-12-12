@@ -311,7 +311,8 @@ Worker nodes that cannot open outbound TCP — or may open only one or two
 sockets — can still join a pool, by pairing a broker **on the node** with a
 broker **beside the pool** and tunneling everything between them over a single
 connection. Where the site runs an HTTP proxy, that connection is a `wss://`
-tunnel through it; where it permits only SSH to a bastion, the connection is an
+tunnel through it, or HTTPS requests where the proxy will not carry a
+WebSocket; where it permits only SSH to a bastion, the connection is an
 `ssh` the broker runs itself; where it runs no network path at all, a shared
 filesystem will do.
 

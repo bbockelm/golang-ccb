@@ -23,6 +23,7 @@ For GlideinWMS, see [GLIDEINWMS.md](GLIDEINWMS.md).
 | open outbound TCP to your CCB's port | ordinary CCB — `CCB_ADDRESS`, nothing here applies |
 | open outbound TCP, but too few sockets | this guide; the whole node collapses to one connection |
 | reach only an HTTP proxy, to approved destinations | this guide |
+| the same, but the proxy intercepts TLS, buffers responses, or has no `CONNECT` | this guide — §4.7, the HTTPS carrier |
 | reach nothing, but you can `ssh` **in** to the cluster's login host | this guide — §4.5 shape A, the usual cluster |
 | the same, and you cannot install anything on the login host | this guide — §4.6, the broker stages itself |
 | `ssh` **out** to a bastion and nothing else | this guide — §4.5 shape B |
@@ -119,7 +120,8 @@ shows up as a different failure.
 3. **Whether the proxy requires authentication.** If so, you need a
    username and password (§5).
 4. **Whether the proxy intercepts TLS** (`ssl_bump`). If it does, you need the
-   site's CA certificate, and you should read §8 before going further.
+   site's CA certificate, and you should read §8 before going further. An
+   intercepting proxy may also refuse the WebSocket upgrade; §4.7 covers that.
 
 You also need, on your side, a TLS certificate for the broker's hostname that
 the worker nodes will trust.
@@ -685,6 +687,61 @@ This needs `ADMINISTRATOR` authorization, because whoever can answer a
 password prompt from a host the broker logs into holds something as
 privileged as the broker's own credentials.
 
+### 4.7 When the proxy will not carry a WebSocket
+
+Some proxies read the HTTP they carry and get in the way of a WebSocket: a proxy
+that intercepts TLS and drops or refuses the upgrade, a content-scanning proxy
+that holds every response until it is complete, or a plain-HTTP proxy with no
+`CONNECT` at all. An ingress or CDN in front of your broker can do the same. The
+HTTPS carrier gets through all of them: it carries the tunnel in ordinary POST
+requests instead of one long-lived WebSocket.
+
+Nothing changes on the outside broker: the `CCB_CARRIER_LISTEN` endpoint of §4.1
+serves both carriers. On the inside broker, change the scheme:
+
+```condor
+CCB_OUTBOUND_NEXT_HOP = https://ccb.example.org/ccb/tunnel
+```
+
+Everything else in §4.2 applies unchanged: the proxy, the CA file, the token.
+
+**A proxy with no `CONNECT`.** Use `http://`. The proxy then reads every request,
+so the carrier refuses to send it a token: set `CCB_CARRIER_AUTH = none` on both
+brokers (§8 says what that changes). CEDAR still encrypts end to end.
+
+```condor
+CCB_OUTBOUND_NEXT_HOP = http://ccb.example.org/ccb/tunnel
+CCB_CARRIER_AUTH = none
+```
+
+The outside broker needs a plaintext listener for this, `CCB_CARRIER_LISTEN =
+ws://0.0.0.0:80/ccb/tunnel`, on a port the proxy will forward to.
+
+**Falling back automatically.** Rather than choosing per site, you can keep
+`wss://` and let the broker switch when the upgrade fails:
+
+```condor
+CCB_OUTBOUND_NEXT_HOP = wss://ccb.example.org/ccb/tunnel
+CCB_CARRIER_FALLBACK = https
+```
+
+It falls back only when something in the path refused or cut the upgrade, never
+when your broker itself refused (a rejected token, say), and it logs the switch
+with the reason. After an hour the next reconnect tries the WebSocket again. It
+is off by default; `-carrier-check` (§6) tells you whether it would help.
+
+**What it costs.** A quiet tunnel makes one request every 25 seconds, plus one
+per keepalive. Through a proxy that buffers responses, the carrier notices and
+switches to one round trip per burst of data. Data from the node travels one
+request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`). While jobs run the node holds two
+connections to the proxy rather than one (one, if the path speaks HTTP/2).
+
+If a load balancer in front of your broker cuts requests sooner than 25 seconds,
+the carrier notices and holds for less; `CCB_CARRIER_POLL_HOLD` sets the hold
+outright. A load balancer in front of more than one broker must send every
+request for a tunnel to the same broker: route on the path, which ends in the
+tunnel's session ID.
+
 ---
 
 ## 5. A proxy that requires authentication
@@ -741,6 +798,24 @@ carrier wss://ccb.example.org/ccb/tunnel (via http://squid.site.example:3128)
 
 Each stage answers a different question, which is the point — a single "could
 not connect" tells you nothing about which of five things is wrong.
+
+With an `https://` next hop (§4.7), `session` and `streaming` replace
+`websocket-upgrade`. `session` fails on a rejected token, or when something
+other than your broker answered; `streaming` reports a proxy that buffers
+responses as a warning, since the carrier works through one. With a `wss://`
+next hop the check runs those two stages as well, so you can see whether
+`CCB_CARRIER_FALLBACK = https` would help:
+
+```
+carrier wss://ccb.example.org/ccb/tunnel (via http://squid.site.example:3128)
+  ok   tcp-reachable      connected to squid.site.example:3128 (4ms)
+  ok   proxy-connect      proxy tunneled to ccb.example.org:443 (31ms)
+  ok   tls                TLS 1.3, subject "ccb.example.org", issuer "Site Proxy CA", expires 2027-01-04T00:00:00Z
+  FAIL websocket-upgrade  wscarrier: dial ...: expected handshake response status code 101 but got 403
+       ... something other than the broker answered the WebSocket upgrade ...; the HTTPS carrier works on this path: set CCB_CARRIER_FALLBACK = https, or use an https:// next hop
+  ok   session            session opened and the token accepted (52ms)
+  ok   streaming          responses stream through the path (first byte after 40ms)
+```
 
 ```mermaid
 flowchart TD
@@ -917,7 +992,7 @@ Set it to your pool and nothing more.
 
 | Knob | Meaning |
 |---|---|
-| `CCB_CARRIER_LISTEN` | `wss://0.0.0.0:443/ccb/tunnel` — where tunnels arrive |
+| `CCB_CARRIER_LISTEN` | `wss://0.0.0.0:443/ccb/tunnel` — where tunnels arrive, over a WebSocket or HTTPS requests (§4.7). `https://` is accepted as the same thing |
 | `CCB_CARRIER_TLS_CERT` / `CCB_CARRIER_TLS_KEY` | the certificate for that endpoint |
 | `CCB_OUTBOUND_PROXY` | enable relaying tunneled nodes' outbound connections |
 | `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach — deny by default |
@@ -943,7 +1018,9 @@ Set it to your pool and nothing more.
 
 | Knob | Meaning |
 |---|---|
-| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one |
+| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. `https://…` carries the tunnel in HTTPS requests instead (§4.7). Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one |
+| `CCB_CARRIER_FALLBACK` | `https` to fall back from a `wss://` next hop to the HTTPS carrier when the upgrade fails in the path; `none` (default) not to (§4.7) |
+| `CCB_CARRIER_POLL_HOLD` | seconds the outside broker holds an `https://` carrier's poll with nothing to send (25) |
 | `CCB_CARRIER_COMMAND_ENV` | `NAME=VALUE` entries added to a `cmd:` carrier's environment — in practice `HOME`, so `ssh` finds the broker account's keys and `known_hosts` |
 | `CCB_CARRIER_COMMAND_DIR` | working directory for that command; unset means the broker's own |
 | `CCB_CARRIER_COMMAND_GRACE` | seconds a closing carrier gives the command after `SIGTERM` before `SIGKILL` (2) |
