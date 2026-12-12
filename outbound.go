@@ -239,6 +239,7 @@ func (t *multiHopTransport) connect(ctx context.Context, target string, ttl int)
 	// is decided, so a losing attempt stops rather than finishing a relay
 	// for nobody. The channel holds every result, so no attempt blocks.
 	actx, cancelAttempts := context.WithCancel(ctx)
+	defer cancelAttempts()
 	results := make(chan hopResult, len(hops))
 	running := make([]bool, len(hops))
 	next, pending := 0, 0

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -21,6 +22,32 @@ func serveTestBroker(t *testing.T, ln net.Listener, srv *ccbserver.Server) {
 	t.Cleanup(func() { cancel(); <-done })
 }
 
+// carrierDir is a directory for an fs: carrier. It is removed once nothing
+// writes to it any more: the brokers close their carriers in the background
+// after Serve returns.
+func carrierDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "htc-ccb-readiness")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			err := os.RemoveAll(d)
+			if err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("removing %s: %v", d, err)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	return d
+}
+
 // The daemon reports ready once the tunnel is, without waiting for the check
 // of a carrier that is dead while another carries the registration.
 func TestReadinessDoesNotWaitOnCarrierChecks(t *testing.T) {
@@ -28,7 +55,7 @@ func TestReadinessDoesNotWaitOnCarrierChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dead, live := t.TempDir(), t.TempDir()
+	dead, live := carrierDir(t), carrierDir(t)
 
 	outLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

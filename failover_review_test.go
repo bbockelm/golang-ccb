@@ -69,7 +69,8 @@ func TestMultiHopHungHopIsOvertaken(t *testing.T) {
 		{broker: "b", t: okHop(conn)},
 	}, allUp, 20*time.Millisecond, time.Hour, 0)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// No deadline: only connect itself may cancel the hung attempt.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	got, err := m.connect(ctx, "<t>", 8)
 	if err != nil {
