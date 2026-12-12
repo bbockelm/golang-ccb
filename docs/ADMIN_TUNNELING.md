@@ -184,6 +184,32 @@ CCB_TUNNEL_READY_FILE = $(LOCAL_DIR)/ccb_tunnel_ready
 The inside broker forwards every outbound connection to its next hop. The
 outside broker's `CCB_OUTBOUND_TARGET_ALLOWLIST` decides where it may go.
 
+#### Several outside brokers
+
+`CCB_OUTBOUND_NEXT_HOP` takes a list, separated by commas or whitespace:
+
+```condor
+CCB_OUTBOUND_NEXT_HOP = wss://ccb1.example.org/ccb/tunnel, wss://ccb2.example.org/ccb/tunnel
+```
+
+The inside broker keeps a tunnel to every entry at once, each with its own
+carrier, registration and reconnect. Entries may mix carriers and plain
+`host:port` brokers. A `cmd:` entry takes the rest of the value, so it must come
+last; an `fs:` path in a list cannot contain a comma or whitespace.
+
+- **Inbound.** A daemon that registers receives one contact per outside broker
+  and advertises all of them. HTCondor clients try the contacts in random order
+  and move to the next when one fails, so the daemon stays reachable while any
+  one tunnel is up.
+- **Issued contacts.** A daemon keeps its contacts while an outside broker is
+  down. That contact works again once the tunnel returns; the daemon does not
+  re-register. A daemon that registers while an outside broker's tunnel has not
+  yet come up gets no contact through that broker until it next registers.
+- **Startup.** The broker reports itself ready, and registers daemons, once
+  every outside broker has accepted it, or 10 seconds after the first one did.
+- **Outbound.** A connection goes through the first outside broker in the list
+  whose tunnel is up, and through the next one if that fails.
+
 The credential is found the way a glidein already carries one: `BEARER_TOKEN`,
 `BEARER_TOKEN_FILE`, `$XDG_RUNTIME_DIR/bt_u<uid>`, `/tmp/bt_u<uid>`, then an
 HTCondor IDTOKEN from the token directory. Set `CCB_CARRIER_TOKEN` only to
@@ -382,8 +408,8 @@ Two properties worth knowing:
   reboots, the outside broker reconnects on its own schedule
   (`CCB_CARRIER_RETRY_INITIAL`, `CCB_CARRIER_RETRY_MAX`). There is nothing to
   restart by hand.
-- **The login-host broker exits when the pipe closes.** It has one carrier and
-  cannot obtain another, so when its parent `ssh` goes away it shuts down
+- **The login-host broker exits when the pipe closes.** It cannot obtain
+  another `stdio:` carrier, so when its parent `ssh` goes away it shuts down
   rather than lingering as an unreachable process holding a port. A reconnect
   starts a fresh one.
 
@@ -943,7 +969,7 @@ Set it to your pool and nothing more.
 
 | Knob | Meaning |
 |---|---|
-| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one |
+| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one. A list keeps a tunnel to each (§4.2) |
 | `CCB_CARRIER_COMMAND_ENV` | `NAME=VALUE` entries added to a `cmd:` carrier's environment — in practice `HOME`, so `ssh` finds the broker account's keys and `known_hosts` |
 | `CCB_CARRIER_COMMAND_DIR` | working directory for that command; unset means the broker's own |
 | `CCB_CARRIER_COMMAND_GRACE` | seconds a closing carrier gives the command after `SIGTERM` before `SIGKILL` (2) |
@@ -954,7 +980,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_KEEPALIVE` | seconds between keepalives on an idle carrier (20). At most a third of the shortest idle timeout on the path |
 | `CCB_CARRIER_READY_TIMEOUT` | seconds to wait for the tunnel before reporting ready (120) |
-| `CCB_TUNNEL_READY_FILE` | written once registered; a barrier for wrappers outside the master |
+| `CCB_TUNNEL_READY_FILE` | written once registered; a barrier for wrappers outside the master. Holds the tunnel contacts, space-separated, and is rewritten when one changes |
 | `CCB_OUTBOUND_PROXY` | enable relaying the local daemons' outbound connections |
 | `CCB_LISTEN` | the config spelling of `-listen`. Needed in a *staged* broker's configuration, which is the only channel to a process on a host you do not install on, and where the default `:9618` usually collides (§4.6) |
 | `CCB_PUBLIC` | the config spelling of `-public` |
