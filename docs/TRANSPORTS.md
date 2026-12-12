@@ -395,20 +395,38 @@ every request safe to repeat.
 - Each direction has a window, 8 MiB, and `Write` blocks while it is full. Each
   `ACK` and `POLL` carries the receiver's limit (bytes consumed plus window); data
   past it is not sent. The window bounds the retransmit buffer on both sides.
-- Transient failures are retried with backoff for 60 s before the pipe fails. A
-  refusal from the broker (`4xx` with `X-HTC-CCB`) fails it at once.
+- Transient failures are retried with backoff for 60 s before the pipe fails;
+  any frame that arrives from the broker counts as progress, even in a response
+  that is later cut off. A refusal from the broker (`4xx` with `X-HTC-CCB`), or
+  an `ERROR` frame, fails it at once. The broker sends one in a held poll when it
+  ends the session, including when its listener closes.
+- `Close` still delivers buffered data and a `FIN`, for up to 5 s. The client
+  keeps polling meanwhile, which is how it hears the broker's window open.
+  Closing either end discards its unread data and opens its window, so the other
+  end's remaining data and `FIN` are not held back; the session and its slot end
+  once both `FIN`s have gone, or once the client has acknowledged everything
+  before the broker's `FIN`.
 
 **Streaming and buffered modes.** A streamed poll response is written and flushed
-frame by frame, and ends after H or 4 MiB of data. It begins with a `HEARTBEAT`.
-If that first byte arrives only as the response ends, and the response took more
-than a second, the path buffers. The client then polls in buffered mode: the
-broker ends a response as soon as it has anything to send, so latency is one
-round trip per burst. The client tries streaming again every 10 minutes.
+frame by frame, and ends at H, even while data is flowing, or after 4 MiB of
+data. It begins with a `HEARTBEAT`. If that first byte arrives promptly (within a
+second) the path streams. If it arrives only as the response ends, and the
+response took more than a second, the path buffers, and the client polls in
+buffered mode: the broker ends a response as soon as it has anything to send, so
+latency is one round trip per burst.
+
+Until a response has shown that the path streams, polls are held for 2 s at most
+rather than H. On a path that buffers, every downstream byte waits for the poll
+it rides in to end, and a yamux keepalive answer that waited a full H would
+outlive its ping (whose wait is at most 10 s). The client tries streaming again
+every 10 minutes, starting again with the short hold.
 
 **Hold time.** H is 25 s by default (`CCB_CARRIER_POLL_HOLD`), below the 30–60 s
 idle timeouts of common load balancers. If held polls fail at a consistent elapsed
-time, the client lowers H to 80% of it. A quiet tunnel costs one request per H,
-plus one sender request per yamux keepalive.
+time, the client lowers H to 80% of it, and tries the configured H again after
+10 minutes. Each write of a response must complete within 30 s, so a client
+that stops reading does not hold its session. A quiet tunnel costs one request
+per H, plus one sender request per yamux keepalive.
 
 **Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
 session ID stands for it. A session reaches `Accept` with its first request after
@@ -426,10 +444,13 @@ trip.
 **Fallback.** With `CCB_CARRIER_FALLBACK = https`, a `wss://` next hop whose
 upgrade fails in the path retries the same URL as an HTTPS carrier, and logs the
 switch with its reason. "In the path" means a non-`101` answer without
-`X-HTC-CCB`, or a connection reset once the upgrade was sent. A refusal from the
-broker itself does not fall back. The switch lasts for the life of the process;
-after an hour, the next redial tries the WebSocket again. Off by default: the
-health check reports when it would help.
+`X-HTC-CCB`; a `426` from the broker, which it sends only when the upgrade
+arrived without its `Upgrade` headers (an ingress or proxy removed them); or a
+connection reset once the upgrade was sent. Any other refusal from the broker
+does not fall back. After the switch, redials use the HTTPS carrier for an
+hour; the first redial after that tries the WebSocket again. A working pipe is
+never torn down to do so. Off by default: the health check, which applies the
+same test, reports when it would help.
 
 ---
 

@@ -725,9 +725,10 @@ CCB_OUTBOUND_NEXT_HOP = wss://ccb.example.org/ccb/tunnel
 CCB_CARRIER_FALLBACK = https
 ```
 
-It falls back only when something in the path refused or cut the upgrade, never
-when your broker itself refused (a rejected token, say), and it logs the switch
-with the reason. After an hour the next reconnect tries the WebSocket again. It
+It falls back only when something in the path refused, cut or stripped the
+upgrade, never when your broker itself refused (a rejected token, say), and it
+logs the switch with the reason. After an hour the next reconnect tries the
+WebSocket again. It
 is off by default; `-carrier-check` (§6) tells you whether it would help.
 
 **What it costs.** A quiet tunnel makes one request every 25 seconds, plus one
@@ -737,8 +738,8 @@ request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`). Whil
 connections to the proxy rather than one (one, if the path speaks HTTP/2).
 
 If a load balancer in front of your broker cuts requests sooner than 25 seconds,
-the carrier notices and holds for less; `CCB_CARRIER_POLL_HOLD` sets the hold
-outright. A load balancer in front of more than one broker must send every
+the carrier notices and holds for less, trying the full hold again every ten
+minutes; `CCB_CARRIER_POLL_HOLD` sets the hold outright. A load balancer in front of more than one broker must send every
 request for a tunnel to the same broker: route on the path, which ends in the
 tunnel's session ID.
 
