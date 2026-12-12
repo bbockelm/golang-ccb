@@ -220,7 +220,12 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 			Deliver: l.deliver,
 			Done:    ctx.Done(),
 		})
-		mux.Handle(strings.TrimSuffix(path, "/")+"/", l.mounted)
+		// Everything below the path goes to the mounted handler. A path that
+		// already ends in "/" is itself that subtree pattern, and handle
+		// routes its POSTs.
+		if sub := strings.TrimSuffix(path, "/") + "/"; sub != path {
+			mux.Handle(sub, l.mounted)
+		}
 	}
 	l.srv = &http.Server{
 		Handler:           mux,
@@ -472,6 +477,12 @@ func FailedInPath(err error) bool {
 	var de *DialError
 	if !errors.As(err, &de) {
 		return false
+	}
+	if de.StatusCode == http.StatusUpgradeRequired {
+		// The listener answers 426 only to a request that reached it without
+		// its Upgrade headers, which every client sends: something in the path
+		// removed them, though the broker is who answered.
+		return true
 	}
 	if de.StatusCode != 0 {
 		return de.StatusCode != http.StatusSwitchingProtocols && !de.FromBroker

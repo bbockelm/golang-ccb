@@ -132,6 +132,8 @@ func Probe(ctx context.Context, cfg DialConfig) ProbeResult {
 		st.Err = err
 		if strings.Contains(err.Error(), "unauthorized") {
 			st.Advice = "the far broker rejected the bearer token; check CCB_CARRIER_TOKEN (or token discovery) and that the broker trusts its issuer"
+		} else if de := (*DialError)(nil); errors.As(err, &de) && de.StatusCode == http.StatusUpgradeRequired {
+			st.Advice = "the broker answered, but the upgrade reached it without its Upgrade headers: something between this node and the broker (an ingress or proxy that does not support WebSocket) removed them; the HTTPS carrier (an https:// next hop, or CCB_CARRIER_FALLBACK = https) does not need them"
 		} else if FailedInPath(err) {
 			st.Advice = "TCP, CONNECT and TLS all succeeded, but something other than the broker answered the WebSocket upgrade -- typically a TLS-intercepting proxy or an ingress that does not pass Upgrade; the HTTPS carrier (an https:// next hop, or CCB_CARRIER_FALLBACK = https) does not need it"
 		} else {
