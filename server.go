@@ -860,6 +860,13 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 			reused = true
 		}
 	}
+	// A target reconnecting while its previous connection is still open
+	// replaces it, as in HTCondor's CCB: the previous connection is closed
+	// below, and its handler leaves the new registration in place.
+	var replaced *target
+	if reused {
+		replaced = s.targets[t.id]
+	}
 	if !reused {
 		cookie, err := ccb.GenerateConnectID()
 		if err != nil {
@@ -881,6 +888,11 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	s.reconnects[t.id] = rec
 	s.mu.Unlock()
 
+	if replaced != nil {
+		s.log.Info("closing a target's previous connection: it reconnected", "ccbid", t.id, "name", replaced.name)
+		_ = replaced.conn.Close()
+	}
+
 	if s.cfg.ReconnectStore != nil {
 		s.cfg.ReconnectStore.Put(*rec)
 	}
@@ -901,7 +913,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	rr.CCBID, rr.Reconnect, rr.Carrier = t.id, reused, t.carrierID != 0
 	rt.assigned(contact, refused)
 	if err := t.write(ctx, reply); err != nil {
-		s.removeTarget(t.id)
+		s.removeTarget(t)
 		return fmt.Errorf("register: reply: %w", err)
 	}
 	rt.end(TraceOK)
@@ -915,8 +927,11 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 
 	// Service the persistent socket until it drops.
 	s.serveTarget(ctx, t)
-	s.removeTarget(t.id)
-	s.log.Info("target deregistered", "ccbid", contact, "name", name)
+	if s.removeTarget(t) {
+		s.log.Info("target deregistered", "ccbid", contact, "name", name)
+	} else {
+		s.log.Info("target's previous connection closed", "ccbid", contact, "name", name)
+	}
 	return nil
 }
 
@@ -979,8 +994,15 @@ func (s *Server) deliverResult(ad *classad.ClassAd) {
 	}
 }
 
-func (s *Server) removeTarget(id uint64) {
+// removeTarget removes t's registration, unless a reconnect has replaced t
+// with a newer connection, and reports whether it did.
+func (s *Server) removeTarget(t *target) bool {
+	id := t.id
 	s.mu.Lock()
+	if s.targets[id] != t {
+		s.mu.Unlock()
+		return false
+	}
 	delete(s.targets, id)
 	// Keep the reconnect record (so the target can reclaim its CCBID), but
 	// stamp it so the sweep TTL counts from disconnect.
@@ -995,6 +1017,7 @@ func (s *Server) removeTarget(id uint64) {
 	if rec != nil && s.cfg.ReconnectStore != nil {
 		s.cfg.ReconnectStore.Put(*rec)
 	}
+	return true
 }
 
 // SweepReconnects removes reconnect records for targets that are not currently
