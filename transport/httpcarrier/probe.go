@@ -153,6 +153,8 @@ func sessionAdvice(err error) string {
 	var se *StatusError
 	if errors.As(err, &se) {
 		switch {
+		case se.Redirect():
+			return fmt.Sprintf("the request was redirected to %q, and the carrier does not follow redirects: if the broker moved, set the next hop to its new URL; if something in the path redirects every request (a captive portal or a proxy login page), the site must let this destination through", se.Location)
 		case se.FromBroker && se.StatusCode == http.StatusUnauthorized:
 			return "the broker rejected the bearer token; check CCB_CARRIER_TOKEN (or token discovery) and that the broker trusts its issuer"
 		case se.FromBroker && se.StatusCode == http.StatusServiceUnavailable:

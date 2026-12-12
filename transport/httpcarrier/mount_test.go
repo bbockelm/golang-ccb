@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,5 +131,36 @@ func TestListenPathWithTrailingSlash(t *testing.T) {
 			}
 			go func() { _ = ws.Close() }()
 		})
+	}
+}
+
+// Redirects are not followed: a carrier URL that answers with one is refused,
+// with the redirect named, and nothing reaches where it points.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	ts := startServer(t, serverOpts{})
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, ts.url, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+	u := redirector.URL + wscarrier.DefaultPath
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := Dial(ctx, DialConfig{URL: u, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+	var se *StatusError
+	if !errors.As(err, &se) || !se.Redirect() || se.FromBroker || se.Location != ts.url {
+		t.Fatalf("Dial through a redirect: %v, want a redirect to %s reported as not followed", err, ts.url)
+	}
+	if !strings.Contains(err.Error(), "does not follow") {
+		t.Errorf("the error does not say the redirect was not followed: %v", err)
+	}
+	if ts.srv.Sessions() != 0 || ts.held.Load() != 0 {
+		t.Fatal("the redirect was followed: a session opened where it pointed")
+	}
+
+	res := Probe(ctx, DialConfig{URL: u, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+	t.Log("\n" + res.String())
+	if st := stage(t, res, StageSession); st.Err == nil || !strings.Contains(st.Advice, "redirect") {
+		t.Fatalf("the health check's session stage: %+v; want a failure whose advice names the redirect", st)
 	}
 }

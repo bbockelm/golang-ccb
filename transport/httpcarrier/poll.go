@@ -105,6 +105,7 @@ type StatusError struct {
 	StatusCode int
 	FromBroker bool
 	Reason     string // the broker's ERROR frame, when it sent one
+	Location   string // where a redirect pointed; redirects are not followed
 }
 
 func (e *StatusError) Error() string {
@@ -119,8 +120,14 @@ func (e *StatusError) Error() string {
 	if e.Reason != "" {
 		msg += ": " + e.Reason
 	}
+	if e.Redirect() {
+		msg += fmt.Sprintf(": a redirect to %q, which the carrier does not follow", e.Location)
+	}
 	return msg
 }
+
+// Redirect reports whether the answer was a redirect.
+func (e *StatusError) Redirect() bool { return e.StatusCode >= 300 && e.StatusCode < 400 }
 
 // final reports whether retrying cannot help: the broker itself refused.
 func (e *StatusError) final() bool {
@@ -201,7 +208,7 @@ func resolveDial(cfg DialConfig) DialConfig {
 // lets the poll and the sender share one connection.
 func httpClient(cfg DialConfig) (*http.Client, *http.Transport) {
 	if cfg.Transport != nil {
-		return &http.Client{Transport: cfg.Transport}, nil
+		return &http.Client{Transport: cfg.Transport, CheckRedirect: noRedirects}, nil
 	}
 	tr := &http.Transport{
 		Proxy: cfg.proxyFunc(),
@@ -214,8 +221,12 @@ func httpClient(cfg DialConfig) (*http.Client, *http.Transport) {
 		TLSHandshakeTimeout: 30 * time.Second,
 		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	}
-	return &http.Client{Transport: tr}, tr
+	return &http.Client{Transport: tr, CheckRedirect: noRedirects}, tr
 }
+
+// noRedirects makes the client return a redirect as the answer rather than
+// follow it: redirects are not followed, and statusError reports one.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 	if cfg.URL == "" {
@@ -322,7 +333,7 @@ func statusError(u string, resp *http.Response, body []byte) error {
 	if resp.StatusCode == http.StatusOK && fromBroker {
 		return nil
 	}
-	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker}
+	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker, Location: resp.Header.Get("Location")}
 	if fromBroker {
 		if frames, err := decodeAll(body); err == nil {
 			for _, f := range frames {
