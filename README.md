@@ -222,6 +222,15 @@ A CCB-routed address carries a `ccbid=` parameter:
 If `ccbid=` is missing, the daemon did not register — look at *its* log, not
 the broker's.
 
+**The broker's own ad.** The broker advertises itself to the collector, with
+its statistics:
+
+```sh
+condor_status -subsystem CCB -af Name CCBEndpointsConnected RecentCCBRequestsFailed
+```
+
+See [docs/MONITORING.md](docs/MONITORING.md) for what the ad carries.
+
 **End to end.** Run a job on a private execute node. `condor_q` reaching
 completion is the whole proof; the shadow could not have reached the starter
 any other way.
@@ -246,6 +255,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 | `CCB_ARGS` | — | `-listen <addr>` and `-public <host:port>` (see below) |
 | `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs |
 | `ENABLE_CCB_SERVER` | `True` | set `False` on the collector so the pool has one broker |
+| `CCB_ADVERTISE` | `true`; `false` on an inside broker | send the broker's ad to the collector ([docs/MONITORING.md](docs/MONITORING.md)) |
 
 | Flag | Meaning |
 |---|---|
@@ -348,6 +358,8 @@ carrier wss://ccb.example.org/ccb/tunnel (via http://squid.site.example:3128)
 - [docs/ADMIN_TUNNELING.md](docs/ADMIN_TUNNELING.md) — running an execution
   point behind a site HTTP proxy, or over `ssh` to a bastion, end to end. For
   administrators.
+- [docs/MONITORING.md](docs/MONITORING.md) — the broker's collector ad and
+  its statistics. For administrators.
 - [docs/TRANSPORTS.md](docs/TRANSPORTS.md) — how the carriers work, including
   the filesystem carrier for sites with no network path at all, and why the
   command carrier runs the system `ssh` rather than speaking SSH itself.
