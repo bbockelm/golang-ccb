@@ -3,6 +3,7 @@ package httpcarrier
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -90,6 +91,7 @@ func (s *Server) Sessions() int {
 // session is one client's pipe and its bookkeeping.
 type session struct {
 	id     string
+	key    string // hex; every request after the SYN must carry it
 	p      *pipe
 	source string
 	srv    *Server
@@ -224,7 +226,9 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var id [sessionIDLen]byte
+	var key [sessionKeyLen]byte
 	_, _ = rand.Read(id[:])
+	_, _ = rand.Read(key[:])
 	sess := &session{
 		source:   source,
 		srv:      s,
@@ -241,8 +245,9 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.p = newPipe(s.window, peerWindow, local, remoteAddr(r))
 	sess.p.onClose = sess.closedLocally
-	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id}
+	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: key}
 	sess.id = answer.sessionID()
+	sess.key = answer.sessionKey()
 
 	s.mu.Lock()
 	s.sessions[sess.id] = sess
@@ -270,7 +275,9 @@ func (s *Server) lookup(id string) *session {
 
 func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
 	sess := s.lookup(id)
-	if sess == nil {
+	// A request without the session's key is answered exactly as one for a
+	// session that does not exist, and touches nothing.
+	if sess == nil || subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) != 1 {
 		refuse(w, http.StatusNotFound, "unknown or expired session")
 		return
 	}

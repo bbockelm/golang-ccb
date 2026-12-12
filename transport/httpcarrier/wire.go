@@ -15,10 +15,10 @@
 // poll. Each direction has a window, which bounds what either side buffers for
 // retransmission.
 //
-// Bodies are sequences of transport/frame frames. All control data travels in
-// frames, not in headers or query strings, so an intermediary that rewrites
-// headers cannot break the protocol. The session ID is in the path,
-// <base>/<id>.
+// Bodies are sequences of transport/frame frames, and control data travels in
+// them rather than in query strings. The session ID is in the path,
+// <base>/<id>; each session also has a key, sent with every request after the
+// SYN in KeyHeader.
 //
 // The server side is a handler mounted on the WebSocket carrier's listener
 // (wscarrier.ListenConfig.Mount), so both carriers share one port, one session
@@ -93,24 +93,35 @@ const pollBuffered uint8 = 1 // end the response as soon as there is anything to
 // sessionIDLen is the session ID's length in bytes: 128 random bits.
 const sessionIDLen = 16
 
+// sessionKeyLen is the session key's length in bytes: 256 random bits. The
+// SYN's answer carries it, and every later request of the session sends it in
+// KeyHeader. It is separate from the ID, which is in the path for routing.
+const sessionKeyLen = 32
+
+// KeyHeader carries a session's key, hex-encoded, on each request after the
+// SYN.
+const KeyHeader = "X-HTC-CCB-Key"
+
 // synParams is a SYN frame's payload. The client sends its window; the server
 // answers with its own, the largest request body it accepts, and the new
-// session's ID.
+// session's ID and key.
 type synParams struct {
 	version uint16
 	window  uint64
 	maxBody uint32
 	session [sessionIDLen]byte
+	key     [sessionKeyLen]byte
 }
 
-const synLen = 2 + 8 + 4 + sessionIDLen
+const synLen = 2 + 8 + 4 + sessionIDLen + sessionKeyLen
 
 func (p synParams) encode() []byte {
 	b := make([]byte, synLen)
 	binary.BigEndian.PutUint16(b[0:2], p.version)
 	binary.BigEndian.PutUint64(b[2:10], p.window)
 	binary.BigEndian.PutUint32(b[10:14], p.maxBody)
-	copy(b[14:], p.session[:])
+	copy(b[14:14+sessionIDLen], p.session[:])
+	copy(b[14+sessionIDLen:], p.key[:])
 	return b
 }
 
@@ -122,11 +133,14 @@ func decodeSyn(b []byte) (synParams, error) {
 	p.version = binary.BigEndian.Uint16(b[0:2])
 	p.window = binary.BigEndian.Uint64(b[2:10])
 	p.maxBody = binary.BigEndian.Uint32(b[10:14])
-	copy(p.session[:], b[14:synLen])
+	copy(p.session[:], b[14:14+sessionIDLen])
+	copy(p.key[:], b[14+sessionIDLen:synLen])
 	return p, nil
 }
 
 func (p synParams) sessionID() string { return hex.EncodeToString(p.session[:]) }
+
+func (p synParams) sessionKey() string { return hex.EncodeToString(p.key[:]) }
 
 // ackParams is an ACK frame's payload, describing the sender's receive side:
 // recvd is the cumulative bytes it has received, and limit the offset it will

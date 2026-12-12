@@ -152,6 +152,7 @@ type client struct {
 	hc      *http.Client
 	ownTr   *http.Transport // closed with the session when Dial built it
 	sessURL string
+	sessKey string // sent with every request; see KeyHeader
 	maxBody int
 	log     *slog.Logger
 
@@ -257,6 +258,7 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 		hc:      hc,
 		ownTr:   tr,
 		sessURL: sessURL,
+		sessKey: syn.sessionKey(),
 		maxBody: int(syn.maxBody),
 		log:     cfg.Logger.With("carrier", cfg.URL),
 	}
@@ -287,7 +289,7 @@ func openSession(ctx context.Context, cfg DialConfig, hc *http.Client) (synParam
 	syn := (&frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: uint64(resolveDial(cfg).Window)}.encode()}).AppendTo(nil)
 	hctx, cancel := context.WithTimeout(ctx, cfg.HandshakeTimeout)
 	defer cancel()
-	req, err := newRequest(hctx, cfg.URL, syn)
+	req, err := newRequest(hctx, cfg.URL, "", syn)
 	if err != nil {
 		return synParams{}, err
 	}
@@ -318,10 +320,15 @@ func openSession(ctx context.Context, cfg DialConfig, hc *http.Client) (synParam
 	return synParams{}, fmt.Errorf("httpcarrier: the session answer from %s carried no SYN", cfg.URL)
 }
 
-func newRequest(ctx context.Context, u string, body []byte) (*http.Request, error) {
+// newRequest builds a carrier POST. key is the session's key, sent with every
+// request after the SYN; "" for the SYN itself.
+func newRequest(ctx context.Context, u, key string, body []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("httpcarrier: %w", err)
+	}
+	if key != "" {
+		req.Header.Set(KeyHeader, key)
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Cache-Control", "no-store")
@@ -485,7 +492,7 @@ func (c *client) poll() (time.Time, error) {
 	idle := hold + 30*time.Second
 	timer := time.AfterFunc(idle, cancel)
 	defer timer.Stop()
-	req, err := newRequest(ctx, c.sessURL, body)
+	req, err := newRequest(ctx, c.sessURL, c.sessKey, body)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -655,7 +662,7 @@ func (c *client) sendLoop() {
 func (c *client) send(body []byte) error {
 	ctx, cancel := context.WithTimeout(c.ctx, 60*time.Second)
 	defer cancel()
-	req, err := newRequest(ctx, c.sessURL, body)
+	req, err := newRequest(ctx, c.sessURL, c.sessKey, body)
 	if err != nil {
 		return err
 	}

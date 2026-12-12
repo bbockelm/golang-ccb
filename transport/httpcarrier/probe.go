@@ -76,18 +76,18 @@ func ProbeSession(ctx context.Context, cfg DialConfig) []wscarrier.StageResult {
 		st.Detail += " and the token accepted"
 	}
 	sessURL := strings.TrimSuffix(cfg.URL, "/") + "/" + syn.sessionID()
-	defer endProbeSession(hc, sessURL)
+	defer endProbeSession(hc, sessURL, syn.sessionKey())
 
-	return []wscarrier.StageResult{st, probeStreaming(ctx, cfg, hc, sessURL)}
+	return []wscarrier.StageResult{st, probeStreaming(ctx, cfg, hc, sessURL, syn.sessionKey())}
 }
 
-func probeStreaming(ctx context.Context, cfg DialConfig, hc *http.Client, sessURL string) wscarrier.StageResult {
+func probeStreaming(ctx context.Context, cfg DialConfig, hc *http.Client, sessURL, key string) wscarrier.StageResult {
 	st := wscarrier.StageResult{Stage: StageStreaming}
 	body := pollParams{hold: probeHold, ack: ackParams{limit: uint64(cfg.Window)}}.frame(false).AppendTo(nil)
 	pctx, cancel := context.WithTimeout(ctx, probeHold+30*time.Second)
 	defer cancel()
 	start := time.Now()
-	req, err := newRequest(pctx, sessURL, body)
+	req, err := newRequest(pctx, sessURL, key, body)
 	if err != nil {
 		st.Err = err
 		return st
@@ -136,10 +136,10 @@ func probeStreaming(ctx context.Context, cfg DialConfig, hc *http.Client, sessUR
 }
 
 // endProbeSession sends a FIN so the broker ends the session at once.
-func endProbeSession(hc *http.Client, sessURL string) {
+func endProbeSession(hc *http.Client, sessURL, key string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := newRequest(ctx, sessURL, (&frame.Frame{Type: frame.FIN}).AppendTo(nil))
+	req, err := newRequest(ctx, sessURL, key, (&frame.Frame{Type: frame.FIN}).AppendTo(nil))
 	if err != nil {
 		return
 	}

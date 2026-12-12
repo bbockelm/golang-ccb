@@ -44,21 +44,27 @@ func newBubbleServer() *bubbleServer {
 	return b
 }
 
-func (b *bubbleServer) post(t *testing.T, path string, frames ...*frame.Frame) *httptest.ResponseRecorder {
+// bubbleSession names a session: its path, and the key its requests carry.
+type bubbleSession struct{ path, key string }
+
+func (b *bubbleServer) post(t *testing.T, to bubbleSession, frames ...*frame.Frame) *httptest.ResponseRecorder {
 	t.Helper()
 	var body []byte
 	for _, f := range frames {
 		body = f.AppendTo(body)
 	}
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, to.path, bytes.NewReader(body))
+	if to.key != "" {
+		req.Header.Set(KeyHeader, to.key)
+	}
 	rec := httptest.NewRecorder()
 	b.srv.ServeHTTP(rec, req)
 	return rec
 }
 
-func (b *bubbleServer) open(t *testing.T) string {
+func (b *bubbleServer) open(t *testing.T) bubbleSession {
 	t.Helper()
-	rec := b.post(t, wscarrier.DefaultPath, &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()})
+	rec := b.post(t, bubbleSession{path: wscarrier.DefaultPath}, &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()})
 	if rec.Code != http.StatusOK || rec.Header().Get(wscarrier.MarkerHeader) != "1" {
 		t.Fatalf("SYN answered %d, marker %q", rec.Code, rec.Header().Get(wscarrier.MarkerHeader))
 	}
@@ -70,7 +76,7 @@ func (b *bubbleServer) open(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return wscarrier.DefaultPath + "/" + syn.sessionID()
+	return bubbleSession{path: wscarrier.DefaultPath + "/" + syn.sessionID(), key: syn.sessionKey()}
 }
 
 func pollFrame(hold time.Duration) *frame.Frame {
@@ -83,10 +89,10 @@ func TestSessionExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		path := b.open(t)
+		sess := b.open(t)
 		const hold = 5 * time.Second
 		start := time.Now()
-		b.post(t, path, pollFrame(hold)) // held for the whole hold: nothing to send
+		b.post(t, sess, pollFrame(hold)) // held for the whole hold: nothing to send
 		if held := time.Since(start); held != hold {
 			t.Fatalf("an empty poll was held %s, want %s", held, hold)
 		}
@@ -105,7 +111,7 @@ func TestSessionExpiry(t *testing.T) {
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, errSessionExpired) {
 			t.Fatalf("Read on an expired session: %v", err)
 		}
-		if rec := b.post(t, path, pollFrame(hold)); rec.Code != http.StatusNotFound {
+		if rec := b.post(t, sess, pollFrame(hold)); rec.Code != http.StatusNotFound {
 			t.Fatalf("a poll on an expired session answered %d, want 404", rec.Code)
 		}
 	})
@@ -138,19 +144,19 @@ func TestNewPollEndsTheHeldOne(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		path := b.open(t)
+		sess := b.open(t)
 		const hold = 20 * time.Second
 		ended := make(chan time.Duration, 1)
 		start := time.Now()
 		go func() {
-			b.post(t, path, pollFrame(hold))
+			b.post(t, sess, pollFrame(hold))
 			ended <- time.Since(start)
 		}()
 		synctest.Wait() // the first poll is held
 
 		second := make(chan struct{})
 		go func() {
-			b.post(t, path, pollFrame(hold))
+			b.post(t, sess, pollFrame(hold))
 			close(second)
 		}()
 		synctest.Wait()
@@ -172,9 +178,9 @@ func TestHeldPollCarriesDataAsItArrives(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		path := b.open(t)
+		sess := b.open(t)
 		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() { done <- b.post(t, path, pollFrame(10*time.Second)) }()
+		go func() { done <- b.post(t, sess, pollFrame(10*time.Second)) }()
 		conn := <-b.conns
 		synctest.Wait()
 		if _, err := conn.Write([]byte("downstream")); err != nil {
@@ -198,5 +204,52 @@ func TestHeldPollCarriesDataAsItArrives(t *testing.T) {
 		if string(data) != "downstream" {
 			t.Fatalf("the held poll carried %q", data)
 		}
+	})
+}
+
+// Each session has a key, sent with every request after the SYN. A request
+// with a wrong key, or none, is answered exactly as one for a session that
+// does not exist, and leaves the session as it was: its held poll keeps
+// holding, and its data is untouched.
+func TestEachSessionHasAKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		sess := b.open(t)
+		unknown := b.post(t, bubbleSession{path: wscarrier.DefaultPath + "/00000000000000000000000000000000", key: sess.key}, pollFrame(time.Second))
+
+		held := make(chan struct{})
+		go func() {
+			b.post(t, sess, pollFrame(20*time.Second))
+			close(held)
+		}()
+		conn := <-b.conns
+		synctest.Wait()
+
+		wrong := []byte(sess.key)
+		wrong[0] ^= 1
+		for _, key := range []string{"", string(wrong), sess.key[:len(sess.key)-2]} {
+			rec := b.post(t, bubbleSession{path: sess.path, key: key},
+				&frame.Frame{Type: frame.DATA, Payload: []byte("not from the client")},
+				&frame.Frame{Type: frame.FIN, DataOff: 19},
+				pollFrame(time.Second))
+			if rec.Code != http.StatusNotFound || !bytes.Equal(rec.Body.Bytes(), unknown.Body.Bytes()) {
+				t.Fatalf("key %q: answered %d %q, want the unknown-session answer %d %q", key, rec.Code, rec.Body.Bytes(), unknown.Code, unknown.Body.Bytes())
+			}
+		}
+		synctest.Wait()
+		select {
+		case <-held:
+			t.Fatal("a request without the session's key ended its held poll")
+		default:
+		}
+		// The session's own data still arrives, and nothing else came first.
+		b.post(t, sess, ackParams{limit: DefaultWindow}.frame(), &frame.Frame{Type: frame.DATA, Payload: []byte("from the client")})
+		got := make([]byte, 64)
+		n, err := conn.Read(got)
+		if err != nil || string(got[:n]) != "from the client" {
+			t.Fatalf("the session read %q, %v", got[:n], err)
+		}
+		<-held
 	})
 }
