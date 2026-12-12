@@ -1,6 +1,7 @@
 package httpcarrier
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bbockelm/golang-ccb/internal/proxytest"
+	"github.com/bbockelm/golang-ccb/transport/frame"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
@@ -558,3 +560,64 @@ func stage(t *testing.T, res wscarrier.ProbeResult, name wscarrier.Stage) wscarr
 }
 
 var _ net.Conn = (*client)(nil)
+
+// rawFirstByte sends a POST to path on addr with headers only, declaring a body
+// of declared bytes and withholding all but prefix, and reports how long the
+// first line of the answer took (or wait if none came).
+func rawFirstByte(t *testing.T, addr, path string, hdr map[string]string, declared int, prefix []byte, wait time.Duration) (time.Duration, string) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	var b strings.Builder
+	fmt.Fprintf(&b, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n", path, addr, declared)
+	for k, v := range hdr {
+		fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+	}
+	b.WriteString("\r\n")
+	start := time.Now()
+	if _, err := io.WriteString(c, b.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(prefix); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(wait))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return wait, "(no answer)"
+	}
+	return time.Since(start), strings.TrimSpace(line)
+}
+
+// Without the key in the header, the broker reads only the leading KEY frame
+// before answering, for any session ID, so a live session and an unknown one
+// answer alike: both wait for that frame, and given a wrong one both answer
+// 404 without reading the rest of the body.
+func TestUnknownAndLiveSessionsAnswerAlike(t *testing.T) {
+	ts := startServer(t, serverOpts{})
+	c := dial(t, ts, DialConfig{Hold: time.Second})
+	_ = ts.accept(t)
+	cl := asClient(t, c)
+	live := cl.sessURL[strings.Index(cl.sessURL, wscarrier.DefaultPath):]
+	unknown := wscarrier.DefaultPath + "/" + strings.Repeat("ab", 16)
+	addr := ts.hs.Listener.Addr().String()
+	bad := map[string]string{KeyHeader: strings.Repeat("0", 64)}
+
+	// The body withheld entirely: neither answers.
+	dU, aU := rawFirstByte(t, addr, unknown, bad, 512<<10, nil, time.Second)
+	dL, aL := rawFirstByte(t, addr, live, bad, 512<<10, nil, time.Second)
+	if (dU < time.Second) != (dL < time.Second) {
+		t.Errorf("with the body withheld: unknown %q after %s, live %q after %s", aU, dU, aL, dL)
+	}
+	// A wrong KEY frame, and the rest withheld: both answer 404 at once.
+	wrongKey := (&frame.Frame{Type: frame.KEY, Payload: make([]byte, sessionKeyLen)}).AppendTo(nil)
+	for _, path := range []string{unknown, live} {
+		d, a := rawFirstByte(t, addr, path, nil, 512<<10, wrongKey, 5*time.Second)
+		if d >= 5*time.Second || !strings.Contains(a, "404") {
+			t.Errorf("%s with a wrong KEY frame and the rest withheld: %q after %s; want a 404 at once", path, a, d.Round(time.Millisecond))
+		}
+	}
+}

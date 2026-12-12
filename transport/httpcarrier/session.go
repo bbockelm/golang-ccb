@@ -336,21 +336,33 @@ func (s *Server) lookup(id string) *session {
 func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
 	sess := s.lookup(id)
 	unknown := func() { refuse(w, http.StatusNotFound, "unknown or expired session") }
-	if sess == nil {
-		unknown()
-		return
-	}
+	body := http.MaxBytesReader(w, r.Body, s.maxBody)
 	// The session's key comes in KeyHeader and, for a path that drops headers
-	// it does not know, in a KEY frame leading the body. A request with neither
-	// is answered exactly as one for a session that does not exist, and
-	// touches nothing.
-	headerOK := subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) == 1
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
-	if err != nil {
-		if !headerOK {
+	// it does not know, in a KEY frame leading the body. Without it in the
+	// header, the broker reads only that leading frame -- for any ID, known or
+	// not -- and answers as for a session that does not exist unless it
+	// carries the key. A request without the key touches nothing.
+	headerOK := sess != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) == 1
+	var lead []byte
+	if !headerOK {
+		lead = make([]byte, keyFrameLen)
+		if _, err := io.ReadFull(body, lead); err != nil {
 			unknown()
 			return
 		}
+		f, n, err := frame.Decode(lead)
+		if err != nil || n != keyFrameLen || f.Type != frame.KEY || sess == nil ||
+			subtle.ConstantTimeCompare(f.Payload, sess.keyRaw[:]) != 1 {
+			unknown()
+			return
+		}
+	}
+	// The request carries the key. It keeps the session from expiring from
+	// here on, while the rest of its body arrives.
+	sess.begin()
+	defer sess.end()
+	rest, err := io.ReadAll(body)
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
@@ -359,22 +371,14 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		}
 		return
 	}
-	frames, err := decodeAll(body)
-	bodyOK := err == nil && len(frames) > 0 && frames[0].Type == frame.KEY &&
-		subtle.ConstantTimeCompare(frames[0].Payload, sess.keyRaw[:]) == 1
-	if !headerOK && !bodyOK {
-		unknown()
-		return
-	}
 	// The read deadline is lifted only now: a held poll outlives the server's
 	// ReadTimeout, which would otherwise cancel it.
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	frames, err := decodeAll(append(lead, rest...))
 	if err != nil {
 		refuse(w, http.StatusBadRequest, "malformed request body: "+err.Error())
 		return
 	}
-	sess.begin()
-	defer sess.end()
 	sess.confirm()
 
 	var poll *pollParams

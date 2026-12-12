@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -475,6 +476,52 @@ func TestTheKeyAlsoTravelsInTheBody(t *testing.T) {
 		wrong[0] ^= 1
 		if rec := b.post(t, bubbleSession{path: s.path}, &frame.Frame{Type: frame.KEY, Payload: wrong}, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusNotFound {
 			t.Fatalf("a wrong key in the body answered %d, want 404", rec.Code)
+		}
+	})
+}
+
+// slowReader delivers its bytes only after delay: a request whose body takes a
+// while to arrive.
+type slowReader struct {
+	b     []byte
+	delay time.Duration
+	done  bool
+}
+
+func (r *slowReader) Read(p []byte) (int, error) {
+	if !r.done {
+		time.Sleep(r.delay)
+		r.done = true
+	}
+	if len(r.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b)
+	r.b = r.b[n:]
+	return n, nil
+}
+
+// A first request whose body takes longer than a session's lifetime to arrive
+// keeps the session alive while it does: the session is in use from the moment
+// a request carrying its key arrives.
+func TestSlowFirstBodyKeepsTheSessionAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		body := ackParams{limit: DefaultWindow}.frame().AppendTo(nil)
+		req := httptest.NewRequest(http.MethodPost, s.path, &slowReader{b: body, delay: unconfirmedTTL + 3*time.Second})
+		req.Header.Set(KeyHeader, s.key)
+		rec := httptest.NewRecorder()
+		b.srv.ServeHTTP(rec, req)
+		synctest.Wait()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("the slow first request answered %d", rec.Code)
+		}
+		select {
+		case <-b.conns:
+		default:
+			t.Fatalf("the session expired while its first request's body arrived (sessions %d)", b.srv.Sessions())
 		}
 	})
 }

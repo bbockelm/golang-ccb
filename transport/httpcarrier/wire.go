@@ -89,6 +89,8 @@ const (
 	synRetryBudget = 10 * time.Second
 	// minBeat is the shortest HEARTBEAT interval the broker honours.
 	minBeat = 50 * time.Millisecond
+	// keyFrameLen is the length of the KEY frame leading a request's body.
+	keyFrameLen = frame.Overhead + sessionKeyLen
 	// bufferDetectMin is the shortest response that can show buffering: one
 	// that arrives all at once after less than this is just fast.
 	bufferDetectMin = time.Second
