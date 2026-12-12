@@ -253,3 +253,48 @@ func TestEachSessionHasAKey(t *testing.T) {
 		<-held
 	})
 }
+
+// Sessions not yet in use -- answered SYNs with no request since -- have their
+// own limit and a short lifetime, while still holding a shared slot each.
+func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		var opened []bubbleSession
+		for range maxUnconfirmed {
+			opened = append(opened, b.open(t))
+		}
+		if b.srv.Unconfirmed() != maxUnconfirmed || b.held.Load() != maxUnconfirmed {
+			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), maxUnconfirmed)
+		}
+		syn := &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()}
+		if rec := b.post(t, bubbleSession{path: wscarrier.DefaultPath}, syn); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a SYN past the limit answered %d, want 503", rec.Code)
+		}
+		if b.held.Load() != maxUnconfirmed {
+			t.Fatal("a refused SYN took a slot")
+		}
+
+		// One goes into use: it leaves this limit and keeps its slot.
+		b.post(t, opened[0], ackParams{limit: DefaultWindow}.frame())
+		<-b.conns
+		if b.srv.Unconfirmed() != maxUnconfirmed-1 {
+			t.Fatalf("%d sessions not in use after one's first request", b.srv.Unconfirmed())
+		}
+		b.open(t) // there is room again
+
+		time.Sleep(unconfirmedTTL - time.Second)
+		synctest.Wait()
+		if b.srv.Unconfirmed() != maxUnconfirmed {
+			t.Fatal("sessions not in use were reclaimed before their lifetime")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if b.srv.Unconfirmed() != 0 || b.held.Load() != 1 || b.srv.Sessions() != 1 {
+			t.Fatalf("after the lifetime: %d not in use, %d slots, %d sessions; want 0, 1, 1", b.srv.Unconfirmed(), b.held.Load(), b.srv.Sessions())
+		}
+		if unconfirmedTTL >= 30*time.Second {
+			t.Fatalf("sessions not in use live %s; want well under the 30 s that held a slot before", unconfirmedTTL)
+		}
+	})
+}

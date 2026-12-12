@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/frame"
@@ -44,7 +45,15 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+
+	// unconfirmed counts sessions between their SYN and their first request.
+	unconfirmed    atomic.Int64
+	maxUnconfirmed int
 }
+
+// Unconfirmed reports the number of sessions not yet in use: answered SYNs
+// with no request since.
+func (s *Server) Unconfirmed() int { return int(s.unconfirmed.Load()) }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
 // closed, which ends every session.
@@ -56,6 +65,9 @@ func Handler(cfg ServerConfig) *Server {
 		window:   uint64(cfg.Window),
 		log:      cfg.Logger,
 		sessions: make(map[string]*session),
+		// maxUnconfirmed is fixed: a client's first request follows its SYN
+		// within a round trip, so few are ever in this state at once.
+		maxUnconfirmed: maxUnconfirmed,
 	}
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -219,8 +231,16 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Sessions not yet in use have their own, smaller limit, on top of the
+	// shared one: a session counts here from its SYN to its first request.
+	if s.unconfirmed.Add(1) > int64(s.maxUnconfirmed) {
+		s.unconfirmed.Add(-1)
+		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet in use")
+		return
+	}
 	source := wscarrier.SourceOf(r)
 	if !s.cfg.Admission.Acquire(source) {
+		s.unconfirmed.Add(-1)
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
@@ -507,12 +527,15 @@ func (sess *session) end() {
 // got the SYN's answer; a session never confirmed is never seen above.
 func (sess *session) confirm() {
 	sess.mu.Lock()
-	first := !sess.confirmed
-	sess.confirmed = true
+	first := !sess.confirmed && !sess.removed
+	if first {
+		sess.confirmed = true
+	}
 	sess.mu.Unlock()
 	if !first {
 		return
 	}
+	sess.srv.unconfirmed.Add(-1)
 	go func() {
 		if err := sess.srv.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
 			sess.srv.remove(sess, err)
@@ -580,6 +603,9 @@ func (s *Server) remove(sess *session, err error) {
 	sess.mu.Lock()
 	already := sess.removed
 	sess.removed = true
+	if !already && !sess.confirmed {
+		s.unconfirmed.Add(-1)
+	}
 	if !already && !clean {
 		sess.removeErr = err
 	}
