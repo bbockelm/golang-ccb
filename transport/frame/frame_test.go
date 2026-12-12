@@ -70,7 +70,7 @@ func TestReaderAcrossArbitraryChunking(t *testing.T) {
 			t.Fatalf("frame %d differs", i)
 		}
 	}
-	if _, err := r.Next(); err != io.EOF {
+	if _, err := r.Next(); !errors.Is(err, io.EOF) {
 		t.Fatalf("after the last frame: %v, want io.EOF", err)
 	}
 
@@ -78,7 +78,7 @@ func TestReaderAcrossArbitraryChunking(t *testing.T) {
 	last := stream[len(stream)-want[len(want)-1].len():]
 	for _, cut := range []int{1, HeaderLen - 1, HeaderLen + 1, len(last) - 1} {
 		r := NewReader(bytes.NewReader(last[:cut]))
-		if _, err := r.Next(); err != io.ErrUnexpectedEOF {
+		if _, err := r.Next(); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("cut at %d: %v, want io.ErrUnexpectedEOF", cut, err)
 		}
 	}
