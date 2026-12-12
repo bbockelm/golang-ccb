@@ -87,8 +87,11 @@ const (
 	// synRetryBudget bounds how long Dial retries a SYN the broker refuses as
 	// busy.
 	synRetryBudget = 10 * time.Second
-	// minBeat is the shortest HEARTBEAT interval the broker honours.
-	minBeat = 50 * time.Millisecond
+	// minBeat is the floor on the HEARTBEAT interval a client may ask for:
+	// fast enough for the stall bound of a 1 s keepalive.
+	minBeat = 100 * time.Millisecond
+	// maxSynBody bounds a SYN request's body; a SYN frame is under 100 bytes.
+	maxSynBody = 4 << 10
 	// keyFrameLen is the length of the KEY frame leading a request's body.
 	keyFrameLen = frame.Overhead + sessionKeyLen
 	// bufferDetectMin is the shortest response that can show buffering: one

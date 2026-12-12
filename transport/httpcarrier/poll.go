@@ -556,7 +556,7 @@ func (c *client) poll() (time.Time, error) {
 	buffered := c.buffered.Load()
 	pp := pollParams{hold: hold, ack: ack}
 	if !buffered {
-		pp.beat = c.cfg.MaxStall / 3
+		pp.beat = max(c.cfg.MaxStall/3, minBeat)
 	}
 	body := pp.frame(buffered).AppendTo(nil)
 	// The broker writes at least every hold; the slack covers a slow path. The

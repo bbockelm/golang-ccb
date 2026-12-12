@@ -525,3 +525,44 @@ func TestSlowFirstBodyKeepsTheSessionAlive(t *testing.T) {
 		}
 	})
 }
+
+// SYN bodies are limited to a few KiB.
+func TestSYNBodiesAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		syn := &frame.Frame{Type: frame.SYN, Payload: synParams{version: protocolVersion, window: DefaultWindow}.encode()}
+		pad := &frame.Frame{Type: frame.Heartbeat, Payload: make([]byte, maxSynBody)}
+		if rec := b.post(t, bubbleSession{path: wscarrier.DefaultPath}, syn, pad); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("a SYN with a %d-byte body answered %d, want 413", maxSynBody+len(pad.Payload), rec.Code)
+		}
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatal("an oversized SYN opened a session")
+		}
+	})
+}
+
+// The HEARTBEAT interval a client asks for has a floor.
+func TestHeartbeatIntervalHasAFloor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		const hold = 2 * time.Second
+		rec := b.post(t, s, pollParams{hold: hold, ack: ackParams{limit: DefaultWindow}, beat: time.Millisecond}.frame(false))
+		frames, err := decodeAll(rec.Body.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		beats := 0
+		for _, f := range frames {
+			if f.Type == frame.Heartbeat {
+				beats++
+			}
+		}
+		const floor = 100 * time.Millisecond
+		if limit := int(hold/floor) + 1; beats > limit {
+			t.Fatalf("%d HEARTBEATs in a %s poll asking for one every 1 ms; want at most %d", beats, hold, limit)
+		}
+	})
+}

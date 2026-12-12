@@ -218,12 +218,12 @@ func refuse(w http.ResponseWriter, status int, why string) {
 // readBody reads a whole request body, bounded by the size limit. Once it is
 // read the request's read deadline is lifted: a held poll outlives the
 // server's ReadTimeout, which would otherwise cancel it.
-func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
 		} else {
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
 		}
@@ -234,7 +234,7 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 }
 
 func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
-	body, ok := s.readBody(w, r)
+	body, ok := s.readBody(w, r, maxSynBody)
 	if !ok {
 		return
 	}
