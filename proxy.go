@@ -106,7 +106,17 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 	}
 	s.proxies[connectID] = sess
 	s.mu.Unlock()
+	// The session is in its handshake until the target connects back.
+	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, 1)
+	handshaking := true
+	endHandshake := func() {
+		if handshaking {
+			handshaking = false
+			s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
+		}
+	}
 	defer func() {
+		endHandshake()
 		s.mu.Lock()
 		delete(s.proxies, connectID)
 		s.mu.Unlock()
@@ -149,6 +159,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 
 	select {
 	case targetConn := <-sess.targetCh:
+		endHandshake()
 		endTarget()
 		rt.result().Await = time.Since(forwarded)
 		if replyStream != nil {
@@ -219,7 +230,9 @@ func (s *Server) proxyFail(ctx context.Context, replyStream *stream.Stream, requ
 // head and splice it to `upstream`, forwarding the rest of the route so deeper hops
 // recurse. It never replies (the outer broker already answered the client).
 func (s *Server) startInboundRelay(ctx context.Context, upstream net.Conn, meta ccb.InboundMeta) {
-	ctx, rt := s.traceRequest(ctx, OpInboundRelay, nil)
+	var rtv requestTrace
+	ctx = s.traceRequest(ctx, OpInboundRelay, nil, &rtv)
+	rt := &rtv
 	defer rt.end(TraceError) // every path below that does not report its own outcome
 	rt.relayFor(addrString(upstream), meta)
 	head, tail := splitRoute(meta.Route)
@@ -424,14 +437,18 @@ const (
 // updates as it goes. That falls the right way round: the fast path exists
 // only for plain TCP, and the carrier transports that have no fast path are
 // exactly the ones where an in-flight count is worth having.
+//
+// stats, when set, counts the same bytes as the broker's CCBStreamingBytes.
 type countingConn struct {
 	net.Conn
-	n *atomic.Int64
+	n     *atomic.Int64
+	stats *brokerStats
 }
 
 func (c countingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	c.n.Add(int64(n))
+	c.stats.add(statStreamingBytes, int64(n))
 	return n, err
 }
 
@@ -439,6 +456,7 @@ func (c countingConn) ReadFrom(r io.Reader) (int64, error) {
 	if rf, ok := c.Conn.(io.ReaderFrom); ok {
 		n, err := rf.ReadFrom(r)
 		c.n.Add(n)
+		c.stats.add(statStreamingBytes, n)
 		return n, err
 	}
 	// No fast path underneath. This MUST do the copy itself: io.Copy calls
@@ -474,6 +492,12 @@ type writeOnly struct{ io.Writer }
 // smallest bucket, giving up the kernel splice fast path; an unpaced one keeps
 // it.
 func spliceConns(c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	return spliceConnsCounting(c1, c2, nil, lims...)
+}
+
+// spliceConnsCounting is spliceConns, adding the bytes relayed to stats as
+// they are written.
+func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limiter) spliceStats {
 	start := time.Now()
 	pace, stopPacing := context.WithCancel(context.Background())
 	defer stopPacing()
@@ -492,7 +516,7 @@ func spliceConns(c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
 
 	pipe := func(dst, src net.Conn, n *atomic.Int64, side string) {
 		defer wg.Done()
-		_, err := io.Copy(countingConn{Conn: dst, n: n}, newThrottledReader(pace, src, lims))
+		_, err := io.Copy(countingConn{Conn: dst, n: n, stats: stats}, newThrottledReader(pace, src, lims))
 		if err != nil {
 			errMu.Lock()
 			if firstErr == nil {

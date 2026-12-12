@@ -23,7 +23,9 @@ func requesterIdentity(c *cedarserver.Conn) string {
 }
 
 func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
-	ctx, rt := s.traceRequest(ctx, OpRequest, c)
+	var rtv requestTrace
+	ctx = s.traceRequest(ctx, OpRequest, c, &rtv)
+	rt := &rtv
 	defer rt.end(TraceError) // every path below that does not report its own outcome
 	s.log.Info("CCB_REQUEST received", "remote", c.RemoteAddr)
 	ad, err := ccb.ReadControlAd(ctx, c.Stream)

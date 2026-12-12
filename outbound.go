@@ -130,7 +130,9 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 // while the requester runs a full end-to-end CEDAR handshake to the real target
 // through the relay (the broker never holds the end-to-end keys).
 func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) error {
-	ctx, rt := s.traceRequest(ctx, OpProxyConnect, c)
+	var rtv requestTrace
+	ctx = s.traceRequest(ctx, OpProxyConnect, c, &rtv)
+	rt := &rtv
 	defer rt.end(TraceError) // every path below that does not report its own outcome
 	if err := s.authorize(c, ccb.CommandProxyConnect); err != nil {
 		rt.end(TraceDenied)
@@ -190,7 +192,9 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		rt.result().Transport = TransportNextHop
 	}
 	dialStart := time.Now()
+	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, 1)
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
+	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
 	if err != nil {
 		rt.end(TraceUnreachable)

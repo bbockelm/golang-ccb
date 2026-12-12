@@ -296,23 +296,25 @@ func (s *Server) remoteTrace(ctx context.Context, t rpctrace.TraceContext, trust
 	return ctx
 }
 
-// requestTrace accumulates one request's RequestResult, for the Request hook
-// and the request's app.ccb.request record. A nil *requestTrace is a request
-// neither traced nor recorded, and every method is a no-op on it. It is used
-// from the request's own goroutine only.
+// requestTrace accumulates one request's RequestResult, for the Request hook,
+// the request's app.ccb.request record and the broker's statistics. The
+// request's handler owns it, so an untraced request allocates nothing for
+// it. A nil *requestTrace records nothing, and every method is a no-op on
+// it. It is used from the request's own goroutine only.
 type requestTrace struct {
 	finish func(RequestResult) // nil when untraced
 	audit  *requestAudit       // nil when not recorded
+	stats  *brokerStats        // nil when the broker keeps none
+	op     string
 	res    RequestResult
 	done   bool
 }
 
-// traceRequest starts tracing and recording a request, returning the context
-// to serve it under and its trace (nil when neither is on). c is nil for a
-// relay hop, which arrived on no command.
-func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Conn) (context.Context, *requestTrace) {
-	var finish func(RequestResult)
-	var a *requestAudit
+// traceRequest starts tracing, recording and counting a request in rt,
+// returning the context to serve it under. c is nil for a relay hop, which
+// arrived on no command.
+func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Conn, rt *requestTrace) context.Context {
+	*rt = requestTrace{stats: s.stats, op: op}
 	if tr := s.cfg.Tracing; tr != nil && tr.Request != nil {
 		r := TracedRequest{Op: op}
 		if c != nil {
@@ -320,21 +322,18 @@ func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Con
 			r.Authenticated = r.Peer != cedarserver.UnauthenticatedFQU
 		}
 		var nctx context.Context
-		nctx, finish = tr.Request(ctx, r)
+		nctx, rt.finish = tr.Request(ctx, r)
 		if nctx != nil {
 			ctx = nctx
 		}
 	}
 	if j := s.cfg.AuditJournal; j != nil && s.auditRequests.Load() {
-		a = &requestAudit{j: j, op: op}
+		rt.audit = &requestAudit{j: j, op: op}
 		if c != nil {
-			a.auditPeer = peerOf(c)
+			rt.audit.auditPeer = peerOf(c)
 		}
 	}
-	if finish == nil && a == nil {
-		return ctx, nil
-	}
-	return ctx, &requestTrace{finish: finish, audit: a}
+	return ctx
 }
 
 // end reports the request with outcome o. Only the first call has an effect,
@@ -351,6 +350,7 @@ func (rt *requestTrace) end(o TraceOutcome) {
 	if rt.audit != nil {
 		rt.audit.record(rt.res)
 	}
+	rt.stats.requestEnded(rt.op, &rt.res)
 }
 
 // malformed ends a request the broker could not act on, naming what was
@@ -425,13 +425,17 @@ func (rt *requestTrace) result() *RequestResult {
 	return &rt.res
 }
 
-// splice runs spliceConns, reporting it to the Relay hook when one is set.
+// splice runs spliceConns, counting it in the broker's statistics and
+// reporting it to the Relay hook when one is set.
 func (s *Server) splice(ctx context.Context, r TracedRelay, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
 	var finish func(RelayResult)
 	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
 		finish = tr.Relay(ctx, r)
 	}
-	st := spliceConns(c1, c2, lims...)
+	outbound := r.Op == OpProxyConnect
+	s.stats.relayStarted(outbound)
+	st := spliceConnsCounting(c1, c2, s.stats, lims...)
+	s.stats.relayEnded(outbound, st.OK())
 	if finish != nil {
 		res := RelayResult{
 			BytesToTarget:    st.ToTarget,
