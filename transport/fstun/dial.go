@@ -45,7 +45,7 @@ func handshake(ctx context.Context, rc resolvedConfig, params synParams, root, c
 	}
 	// Our SYN is frame 0 of the send direction, written before any DATA; force it
 	// to the server so the peer can read it promptly even when Sync is off.
-	syn := &frame{typ: frameSYN, seq: 0, dataOff: 0, payload: params.encode()}
+	syn := &frame{Type: frameSYN, Seq: 0, DataOff: 0, Payload: params.encode()}
 	if err := w.append(syn, 0); err != nil {
 		w.close()
 		return nil, fmt.Errorf("fstun: writing SYN: %w", err)
@@ -89,10 +89,10 @@ func waitSYN(ctx context.Context, sr *segReader, rc resolvedConfig) (synParams, 
 		f, err := sr.next()
 		switch {
 		case err == nil:
-			if f.typ != frameSYN {
-				return synParams{}, fmt.Errorf("fstun: expected SYN, got %s", f.typ)
+			if f.Type != frameSYN {
+				return synParams{}, fmt.Errorf("fstun: expected SYN, got %s", f.Type)
 			}
-			return decodeSynParams(f.payload)
+			return decodeSynParams(f.Payload)
 		case errors.Is(err, errIncompleteFrame) || errors.Is(err, os.ErrNotExist):
 			// keep waiting
 		default:
