@@ -1,0 +1,553 @@
+package httpcarrier
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bbockelm/golang-ccb/transport/frame"
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
+)
+
+// ServerConfig configures the broker (outside CCB) side.
+type ServerConfig struct {
+	// Admission is what the handler shares with the listener it is mounted
+	// on: the carrier path, the token check, session slots and the Accept
+	// queue. wscarrier.ListenConfig.Mount supplies it.
+	Admission wscarrier.Admission
+	// MaxBody bounds a request body. Zero means DefaultAuthMaxBody when a
+	// token is required and DefaultUnauthMaxBody when it is not.
+	MaxBody int64
+	// Window is this side's receive window (default DefaultWindow).
+	Window int
+	// Logger receives session lifecycle events. Nil discards them.
+	Logger *slog.Logger
+}
+
+// Server serves the HTTPS carrier: SYN requests on the carrier path, and the
+// requests of established sessions on <path>/<id>.
+type Server struct {
+	cfg     ServerConfig
+	path    string
+	maxBody int64
+	window  uint64
+	log     *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]*session
+}
+
+// Handler returns the server for cfg. It runs until cfg.Admission.Done is
+// closed, which ends every session.
+func Handler(cfg ServerConfig) *Server {
+	s := &Server{
+		cfg:      cfg,
+		path:     strings.TrimSuffix(cfg.Admission.Path, "/"),
+		maxBody:  cfg.MaxBody,
+		window:   uint64(cfg.Window),
+		log:      cfg.Logger,
+		sessions: make(map[string]*session),
+	}
+	if s.path == "" {
+		s.path = wscarrier.DefaultPath
+	}
+	if s.maxBody <= 0 {
+		s.maxBody = DefaultUnauthMaxBody
+		if cfg.Admission.Verify != nil {
+			s.maxBody = DefaultAuthMaxBody
+		}
+	}
+	if s.window == 0 {
+		s.window = DefaultWindow
+	}
+	if s.log == nil {
+		s.log = slog.New(slog.DiscardHandler)
+	}
+	go s.janitor()
+	return s
+}
+
+// Sessions reports the number of sessions held, confirmed or not.
+func (s *Server) Sessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sessions)
+}
+
+// session is one client's pipe and its bookkeeping.
+type session struct {
+	id     string
+	p      *pipe
+	source string
+	srv    *Server
+
+	mu        sync.Mutex
+	lastSeen  time.Time
+	hold      time.Duration
+	inflight  int
+	confirmed bool
+	removed   bool
+	pollGen   uint64
+	pollCh    chan struct{} // closed when a newer poll supersedes the held one
+}
+
+var (
+	errSessionExpired = errors.New("httpcarrier: session expired: no request from the client within its lifetime")
+	errListenerClosed = errors.New("httpcarrier: listener closed")
+)
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(wscarrier.MarkerHeader, "1")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		refuse(w, http.StatusMethodNotAllowed, "the HTTPS carrier takes POST")
+		return
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, s.path)
+	if !ok {
+		refuse(w, http.StatusNotFound, "not a carrier path")
+		return
+	}
+	rest = strings.Trim(rest, "/")
+	if rest == "" {
+		s.serveSYN(w, r)
+		return
+	}
+	if strings.Contains(rest, "/") {
+		refuse(w, http.StatusNotFound, "not a carrier path")
+		return
+	}
+	s.serveSession(w, r, rest)
+}
+
+// refuse answers with status and an ERROR frame naming why.
+func refuse(w http.ResponseWriter, status int, why string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(errorFrame(why).AppendTo(nil))
+}
+
+// readBody reads a whole request body, bounded by the size limit. Once it is
+// read the request's read deadline is lifted: a held poll outlives the
+// server's ReadTimeout, which would otherwise cancel it.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
+		} else {
+			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
+		}
+		return nil, false
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	return body, true
+}
+
+func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	frames, err := decodeAll(body)
+	if err != nil || len(frames) == 0 || frames[0].Type != frame.SYN {
+		refuse(w, http.StatusBadRequest, "a new session starts with a SYN")
+		return
+	}
+	peer, err := decodeSyn(frames[0].Payload)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if peer.version == 0 {
+		refuse(w, http.StatusBadRequest, "unsupported protocol version 0")
+		return
+	}
+	if verify := s.cfg.Admission.Verify; verify != nil {
+		token := wscarrier.BearerToken(r)
+		if token == "" {
+			refuse(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		if _, err := verify(r.Context(), token); err != nil {
+			refuse(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+	}
+	source := wscarrier.SourceOf(r)
+	if !s.cfg.Admission.Acquire(source) {
+		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
+		return
+	}
+
+	var id [sessionIDLen]byte
+	_, _ = rand.Read(id[:])
+	sess := &session{
+		source:   source,
+		srv:      s,
+		lastSeen: time.Now(),
+		pollCh:   make(chan struct{}),
+	}
+	peerWindow := peer.window
+	if peerWindow == 0 {
+		peerWindow = DefaultWindow
+	}
+	var local net.Addr = sessionAddr{s.path}
+	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		local = a
+	}
+	sess.p = newPipe(s.window, peerWindow, local, remoteAddr(r))
+	sess.p.onClose = sess.closedLocally
+	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id}
+	sess.id = answer.sessionID()
+
+	s.mu.Lock()
+	s.sessions[sess.id] = sess
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
+}
+
+// remoteAddr is the client's address as a net.Addr, for the pipe's RemoteAddr.
+func remoteAddr(r *http.Request) net.Addr {
+	if ap, err := net.ResolveTCPAddr("tcp", r.RemoteAddr); err == nil {
+		return ap
+	}
+	return sessionAddr{r.RemoteAddr}
+}
+
+func (s *Server) lookup(id string) *session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[id]
+}
+
+func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
+	sess := s.lookup(id)
+	if sess == nil {
+		refuse(w, http.StatusNotFound, "unknown or expired session")
+		return
+	}
+	sess.begin()
+	defer sess.end()
+
+	body, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	frames, err := decodeAll(body)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, "malformed request body: "+err.Error())
+		return
+	}
+	sess.confirm()
+
+	var poll *pollParams
+	var buffered bool
+	for _, f := range frames {
+		switch f.Type {
+		case frame.DATA:
+			sess.p.onData(f.DataOff, f.Payload)
+		case frame.ACK, frame.POLL:
+			var a ackParams
+			if f.Type == frame.ACK {
+				a, err = decodeAck(f.Payload)
+			} else {
+				var pp pollParams
+				pp, err = decodePoll(f.Payload)
+				poll, buffered, a = &pp, f.Flags&pollBuffered != 0, pp.ack
+			}
+			if err == nil {
+				err = sess.p.onAck(a)
+			}
+			if err != nil {
+				refuse(w, http.StatusBadRequest, err.Error())
+				s.remove(sess, err)
+				return
+			}
+		case frame.FIN:
+			sess.p.onFin(f.DataOff)
+		case frame.Error:
+			err := fmt.Errorf("httpcarrier: the client ended the session: %s", f.Payload)
+			sess.p.fail(err)
+			s.remove(sess, err)
+			refuse(w, http.StatusOK, "session ended")
+			return
+		case frame.Heartbeat:
+		default:
+			refuse(w, http.StatusBadRequest, fmt.Sprintf("unexpected %s frame in a session", f.Type))
+			return
+		}
+	}
+	if sess.p.finished() && sess.p.isClosed() {
+		// Both ends are done; nothing more will be sent either way.
+		s.remove(sess, net.ErrClosed)
+	}
+
+	if poll == nil {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(sess.p.ackState().frame().AppendTo(nil))
+		return
+	}
+	s.servePoll(w, r, sess, *poll, buffered)
+}
+
+// servePoll answers a poll from the client's received offset (go-back-N: a
+// response the path lost is simply sent again), holding it until there is
+// something to send or the hold time runs out.
+//
+// A streamed response (the default) writes and flushes each frame as it is
+// ready, beginning with a HEARTBEAT so the client can tell a path that passes
+// it through from one that buffers. It ends after the hold time or maxResponse
+// bytes of data. A buffered response ends as soon as it has anything to say.
+func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session, poll pollParams, buffered bool) {
+	hold := min(max(poll.hold, 100*time.Millisecond), MaxHold)
+	gen, superseded := sess.beginPoll(hold)
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no") // nginx: do not buffer this response
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+
+	var buf []byte
+	flush := func() bool {
+		if len(buf) > 0 {
+			if _, err := w.Write(buf); err != nil {
+				return false
+			}
+			buf = buf[:0]
+		}
+		return rc.Flush() == nil
+	}
+	if !buffered {
+		buf = heartbeatFrame().AppendTo(buf)
+	}
+	ack := sess.p.ackState()
+	buf = ack.frame().AppendTo(buf)
+	if !buffered && !flush() {
+		return
+	}
+	toldLimit := ack.limit
+
+	timer := time.NewTimer(hold)
+	defer timer.Stop()
+	cursor := poll.ack.recvd
+	written := 0
+	finSent := false
+	for {
+		ch := sess.p.wait()
+		if sess.supersededBy(gen) {
+			break
+		}
+		progress := false
+		// Data, up to the cap: a streamed response flushes each chunk as it
+		// goes, a buffered one gathers everything there is.
+		for written < maxResponse && !finSent {
+			out := sess.p.sendable(cursor, min(chunk, maxResponse-written))
+			if len(out.data) > 0 {
+				buf = (&frame.Frame{Type: frame.DATA, DataOff: out.start, Payload: out.data}).AppendTo(buf)
+				cursor = out.start + uint64(len(out.data))
+				written += len(out.data)
+				progress = true
+			}
+			if out.fin {
+				buf = (&frame.Frame{Type: frame.FIN, DataOff: out.finOff}).AppendTo(buf)
+				finSent, progress = true, true
+			}
+			if len(out.data) == 0 {
+				break
+			}
+			if !buffered && !flush() {
+				return
+			}
+		}
+		if a := sess.p.ackState(); a.limit-toldLimit >= s.window/4 {
+			buf = a.frame().AppendTo(buf)
+			toldLimit = a.limit
+			progress = true
+		}
+		if err := sess.p.failure(); err != nil {
+			buf = errorFrame(err.Error()).AppendTo(buf)
+			_ = flush()
+			return
+		}
+		if progress {
+			if !flush() {
+				return
+			}
+			if buffered || written >= maxResponse || finSent {
+				break
+			}
+			continue
+		}
+		select {
+		case <-ch:
+			continue
+		case <-superseded:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		case <-s.cfg.Admission.Done:
+			return
+		}
+		break
+	}
+	buf = sess.p.ackState().frame().AppendTo(buf)
+	_ = flush()
+}
+
+// begin and end bracket a request, which keeps the session from expiring
+// while one is in progress.
+func (sess *session) begin() {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.inflight++
+	sess.lastSeen = time.Now()
+}
+
+func (sess *session) end() {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.inflight--
+	sess.lastSeen = time.Now()
+}
+
+// confirm marks the session in use and, the first time, hands its pipe to the
+// listener's Accept. The first request after the SYN is the proof the client
+// got the SYN's answer; a session never confirmed is never seen above.
+func (sess *session) confirm() {
+	sess.mu.Lock()
+	first := !sess.confirmed
+	sess.confirmed = true
+	sess.mu.Unlock()
+	if !first {
+		return
+	}
+	go func() {
+		if err := sess.srv.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
+			sess.srv.remove(sess, err)
+		}
+	}()
+}
+
+// beginPoll makes this poll the session's current one, ending any poll still
+// held: a client that gave up on a poll (one a proxy is still holding, say)
+// has sent this one instead.
+func (sess *session) beginPoll(hold time.Duration) (uint64, <-chan struct{}) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.hold = hold
+	sess.pollGen++
+	close(sess.pollCh)
+	sess.pollCh = make(chan struct{})
+	return sess.pollGen, sess.pollCh
+}
+
+func (sess *session) supersededBy(gen uint64) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.pollGen != gen
+}
+
+// closedLocally runs when the broker side closes the pipe. Buffered data and a
+// FIN still go out in the next poll response; the session ends when the
+// client's own FIN arrives, or when it expires.
+func (sess *session) closedLocally() {
+	if sess.p.finished() {
+		sess.srv.remove(sess, net.ErrClosed)
+	}
+}
+
+// expired reports whether the session has gone unused past its lifetime:
+// unconfirmed sessions get unconfirmedTTL, confirmed ones twice their hold
+// time plus slack.
+func (sess *session) expired(now time.Time) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.inflight > 0 {
+		return false
+	}
+	ttl := unconfirmedTTL
+	if sess.confirmed {
+		hold := sess.hold
+		if hold == 0 {
+			hold = DefaultHold
+		}
+		ttl = 2*hold + expirySlack
+	}
+	return now.Sub(sess.lastSeen) > ttl
+}
+
+// remove ends a session: its pipe fails with err (a no-op if it already
+// ended), any held poll ends, and its admission slot is returned.
+func (s *Server) remove(sess *session, err error) {
+	s.mu.Lock()
+	if s.sessions[sess.id] == sess {
+		delete(s.sessions, sess.id)
+	}
+	s.mu.Unlock()
+	sess.mu.Lock()
+	already := sess.removed
+	sess.removed = true
+	if !already {
+		sess.pollGen++
+		close(sess.pollCh)
+		sess.pollCh = make(chan struct{})
+	}
+	sess.mu.Unlock()
+	if already {
+		return
+	}
+	sess.p.fail(err)
+	s.cfg.Admission.Release(sess.source)
+	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
+}
+
+// janitor expires idle sessions, and ends them all when the listener closes.
+func (s *Server) janitor() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.cfg.Admission.Done:
+			s.mu.Lock()
+			all := make([]*session, 0, len(s.sessions))
+			for _, sess := range s.sessions {
+				all = append(all, sess)
+			}
+			s.mu.Unlock()
+			for _, sess := range all {
+				s.remove(sess, errListenerClosed)
+			}
+			return
+		case now := <-t.C:
+			s.mu.Lock()
+			var stale []*session
+			for _, sess := range s.sessions {
+				if sess.expired(now) {
+					stale = append(stale, sess)
+				}
+			}
+			s.mu.Unlock()
+			for _, sess := range stale {
+				s.remove(sess, errSessionExpired)
+			}
+		}
+	}
+}
