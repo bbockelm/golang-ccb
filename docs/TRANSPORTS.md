@@ -363,20 +363,22 @@ Over HTTP/1.1 these are two connections (two `CONNECT`s through a proxy); over
 HTTP/2, two streams on one.
 
 **Wire format.** Bodies are sequences of the filesystem tunnel's frames (§4.2),
-whose codec lives in `transport/frame`, plus one frame type:
+whose codec lives in `transport/frame`, plus two frame types:
 
 | type | payload | meaning |
 |---|---|---|
-| `POLL` | hold time (ms), the client's received offset and receive limit; flag: buffered mode | asks for downstream data |
-| `SYN` | version, window, the broker's largest request body, the session ID | opens a session |
+| `POLL` | hold time (ms), the client's received offset and receive limit, the `HEARTBEAT` interval it wants (ms); flag: buffered mode | asks for downstream data |
+| `KEY` | the session's key | leads the body of every request after the `SYN` |
+| `SYN` | version, window, the broker's largest request body, the session ID and key | opens a session |
 | `ACK` | the sender's received offset and receive limit | flow control and retransmit |
 
 `DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
 Control data is in frames, not query strings. The session ID is 128 random bits
 in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Each
 session also has a key, 256 random bits from the `SYN`'s answer, sent with every
-later request in the `X-HTC-CCB-Key` header; a request without the right key is
-answered `404`, as for a session that does not exist. The source address is not
+later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
+body (for a proxy that passes only the headers it knows); a request with neither
+is answered `404`, as for a session that does not exist. The source address is not
 pinned, since proxy farms send successive requests from different addresses. Every
 response from the listener carries `X-HTC-CCB: 1`, which is how the client tells
 the broker's own answer from an intermediary's. Responses are `200` with
@@ -414,17 +416,21 @@ every request safe to repeat.
 
 **Streaming and buffered modes.** A streamed poll response is written and flushed
 frame by frame, and ends at H, even while data is flowing, or after 4 MiB of
-data. It begins with a `HEARTBEAT`. If that first byte arrives promptly (within a
-second) the path streams. If it arrives only as the response ends, and the
-response took more than a second, the path buffers, and the client polls in
+data. It begins with a `HEARTBEAT` and carries another every third of the stall
+bound, which the client sets. On a path that holds responses back, every
+downstream byte waits for the response it rides in to end, and a yamux keepalive
+answer that waited a full H would outlive its ping. So a streamed poll that
+delivers nothing for the stall bound is dropped, and the client polls in
 buffered mode: the broker ends a response as soon as it has anything to send, so
-latency is one round trip per burst.
+latency is one round trip per burst. This holds however the path behaves and
+whenever it changes, mid-session included. A response whose first byte arrives
+only as it ends, after more than a second, also switches to buffered mode. The
+client tries streaming again every 10 minutes.
 
-Until a response has shown that the path streams, polls are held for 2 s at most
-rather than H. On a path that buffers, every downstream byte waits for the poll
-it rides in to end, and a yamux keepalive answer that waited a full H would
-outlive its ping (whose wait is at most 10 s). The client tries streaming again
-every 10 minutes, starting again with the short hold.
+The stall bound is half a keepalive ping's wait: yamux waits `min(10 s,
+CCB_CARRIER_KEEPALIVE)` for an answer, so the bound is 5 s by default and shrinks
+with a short keepalive. A slow path that streams is unaffected: its bytes keep
+arriving, however late the first.
 
 **Hold time.** H is 25 s by default (`CCB_CARRIER_POLL_HOLD`), below the 30–60 s
 idle timeouts of common load balancers. If held polls fail at a consistent elapsed
@@ -435,9 +441,14 @@ per H, plus one sender request per yamux keepalive.
 
 **Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
 session ID stands for it. A session reaches `Accept` with its first request after
-the `SYN`. Sessions not yet in use have their own limit, 64 at once, on top of
-`CCB_CARRIER_MAX_SESSIONS`, and one never used (its `SYN` answer lost) is
-reclaimed after 10 s. A
+the `SYN`. One never used (its `SYN` answer lost) is reclaimed after 10 s.
+Sessions opened with a verified token are bounded only by
+`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have their own limits
+while not yet in use: a quarter of `CCB_CARRIER_MAX_SESSIONS` overall (at least
+64) and an eighth of that from any one address (at least 16), each still holding
+a shared slot. A `SYN` past a limit is answered `503` with `Retry-After`, and the
+node redials; nodes behind one proxy with `CCB_CARRIER_AUTH = none` are admitted
+at that address's share per round trip. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
 capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
