@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -284,49 +283,43 @@ func TestEachSessionHasAKey(t *testing.T) {
 }
 
 // Sessions not yet in use -- answered SYNs with no request since -- opened
-// without a token have their own limits, overall and from any one source, and
-// a short lifetime, while each still holds a shared slot. One source filling
-// its share does not keep others out.
+// without a token have a limit of their own and a short lifetime, while each
+// still holds a shared slot. There is no built-in share per address: behind a
+// site proxy or an ingress every node arrives from one.
 func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		overall, perSource := pendingLimits(0)
+		limit := pendingLimit(0)
 		a := bubbleSession{from: "192.0.2.1:1000"}
 		var opened []bubbleSession
-		for range perSource {
-			opened = append(opened, b.openAs(t, a))
+		for range limit {
+			opened = append(opened, b.openAs(t, a)) // all from one address
 		}
-		if b.srv.Unconfirmed() != perSource || b.held.Load() != int64(perSource) {
-			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), perSource)
+		if b.srv.Unconfirmed() != limit || b.held.Load() != int64(limit) {
+			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), limit)
 		}
-		rec := b.syn(t, a)
-		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
-			t.Fatalf("a SYN past its source's share answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		for _, from := range []string{a.from, "198.51.100.1:1000"} {
+			rec := b.syn(t, bubbleSession{from: from})
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("a SYN past the limit answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+			}
 		}
-		if b.held.Load() != int64(perSource) {
+		if b.held.Load() != int64(limit) {
 			t.Fatal("a refused SYN took a slot")
 		}
 
-		// Other sources still get in, up to the overall limit.
-		for i := perSource; i < overall; i++ {
-			b.openAs(t, bubbleSession{from: fmt.Sprintf("198.51.100.%d:1000", i)})
-		}
-		if rec := b.syn(t, bubbleSession{from: "203.0.113.1:1000"}); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("a SYN past the overall limit answered %d, want 503", rec.Code)
-		}
-
-		// One goes into use: it leaves these limits and keeps its slot.
+		// One goes into use: it leaves the limit and keeps its slot.
 		b.post(t, opened[0], ackParams{limit: DefaultWindow}.frame())
 		<-b.conns
-		if b.srv.Unconfirmed() != overall-1 {
+		if b.srv.Unconfirmed() != limit-1 {
 			t.Fatalf("%d sessions not in use after one's first request", b.srv.Unconfirmed())
 		}
-		b.openAs(t, a) // its source has room again
+		b.openAs(t, a) // there is room again
 
 		time.Sleep(unconfirmedTTL - time.Second)
 		synctest.Wait()
-		if b.srv.Unconfirmed() != overall {
+		if b.srv.Unconfirmed() != limit {
 			t.Fatal("sessions not in use were reclaimed before their lifetime")
 		}
 		time.Sleep(2 * time.Second)
@@ -337,22 +330,18 @@ func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
 		if unconfirmedTTL >= 30*time.Second {
 			t.Fatalf("sessions not in use live %s; want well under the 30 s that held a slot before", unconfirmedTTL)
 		}
-		// With nothing pending, every source's share is back.
-		for range perSource {
-			b.openAs(t, a)
-		}
 	})
 }
 
-// The limits scale with the listener's session limit.
-func TestPendingLimitsScaleWithTheSessionLimit(t *testing.T) {
-	for _, tc := range []struct{ maxSessions, overall, perSource int }{
-		{0, 64, 16},
-		{wscarrier.DefaultMaxSessions, 256, 32},
-		{10000, 2500, 312},
+// The limit scales with the listener's session limit.
+func TestPendingLimitScalesWithTheSessionLimit(t *testing.T) {
+	for _, tc := range []struct{ maxSessions, want int }{
+		{0, 64},
+		{wscarrier.DefaultMaxSessions, 256},
+		{10000, 2500},
 	} {
-		if o, p := pendingLimits(tc.maxSessions); o != tc.overall || p != tc.perSource {
-			t.Errorf("pendingLimits(%d) = %d, %d; want %d, %d", tc.maxSessions, o, p, tc.overall, tc.perSource)
+		if got := pendingLimit(tc.maxSessions); got != tc.want {
+			t.Errorf("pendingLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
 		}
 	}
 }
@@ -368,7 +357,7 @@ func TestSessionsOpenedWithATokenAreNotLimitedWhilePending(t *testing.T) {
 			return "", errors.New("bad token")
 		})
 		defer close(b.done)
-		overall, _ := pendingLimits(0)
+		overall := pendingLimit(0)
 		as := bubbleSession{from: "192.0.2.1:1000", token: "good"}
 		for range 2 * overall {
 			b.openAs(t, as)
@@ -415,9 +404,8 @@ func TestPendingCountIsExactOnEveryExit(t *testing.T) {
 		if got := b.srv.Unconfirmed(); got != 0 || b.held.Load() != 0 {
 			t.Fatalf("after the listener closed: %d not in use, %d slots", got, b.held.Load())
 		}
-		_, perSource := pendingLimits(0)
-		if b.srv.pending != 0 || len(b.srv.pendingFrom) != 0 {
-			t.Fatalf("per-source accounting left %d pending across %d sources (share %d)", b.srv.pending, len(b.srv.pendingFrom), perSource)
+		if b.srv.pending != 0 {
+			t.Fatalf("the limit's accounting left %d pending", b.srv.pending)
 		}
 	})
 
@@ -439,8 +427,8 @@ func TestPendingCountIsExactOnEveryExit(t *testing.T) {
 	eventually(t, 5*time.Second, "every raced session to be counted out", func() bool { return b.srv.Unconfirmed() == 0 })
 	b.srv.pendMu.Lock()
 	defer b.srv.pendMu.Unlock()
-	if b.srv.pending != 0 || len(b.srv.pendingFrom) != 0 {
-		t.Fatalf("after 2000 first-request/removal races: %d pending across %d sources", b.srv.pending, len(b.srv.pendingFrom))
+	if b.srv.pending != 0 {
+		t.Fatalf("after 2000 first-request/removal races: %d pending", b.srv.pending)
 	}
 }
 

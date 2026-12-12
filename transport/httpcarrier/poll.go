@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,9 +69,11 @@ type DialConfig struct {
 	// TLS and Proxy.
 	Transport http.RoundTripper
 
-	// For tests: the buffered-mode retry interval and the buffering threshold.
+	// For tests: the buffered-mode retry interval, the buffering threshold,
+	// and the budget for retrying a refused SYN.
 	bufferedRetry   time.Duration
 	bufferDetectMin time.Duration
+	synRetryBudget  time.Duration
 }
 
 func (cfg DialConfig) proxyFunc() func(*http.Request) (*url.URL, error) {
@@ -113,6 +117,8 @@ type StatusError struct {
 	FromBroker bool
 	Reason     string // the broker's ERROR frame, when it sent one
 	Location   string // where a redirect pointed; redirects are not followed
+	// RetryAfter is the broker's Retry-After, for a 503, in whole seconds.
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string {
@@ -209,6 +215,9 @@ func resolveDial(cfg DialConfig) DialConfig {
 	if cfg.MaxStall <= 0 {
 		cfg.MaxStall = DefaultMaxStall
 	}
+	if cfg.synRetryBudget <= 0 {
+		cfg.synRetryBudget = synRetryBudget
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -249,7 +258,7 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 		return nil, err
 	}
 	hc, tr := httpClient(cfg)
-	syn, err := openSession(ctx, cfg, hc)
+	syn, err := openSessionRetrying(ctx, cfg, hc)
 	if err != nil {
 		if tr != nil {
 			tr.CloseIdleConnections()
@@ -276,6 +285,36 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 	c.advertised.Store(uint64(cfg.Window)) // the limit the SYN implied
 	c.onClose = c.closing
 	return c, nil
+}
+
+// openSessionRetrying opens a session, retrying a SYN the broker refuses as
+// busy (503) after the Retry-After it gives, with jitter, for up to
+// synRetryBudget in all. A node refused in a burst -- many redialling after a
+// broker restart -- gets in within seconds rather than at its next redial.
+func openSessionRetrying(ctx context.Context, cfg DialConfig, hc *http.Client) (synParams, error) {
+	deadline := time.Now().Add(cfg.synRetryBudget)
+	for {
+		syn, err := openSession(ctx, cfg, hc)
+		var se *StatusError
+		if err == nil || !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || !se.FromBroker {
+			return syn, err
+		}
+		wait := se.RetryAfter
+		if wait <= 0 {
+			wait = time.Second
+		}
+		wait = wait/2 + rand.N(wait) // jitter: 0.5 to 1.5 times the broker's ask
+		if time.Now().Add(wait).After(deadline) {
+			return syn, err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return syn, err
+		}
+	}
 }
 
 // openSession sends the SYN and returns the broker's answer.
@@ -360,6 +399,9 @@ func statusError(u string, resp *http.Response, body []byte) error {
 		return nil
 	}
 	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker, Location: resp.Header.Get("Location")}
+	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+		e.RetryAfter = time.Duration(secs) * time.Second
+	}
 	if fromBroker {
 		if frames, err := decodeAll(body); err == nil {
 			for _, f := range frames {

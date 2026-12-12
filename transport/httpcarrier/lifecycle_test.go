@@ -335,3 +335,49 @@ func TestMismatchedWindowsStillCarryData(t *testing.T) {
 	echo(sc)
 	roundTrip(t, c, randomBytes(77, 6<<20), 30*time.Second)
 }
+
+// A broker restart: 300 nodes without tokens, all from one address (as behind
+// a site proxy or an ingress), redial within one round trip. Those past the
+// limit on sessions not yet in use are told to retry, and Dial does, so every
+// one gets in within seconds.
+func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
+	ts := startServer(t, serverOpts{})
+	go func() {
+		for c := range ts.conns {
+			go func(c net.Conn) { _, _ = io.Copy(io.Discard, c); _ = c.Close() }(c)
+		}
+	}()
+	const nodes = 300
+	var failed atomic.Int64
+	var wg sync.WaitGroup
+	var conns sync.Map
+	start := time.Now()
+	for i := range nodes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 100 * time.Millisecond / nodes) // see the token burst
+			dt := &delayTransport{base: &http.Transport{}, delay: 100 * time.Millisecond}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			c, err := Dial(ctx, DialConfig{URL: ts.url, Unauthenticated: true, Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second})
+			if err != nil {
+				if failed.Add(1) <= 3 {
+					t.Logf("node %d: %v", i, err)
+				}
+				return
+			}
+			conns.Store(i, c)
+		}()
+	}
+	wg.Wait()
+	took := time.Since(start)
+	conns.Range(func(_, c any) bool { _ = c.(net.Conn).Close(); return true })
+	if failed.Load() > 0 {
+		t.Fatalf("%d of %d nodes without tokens failed to get in", failed.Load(), nodes)
+	}
+	if took > 8*time.Second {
+		t.Errorf("all %d nodes got in, but it took %s", nodes, took.Round(100*time.Millisecond))
+	}
+	t.Logf("%d nodes in %s", nodes, took.Round(100*time.Millisecond))
+}

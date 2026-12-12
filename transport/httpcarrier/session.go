@@ -49,48 +49,38 @@ type Server struct {
 	// unconfirmed counts sessions between their SYN and their first request.
 	unconfirmed atomic.Int64
 
-	// Sessions not yet in use that were opened without a token have their own
-	// limits, overall and per source; see pendingLimits.
-	pendMu        sync.Mutex
-	pending       int
-	pendingFrom   map[string]int
-	pendingMax    int
-	pendingPerSrc int
+	// Sessions not yet in use that were opened without a token have a limit
+	// of their own; see pendingLimit.
+	pendMu     sync.Mutex
+	pending    int
+	pendingMax int
 }
 
-// pendingLimits sizes the limits on sessions not yet in use that were opened
-// without a token: a quarter of the listener's session limit overall (at least
-// 64), and an eighth of that from any one source (at least 16). A node's first
-// request follows its SYN within a round trip, so these bound the rate at
-// which sessions are opened rather than how many there are. Sessions opened
-// with a verified token are bounded only by the listener's session limit.
-func pendingLimits(maxSessions int) (overall, perSource int) {
-	overall = max(64, maxSessions/4)
-	return overall, max(16, overall/8)
-}
+// pendingLimit sizes the limit on sessions not yet in use that were opened
+// without a token: a quarter of the listener's session limit (at least 64). A
+// node's first request follows its SYN within a round trip, so this bounds
+// the rate at which sessions are opened rather than how many there are.
+// Sessions opened with a verified token are bounded only by the listener's
+// session limit, and every session, in use or not, counts against
+// CCB_CARRIER_MAX_PER_SOURCE when that is set.
+func pendingLimit(maxSessions int) int { return max(64, maxSessions/4) }
 
-// reserve takes a place among the sessions not yet in use from source,
-// reporting whether one was free.
-func (s *Server) reserve(source string) bool {
+// reserve takes a place among the sessions not yet in use opened without a
+// token, reporting whether one was free.
+func (s *Server) reserve() bool {
 	s.pendMu.Lock()
 	defer s.pendMu.Unlock()
-	if s.pending >= s.pendingMax || s.pendingFrom[source] >= s.pendingPerSrc {
+	if s.pending >= s.pendingMax {
 		return false
 	}
 	s.pending++
-	s.pendingFrom[source]++
 	return true
 }
 
-func (s *Server) unreserve(source string) {
+func (s *Server) unreserve() {
 	s.pendMu.Lock()
 	defer s.pendMu.Unlock()
 	s.pending--
-	if n := s.pendingFrom[source]; n > 1 {
-		s.pendingFrom[source] = n - 1
-	} else {
-		delete(s.pendingFrom, source)
-	}
 }
 
 // Unconfirmed reports the number of sessions not yet in use: answered SYNs
@@ -101,15 +91,14 @@ func (s *Server) Unconfirmed() int { return int(s.unconfirmed.Load()) }
 // closed, which ends every session.
 func Handler(cfg ServerConfig) *Server {
 	s := &Server{
-		cfg:         cfg,
-		path:        strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
-		maxBody:     cfg.MaxBody,
-		window:      uint64(cfg.Window),
-		log:         cfg.Logger,
-		sessions:    make(map[string]*session),
-		pendingFrom: make(map[string]int),
+		cfg:        cfg,
+		path:       strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
+		maxBody:    cfg.MaxBody,
+		window:     uint64(cfg.Window),
+		log:        cfg.Logger,
+		sessions:   make(map[string]*session),
+		pendingMax: pendingLimit(cfg.Admission.MaxSessions),
 	}
-	s.pendingMax, s.pendingPerSrc = pendingLimits(cfg.Admission.MaxSessions)
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
 	}
@@ -279,14 +268,14 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// from its SYN to its first request.
 	source := wscarrier.SourceOf(r)
 	limited := s.cfg.Admission.Verify == nil
-	if limited && !s.reserve(source) {
+	if limited && !s.reserve() {
 		w.Header().Set("Retry-After", "1")
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet in use")
 		return
 	}
 	if !s.cfg.Admission.Acquire(source) {
 		if limited {
-			s.unreserve(source)
+			s.unreserve()
 		}
 		w.Header().Set("Retry-After", "1")
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
@@ -654,7 +643,7 @@ func (sess *session) confirm() {
 	}
 	sess.srv.unconfirmed.Add(-1)
 	if sess.limited {
-		sess.srv.unreserve(sess.source)
+		sess.srv.unreserve()
 	}
 	go func() {
 		if err := sess.srv.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
@@ -726,7 +715,7 @@ func (s *Server) remove(sess *session, err error) {
 	if !already && !sess.confirmed {
 		s.unconfirmed.Add(-1)
 		if sess.limited {
-			s.unreserve(sess.source)
+			s.unreserve()
 		}
 	}
 	if !already && !clean {

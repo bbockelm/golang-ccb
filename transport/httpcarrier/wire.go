@@ -81,6 +81,9 @@ const (
 	// DefaultMaxStall bounds how long a streamed poll may deliver nothing
 	// (DialConfig.MaxStall): half yamux's default ping wait of 10 s.
 	DefaultMaxStall = 5 * time.Second
+	// synRetryBudget bounds how long Dial retries a SYN the broker refuses as
+	// busy.
+	synRetryBudget = 10 * time.Second
 	// minBeat is the shortest HEARTBEAT interval the broker honours.
 	minBeat = 50 * time.Millisecond
 	// bufferDetectMin is the shortest response that can show buffering: one
