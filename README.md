@@ -313,7 +313,8 @@ broker **beside the pool** and tunneling everything between them over a single
 connection. Where the site runs an HTTP proxy, that connection is a `wss://`
 tunnel through it; where it permits only SSH to a bastion, the connection is an
 `ssh` the broker runs itself; where it runs no network path at all, a shared
-filesystem will do.
+filesystem will do. The node's broker can tunnel to several brokers beside the
+pool at once, and its daemons stay reachable while any one tunnel is up.
 
 On a cluster you have an account on and nothing else, the broker can speak SSH
 itself: it stages `htc-ccb` and its configuration onto the login host, crosses

@@ -207,9 +207,9 @@ func TestConsoleIsOfferedForAnOutsideSSHCarrier(t *testing.T) {
 	}
 }
 
-// The gate must exist before anything dials. It lives on the Server because
-// both roles need it and only one of them builds a carrierClient through
-// detectCarrier; a nil gate here was a panic in the outside role.
+// The gate must exist before anything dials, in both roles: the inside
+// role's carriers each have one, the outside role uses the Server's. A nil
+// gate here was a panic in the outside role.
 func TestEveryCarrierRoleHasAGate(t *testing.T) {
 	kh := t.TempDir() + "/known_hosts"
 	if err := writeFile(kh, ""); err != nil {
@@ -226,9 +226,6 @@ func TestEveryCarrierRoleHasAGate(t *testing.T) {
 	}
 	if inside.gate == nil || inside.carrier == nil || inside.carrier.gate == nil {
 		t.Error("the inside role has no gate")
-	}
-	if inside.carrier.gate != inside.gate {
-		t.Error("the carrier does not share the broker's gate, so the console would release the wrong one")
 	}
 
 	outside, err := New(Config{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/htcondor/cedar/commands"
@@ -30,13 +31,36 @@ const StageFarBroker wscarrier.Stage = "far-broker-cedar"
 // cannot reach the proxy, a proxy that will not tunnel to this destination, an
 // intercepted TLS session, a rejected token, and a far end that is not the
 // broker we think it is all look identical from a bare "dial failed".
+//
+// With several carriers it checks the first; CheckCarriers checks each.
 func (s *Server) CheckCarrier(ctx context.Context) wscarrier.ProbeResult {
 	if s.carrier == nil {
 		return wscarrier.ProbeResult{URL: "(none)", Route: "no carrier configured"}
 	}
+	return s.checkCarrier(ctx, s.carrier)
+}
+
+// CheckCarriers runs CheckCarrier's stages against each of this broker's
+// carriers at once, each bounded by ctx on its own, and returns the reports
+// in configured order.
+func (s *Server) CheckCarriers(ctx context.Context) []wscarrier.ProbeResult {
+	out := make([]wscarrier.ProbeResult, len(s.hopCarriers))
+	var wg sync.WaitGroup
+	for i, cc := range s.hopCarriers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = s.checkCarrier(ctx, cc)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func (s *Server) checkCarrier(ctx context.Context, cc *carrierClient) wscarrier.ProbeResult {
 	var res wscarrier.ProbeResult
-	if s.carrier.ref.scheme == "ws" {
-		res = wscarrier.Probe(ctx, s.carrier.wsDialConfig())
+	if cc.ref.scheme == "ws" {
+		res = wscarrier.Probe(ctx, cc.wsDialConfig())
 		if !res.OK() {
 			// A failed transport stage already names the cause; opening a logical
 			// connection on top of it would only add a confusing second error.
@@ -45,15 +69,15 @@ func (s *Server) CheckCarrier(ctx context.Context) wscarrier.ProbeResult {
 	} else {
 		// Other carriers (the filesystem tunnel) have no network stages to walk;
 		// the end-to-end check below still applies and is the useful part.
-		res = wscarrier.ProbeResult{URL: s.carrier.describe(), Route: "not a WebSocket carrier"}
+		res = wscarrier.ProbeResult{URL: cc.describe(), Route: "not a WebSocket carrier"}
 	}
-	res.Append(s.checkFarBroker(ctx))
+	res.Append(s.checkFarBroker(ctx, cc))
 	return res
 }
 
 // checkFarBroker opens one logical connection over the carrier and runs a CEDAR
 // security handshake against whatever answers.
-func (s *Server) checkFarBroker(ctx context.Context) wscarrier.StageResult {
+func (s *Server) checkFarBroker(ctx context.Context, cc *carrierClient) wscarrier.StageResult {
 	st := wscarrier.StageResult{Stage: StageFarBroker}
 	sec := s.carrierPeerSecurity()
 	if sec == nil {
@@ -63,7 +87,7 @@ func (s *Server) checkFarBroker(ctx context.Context) wscarrier.StageResult {
 	}
 
 	start := time.Now()
-	conn, err := s.carrier.dial(ctx, "")
+	conn, err := cc.dial(ctx, "")
 	if err != nil {
 		st.Elapsed = time.Since(start)
 		st.Err = err
@@ -71,7 +95,7 @@ func (s *Server) checkFarBroker(ctx context.Context) wscarrier.StageResult {
 		// A carrier backed by a command knows something nothing above the pipe
 		// can: why the child went away. For ssh that is the whole diagnosis,
 		// and without it this stage reports a bare EOF.
-		if d := s.carrier.pipeDiagnostics(); d != "" {
+		if d := cc.pipeDiagnostics(); d != "" {
 			st.Advice = d
 		}
 		return st
@@ -84,7 +108,7 @@ func (s *Server) checkFarBroker(ctx context.Context) wscarrier.StageResult {
 	cfg := *sec
 	cfg.Command = commands.DC_NOP
 	stm := stream.NewStream(conn)
-	stm.SetPeerAddr(s.carrier.describe())
+	stm.SetPeerAddr(cc.describe())
 	neg, err := security.NewAuthenticator(&cfg, stm).ClientHandshake(ctx)
 	st.Elapsed = time.Since(start)
 
@@ -107,7 +131,7 @@ func (s *Server) checkFarBroker(ctx context.Context) wscarrier.StageResult {
 	default:
 		st.Err = err
 		st.Advice = "the far end answered but the CEDAR handshake failed; check that both brokers share a pool signing key / trust domain and agree on SEC_* policy"
-		if d := s.carrier.pipeDiagnostics(); d != "" {
+		if d := cc.pipeDiagnostics(); d != "" {
 			st.Advice += "; " + d
 		}
 	}
@@ -166,12 +190,12 @@ func (s *Server) carrierPeerSecurity() *security.SecurityConfig {
 // CCB, i.e. whether CheckCarrier has anything to check.
 func (s *Server) HasCarrier() bool { return s.carrier != nil }
 
-// CarrierExhausted is closed when this broker's carrier can never be
+// CarrierExhausted is closed when one of this broker's carriers can never be
 // re-established. Only a stdio carrier reaches that state: its pipe came from
 // the process that started this broker -- an ssh session, normally -- and when
-// that closes there is no way to obtain another, nor any route by which anyone
-// could reach this broker again. The daemon shuts down on this signal rather
-// than idling unreachably.
+// that closes there is no way to obtain another. The daemon shuts down on this
+// signal, with its other next hops if it has any: the session that started it
+// has ended.
 //
 // Every other carrier is re-established on demand, so a carrier that is merely
 // down never closes this channel.

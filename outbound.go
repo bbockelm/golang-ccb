@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -120,6 +121,197 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 		return nil, fmt.Errorf("next-hop %s: %w", t.broker, err)
 	}
 	return conn, nil
+}
+
+// Defaults for multiHopTransport.
+const (
+	// defaultHopStagger caps how long an attempt through one next hop runs
+	// alone before the next hop is tried alongside it. HTCondor's CCB client
+	// waits DEFAULT_CEDAR_TIMEOUT (20s) for the broker's reply, so a hop that
+	// is registered but hung must not hold a request for long.
+	defaultHopStagger = 2 * time.Second
+	// defaultHopCooldown is how long a next hop that failed, timed out or was
+	// overtaken is tried after the others.
+	defaultHopCooldown = 30 * time.Second
+)
+
+// multiHopTransport is an inside CCB with several next hops.
+//
+// A request goes to the first hop in order(). If that attempt has not
+// finished after stagger, or fails, the next hop is tried alongside it, and so
+// on; the first pipe wins and the other attempts are cancelled. A hop whose
+// attempt failed without an answer, timed out, or was still running when
+// another hop won is demoted for cooldown, so the requests after it do not wait
+// on it again. A hop that answered with a refusal (the target is not allowed or
+// not reachable from there) is not demoted: it is working.
+type multiHopTransport struct {
+	hops     []hopTransport
+	up       func(addr string) bool
+	stagger  time.Duration
+	cooldown time.Duration
+	timeout  time.Duration // bounds the whole request; 0 means none
+
+	mu      sync.Mutex
+	demoted map[string]time.Time // hop -> end of its cooldown
+}
+
+// hopTransport is one next hop of a multiHopTransport.
+type hopTransport struct {
+	broker string
+	t      outboundTransport
+}
+
+func newMultiHopTransport(hops []hopTransport, up func(string) bool, stagger, cooldown, timeout time.Duration) *multiHopTransport {
+	if stagger <= 0 {
+		stagger = defaultHopStagger
+	}
+	if cooldown <= 0 {
+		cooldown = defaultHopCooldown
+	}
+	return &multiHopTransport{hops: hops, up: up, stagger: stagger, cooldown: cooldown,
+		timeout: timeout, demoted: map[string]time.Time{}}
+}
+
+func (t *multiHopTransport) describe() string {
+	names := make([]string, len(t.hops))
+	for i, h := range t.hops {
+		names[i] = h.broker
+	}
+	return "next-hops " + strings.Join(names, ", ")
+}
+
+// order returns the hops in the order to try them: hops whose upstream
+// registration is up, then demoted hops whose registration is up, then hops
+// whose registration is down; configured order within each.
+func (t *multiHopTransport) order() []hopTransport {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var first, demoted, down []hopTransport
+	for _, h := range t.hops {
+		switch {
+		case !t.up(h.broker):
+			down = append(down, h)
+		case now.Before(t.demoted[h.broker]):
+			demoted = append(demoted, h)
+		default:
+			first = append(first, h)
+		}
+	}
+	return append(append(first, demoted...), down...)
+}
+
+func (t *multiHopTransport) demote(broker string) {
+	t.mu.Lock()
+	t.demoted[broker] = time.Now().Add(t.cooldown)
+	t.mu.Unlock()
+}
+
+func (t *multiHopTransport) restore(broker string) {
+	t.mu.Lock()
+	delete(t.demoted, broker)
+	t.mu.Unlock()
+}
+
+// answered reports whether err is the next hop's own refusal, which means the
+// hop is up and serving.
+func answered(err error) bool {
+	return strings.Contains(err.Error(), "failed outbound connect to")
+}
+
+type hopResult struct {
+	i    int
+	conn net.Conn
+	err  error
+}
+
+func (t *multiHopTransport) connect(ctx context.Context, target string, ttl int) (net.Conn, error) {
+	if ttl <= 0 {
+		return nil, fmt.Errorf("outbound proxy TTL expired")
+	}
+	if t.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.timeout)
+		defer cancel()
+	}
+	hops := t.order()
+	// Attempts run under their own context, cancelled as soon as the request
+	// is decided, so a losing attempt stops rather than finishing a relay
+	// for nobody. The channel holds every result, so no attempt blocks.
+	actx, cancelAttempts := context.WithCancel(ctx)
+	defer cancelAttempts()
+	results := make(chan hopResult, len(hops))
+	running := make([]bool, len(hops))
+	next, pending := 0, 0
+	launch := func() {
+		i := next
+		next++
+		pending++
+		running[i] = true
+		go func() {
+			conn, err := hops[i].t.connect(actx, target, ttl)
+			results <- hopResult{i, conn, err}
+		}()
+	}
+	// finish cancels what is still running, demotes those hops, and closes
+	// any pipe a cancelled attempt still produces.
+	finish := func() {
+		cancelAttempts()
+		for i, r := range running {
+			if r {
+				t.demote(hops[i].broker)
+			}
+		}
+		if pending > 0 {
+			go func(n int) {
+				for ; n > 0; n-- {
+					if r := <-results; r.conn != nil {
+						_ = r.conn.Close()
+					}
+				}
+			}(pending)
+		}
+	}
+
+	launch()
+	stagger := time.NewTimer(t.stagger)
+	defer stagger.Stop()
+	var errs []string
+	for {
+		select {
+		case r := <-results:
+			pending--
+			running[r.i] = false
+			if r.err == nil {
+				t.restore(hops[r.i].broker)
+				finish()
+				return r.conn, nil
+			}
+			errs = append(errs, r.err.Error())
+			if !answered(r.err) {
+				t.demote(hops[r.i].broker)
+			}
+			if ctx.Err() != nil {
+				continue // reported by the ctx.Done case
+			}
+			if next < len(hops) {
+				launch()
+				stagger.Reset(t.stagger)
+			} else if pending == 0 {
+				cancelAttempts()
+				return nil, fmt.Errorf("%s", strings.Join(errs, "; "))
+			}
+		case <-stagger.C:
+			if next < len(hops) {
+				launch()
+				stagger.Reset(t.stagger)
+			}
+		case <-ctx.Done():
+			finish()
+			errs = append(errs, ctx.Err().Error())
+			return nil, fmt.Errorf("%s", strings.Join(errs, "; "))
+		}
+	}
 }
 
 // handleProxyConnect services CCB_PROXY_CONNECT -- CCB tunneling's outbound mode.

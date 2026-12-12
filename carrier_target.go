@@ -2,7 +2,6 @@ package ccbserver
 
 import (
 	"net"
-	"strconv"
 	"sync"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
@@ -107,7 +106,7 @@ func (s *Server) carrierOf(c net.Conn) (uint64, bool) {
 
 // carrierContactString builds the nested contact for a target behind a carrier.
 func (s *Server) carrierContactString(carrierID, id uint64) string {
-	return s.contactString(carrierID) + "#" + strconv.FormatUint(id, 10)
+	return s.contactString(carrierID, id)
 }
 
 // resolveCarrierHop collapses a request that names a carrier rather than a

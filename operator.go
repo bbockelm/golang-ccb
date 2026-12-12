@@ -36,6 +36,7 @@ const CommandFinishLogin = CommandBase + 0 // 70000
 
 // Attribute names on the console's wire ads. They are local to this command.
 const (
+	attrChallengeCarrier     = "ChallengeCarrier"
 	attrChallengeInstruction = "ChallengeInstruction"
 	attrChallengeHost        = "ChallengeHost"
 	attrChallengeUser        = "ChallengeUser"
@@ -56,6 +57,7 @@ const DefaultAnswerWait = 5 * time.Minute
 // pendingLogin is one question waiting for a person, and the channel its
 // answers come back on.
 type pendingLogin struct {
+	carrier   string // the carrier asking, as the broker names it
 	challenge sshcarrier.Challenge
 	answers   chan []string
 	failed    chan error
@@ -95,12 +97,25 @@ func (o *operatorConsole) anyAttached() bool {
 // Prompt implements sshcarrier.Prompter. It is what the SSH carrier calls when
 // a server wants something only a person can supply.
 func (o *operatorConsole) Prompt(ctx context.Context, c sshcarrier.Challenge) ([]string, error) {
+	return o.prompt(ctx, "", c)
+}
+
+// promptFor is the Prompter for one carrier: its questions name it, so an
+// operator can tell which of several carriers is asking.
+func (o *operatorConsole) promptFor(carrier string) sshcarrier.Prompter {
+	return sshcarrier.PrompterFunc(func(ctx context.Context, c sshcarrier.Challenge) ([]string, error) {
+		return o.prompt(ctx, carrier, c)
+	})
+}
+
+func (o *operatorConsole) prompt(ctx context.Context, carrier string, c sshcarrier.Challenge) ([]string, error) {
 	if !o.anyAttached() {
 		// Nobody to ask. Saying so immediately is what lets the carrier park
 		// rather than sit in a doomed handshake holding a connection open.
 		return nil, sshcarrier.ErrNoOperator
 	}
 	p := &pendingLogin{
+		carrier:   carrier,
 		challenge: c,
 		answers:   make(chan []string, 1),
 		failed:    make(chan error, 1),
@@ -143,6 +158,9 @@ func (s *Server) handleFinishLogin(ctx context.Context, c *cedarserver.Conn) err
 
 	// An operator is here: let anything parked try again.
 	s.gate.Release()
+	for _, cc := range s.hopCarriers {
+		cc.gate.Release()
+	}
 	s.log.Info("an operator attached to finish a login", "remote", c.RemoteAddr, "user", c.AuthorizationUser())
 
 	wait := s.cfg.OperatorWait
@@ -173,6 +191,7 @@ func (s *Server) handleFinishLogin(ctx context.Context, c *cedarserver.Conn) err
 	}
 	ask := ccb.NewAd(map[string]any{
 		ccb.AttrResult:           true,
+		attrChallengeCarrier:     p.carrier,
 		attrChallengeHost:        p.challenge.Addr,
 		attrChallengeUser:        p.challenge.User,
 		attrChallengeInstruction: p.challenge.Instruction,
