@@ -99,6 +99,10 @@ type session struct {
 	pollCh    chan struct{} // closed when a newer poll supersedes the held one
 }
 
+// writeSlack bounds how long a response may take to write, beyond a poll's
+// hold time.
+const writeSlack = 30 * time.Second
+
 var (
 	errSessionExpired = errors.New("httpcarrier: session expired: no request from the client within its lifetime")
 	errListenerClosed = errors.New("httpcarrier: listener closed")
@@ -298,6 +302,7 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 	}
 
 	if poll == nil {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeSlack))
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -322,8 +327,11 @@ func (s *Server) servePoll(w http.ResponseWriter, r *http.Request, sess *session
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx: do not buffer this response
-	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
+	// A client that stops reading must not pin the handler, and with it the
+	// session, forever.
+	_ = rc.SetWriteDeadline(time.Now().Add(hold + writeSlack))
+	w.WriteHeader(http.StatusOK)
 
 	var buf []byte
 	flush := func() bool {
