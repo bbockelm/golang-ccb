@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bbockelm/golang-ccb/internal/proxytest"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
@@ -293,6 +294,16 @@ func TestReconnectBurstWithTokensIsNotRefused(t *testing.T) {
 	if refused.Load() > 0 || other.Load() > 0 {
 		t.Errorf("%d of %d nodes with tokens redialling within one round trip were refused (%d other errors)", refused.Load(), nodes, other.Load())
 	}
+}
+
+// A proxy that passes only the request headers it knows drops the session
+// key's header; the key also leads every request's body, so the session works.
+func TestThroughAProxyThatDropsUnknownHeaders(t *testing.T) {
+	ts := startServer(t, serverOpts{})
+	proxy := proxytest.StartHTTP(t, proxytest.HTTPOptions{NoConnect: true, DropHeaders: []string{KeyHeader}})
+	c := dial(t, ts, DialConfig{Proxy: proxy.ProxyFunc(), Hold: time.Second})
+	echo(ts.accept(t))
+	roundTrip(t, c, randomBytes(61, 256<<10), 20*time.Second)
 }
 
 // A client with a token (8 MiB window) and a broker serving without one

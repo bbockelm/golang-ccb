@@ -10,7 +10,7 @@ import (
 )
 
 func TestRoundTripEveryType(t *testing.T) {
-	for _, typ := range []Type{SYN, DATA, ACK, Heartbeat, FIN, Error, ROLL, POLL} {
+	for _, typ := range []Type{SYN, DATA, ACK, Heartbeat, FIN, Error, ROLL, POLL, KEY} {
 		f := Frame{Type: typ, Flags: 0x5a, Seq: 1<<40 + 3, DataOff: 1<<50 + 7, Payload: []byte("payload-" + typ.String())}
 		enc := f.AppendTo([]byte("prefix"))
 		if !bytes.HasPrefix(enc, []byte("prefix")) {

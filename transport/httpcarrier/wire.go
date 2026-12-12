@@ -18,7 +18,7 @@
 // Bodies are sequences of transport/frame frames, and control data travels in
 // them rather than in query strings. The session ID is in the path,
 // <base>/<id>; each session also has a key, sent with every request after the
-// SYN in KeyHeader.
+// SYN in KeyHeader and in a KEY frame leading the body.
 //
 // The server side is a handler mounted on the WebSocket carrier's listener
 // (wscarrier.ListenConfig.Mount), so both carriers share one port, one session

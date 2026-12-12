@@ -144,7 +144,8 @@ func (s *Server) Sessions() int {
 // session is one client's pipe and its bookkeeping.
 type session struct {
 	id      string
-	limited bool   // counted among the sessions not yet in use opened without a token
+	limited bool // counted among the sessions not yet in use opened without a token
+	keyRaw  [sessionKeyLen]byte
 	key     string // hex; every request after the SYN must carry it
 	p       *pipe
 	source  string
@@ -317,6 +318,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: key}
 	sess.id = answer.sessionID()
 	sess.key = answer.sessionKey()
+	sess.keyRaw = key
 
 	s.mu.Lock()
 	s.sessions[sess.id] = sess
@@ -344,24 +346,46 @@ func (s *Server) lookup(id string) *session {
 
 func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
 	sess := s.lookup(id)
-	// A request without the session's key is answered exactly as one for a
-	// session that does not exist, and touches nothing.
-	if sess == nil || subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) != 1 {
-		refuse(w, http.StatusNotFound, "unknown or expired session")
+	unknown := func() { refuse(w, http.StatusNotFound, "unknown or expired session") }
+	if sess == nil {
+		unknown()
 		return
 	}
-	sess.begin()
-	defer sess.end()
-
-	body, ok := s.readBody(w, r)
-	if !ok {
+	// The session's key comes in KeyHeader and, for a path that drops headers
+	// it does not know, in a KEY frame leading the body. A request with neither
+	// is answered exactly as one for a session that does not exist, and
+	// touches nothing.
+	headerOK := subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) == 1
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+	if err != nil {
+		if !headerOK {
+			unknown()
+			return
+		}
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
+		} else {
+			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
+		}
 		return
 	}
 	frames, err := decodeAll(body)
+	bodyOK := err == nil && len(frames) > 0 && frames[0].Type == frame.KEY &&
+		subtle.ConstantTimeCompare(frames[0].Payload, sess.keyRaw[:]) == 1
+	if !headerOK && !bodyOK {
+		unknown()
+		return
+	}
+	// The read deadline is lifted only now: a held poll outlives the server's
+	// ReadTimeout, which would otherwise cancel it.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	if err != nil {
 		refuse(w, http.StatusBadRequest, "malformed request body: "+err.Error())
 		return
 	}
+	sess.begin()
+	defer sess.end()
 	sess.confirm()
 
 	var poll *pollParams
@@ -395,7 +419,7 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 			s.remove(sess, err)
 			refuse(w, http.StatusOK, "session ended")
 			return
-		case frame.Heartbeat:
+		case frame.Heartbeat, frame.KEY:
 		default:
 			refuse(w, http.StatusBadRequest, fmt.Sprintf("unexpected %s frame in a session", f.Type))
 			return

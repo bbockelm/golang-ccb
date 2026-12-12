@@ -247,6 +247,9 @@ type HTTPOptions struct {
 	// CutAfter answers 504 to any request the endpoint has not finished
 	// answering within this long, as a load balancer's idle timeout does.
 	CutAfter time.Duration
+	// DropHeaders are request headers removed before forwarding, as a proxy
+	// that passes only the headers it knows does.
+	DropHeaders []string
 }
 
 // HTTPProxy is an in-process HTTP proxy that understands, and so can get in
@@ -420,6 +423,9 @@ func (p *HTTPProxy) forward(w http.ResponseWriter, r *http.Request, scheme, host
 	out.URL.Host = host
 	out.Host = host
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		out.Header.Del(h)
+	}
+	for _, h := range p.opts.DropHeaders {
 		out.Header.Del(h)
 	}
 	resp, err := p.up.RoundTrip(out)

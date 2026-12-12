@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -324,9 +325,18 @@ func openSession(ctx context.Context, cfg DialConfig, hc *http.Client) (synParam
 	return synParams{}, fmt.Errorf("httpcarrier: the session answer from %s carried no SYN", cfg.URL)
 }
 
-// newRequest builds a carrier POST. key is the session's key, sent with every
-// request after the SYN; "" for the SYN itself.
+// newRequest builds a carrier POST. key is the session's key, hex-encoded,
+// sent with every request after the SYN, both in KeyHeader and as a KEY frame
+// leading the body, for a path that drops headers it does not know; "" for the
+// SYN itself.
 func newRequest(ctx context.Context, u, key string, body []byte) (*http.Request, error) {
+	if key != "" {
+		raw, err := hex.DecodeString(key)
+		if err != nil {
+			return nil, fmt.Errorf("httpcarrier: bad session key: %w", err)
+		}
+		body = append((&frame.Frame{Type: frame.KEY, Payload: raw}).AppendTo(nil), body...)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("httpcarrier: %w", err)

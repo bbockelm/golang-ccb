@@ -31,6 +31,7 @@ const (
 	Error     Type = 6 // abort the whole pipe; payload = UTF-8 reason
 	ROLL      Type = 7 // fstun: last frame in a segment; payload = uint32 next segment index
 	POLL      Type = 8 // httpcarrier: ask for downstream data; payload is the poll parameters
+	KEY       Type = 9 // httpcarrier: the session's key, leading a request's body
 )
 
 func (t Type) String() string {
@@ -51,6 +52,8 @@ func (t Type) String() string {
 		return "ROLL"
 	case POLL:
 		return "POLL"
+	case KEY:
+		return "KEY"
 	default:
 		return fmt.Sprintf("frame.Type(%d)", uint8(t))
 	}

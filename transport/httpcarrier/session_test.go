@@ -3,6 +3,7 @@ package httpcarrier
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -460,6 +461,32 @@ func TestRequestsWithoutTheKeyDoNotKeepASessionAlive(t *testing.T) {
 		synctest.Wait()
 		if b.srv.Sessions() != 0 {
 			t.Fatal("requests without the key kept the session alive")
+		}
+	})
+}
+
+// The key also travels in a KEY frame leading each request's body, so a path
+// that drops headers it does not know still works.
+func TestTheKeyAlsoTravelsInTheBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		raw, _ := hex.DecodeString(s.key)
+		keyFrame := &frame.Frame{Type: frame.KEY, Payload: raw}
+		rec := b.post(t, bubbleSession{path: s.path}, keyFrame, ackParams{limit: DefaultWindow}.frame(), &frame.Frame{Type: frame.DATA, Payload: []byte("no header")})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("a request carrying its key only in the body answered %d", rec.Code)
+		}
+		conn := <-b.conns
+		got := make([]byte, 16)
+		if n, err := conn.Read(got); err != nil || string(got[:n]) != "no header" {
+			t.Fatalf("read %q, %v", got[:n], err)
+		}
+		wrong := append([]byte(nil), raw...)
+		wrong[0] ^= 1
+		if rec := b.post(t, bubbleSession{path: s.path}, &frame.Frame{Type: frame.KEY, Payload: wrong}, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusNotFound {
+			t.Fatalf("a wrong key in the body answered %d, want 404", rec.Code)
 		}
 	})
 }
