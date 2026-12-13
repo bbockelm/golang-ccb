@@ -332,6 +332,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		s.log.Warn("proxy-connect denied", "remote", c.RemoteAddr, "error", err)
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
+	s.notePipeAuthorized(c)
 	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
 		rt.limited(err)

@@ -820,6 +820,22 @@ func (s *Server) authorize(c *cedarserver.Conn, command int) error {
 	return fmt.Errorf("authorization denied for command %d from %s (user %q)", command, c.RemoteAddr, user)
 }
 
+// notePipeAuthorized records, for a command that arrived over a carrier pipe,
+// that the pipe's peer has been authorized: the command was authorized at
+// DAEMON or an ADVERTISE_* level (CCB_REGISTER, CCB_PROXY_CONNECT) by a peer
+// that authenticated. The pipe's transport then lifts the limits it started
+// with, and the pipe's probation ends. A session that did not authenticate
+// does not count, however the policy treats it.
+func (s *Server) notePipeAuthorized(c *cedarserver.Conn) {
+	if c.Negotiation == nil || !c.Negotiation.Authentication || c.Negotiation.User == "" {
+		return
+	}
+	conn := c.Stream.GetConnection()
+	if _, onPipe := carrier.PipeIDOf(conn); onPipe && carrier.AuthorizePipe(conn) {
+		s.log.Debug("carrier pipe authorized", "remote", c.RemoteAddr, "user", c.Negotiation.User)
+	}
+}
+
 // peerIP extracts the IP from a "host:port" peer address, returning nil if it
 // cannot be parsed.
 func peerIP(remoteAddr string) net.IP {
@@ -840,6 +856,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		s.log.Warn("register denied", "remote", c.RemoteAddr, "error", err)
 		return err
 	}
+	s.notePipeAuthorized(c)
 	// Rate and cap before anything else: a refused registration is closed
 	// unanswered, and the daemon's CCB client retries it later.
 	conn := c.Stream.GetConnection()
