@@ -190,7 +190,8 @@ func TestAdmitRefusal(t *testing.T) {
 	})
 }
 
-// Requests refused for their token are reported, by kind.
+// Carrier requests refused for their token are reported, by kind; a request
+// that is no carrier attempt is not.
 func TestRejectedRequests(t *testing.T) {
 	ra := newRecordingAdmit()
 	_, base := listenLocal(t, ListenConfig{Verify: staticVerifier("good"), Admit: ra.admit, Rejected: ra.reject})
@@ -205,10 +206,16 @@ func TestRejectedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
+	// The GET with neither a token nor an upgrade -- a health check -- is
+	// answered and not reported. A fourth, reported request marks that the
+	// GET has been handled.
+	if a := upgradeRequest(t, base, "wrong"); a.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("a bad token got %d", a.StatusCode)
+	}
 	ra.waitFor(t, "three rejections", func() bool { return len(ra.rejected) == 3 })
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	want := []Rejection{RejectBadToken, RejectNoToken, RejectNotCarrier}
+	want := []Rejection{RejectBadToken, RejectNoToken, RejectBadToken}
 	for i, w := range want {
 		if ra.rejected[i] != w {
 			t.Errorf("rejection %d = %v, want %v", i, ra.rejected[i], w)

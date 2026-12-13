@@ -78,9 +78,9 @@ func (s *carrierSet) has(id uint64) bool {
 // allocated when the pipe comes up and released when it goes, so a contact
 // naming a dead carrier resolves to nothing.
 func (s *Server) CarrierHooks() carrier.PipeHooks {
-	var silent, flooded func(net.Conn)
+	var silent, overrun func(net.Conn)
 	if s.pipes != nil {
-		silent, flooded = s.pipes.silent, s.pipes.flooded
+		silent, overrun = s.pipes.silent, s.pipes.overrun
 	}
 	return carrier.PipeHooks{
 		Open: func(pipeID uint64) {
@@ -99,7 +99,7 @@ func (s *Server) CarrierHooks() carrier.PipeHooks {
 			}
 		},
 		Silent:  silent,
-		Flooded: flooded,
+		Overrun: overrun,
 	}
 }
 

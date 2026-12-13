@@ -115,20 +115,6 @@ type ListenConfig struct {
 	// Rejected, if set, is told of each carrier request refused for its
 	// credential or its form.
 	Rejected func(remote string, why Rejection)
-	// UnauthorizedSocketBuffer is, when serving without a token, the size in
-	// bytes each accepted connection's kernel receive and send buffers
-	// (SO_RCVBUF, SO_SNDBUF) are set to as it is accepted, until a pipe on it
-	// is authorized; they are then set to AuthorizedSocketBuffer. Zero takes
-	// the Default* sizes; negative leaves the kernel's buffers alone. The
-	// buffers are set on the accepted connection, never on the listening
-	// socket, so the TCP window scale negotiated in the handshake is the
-	// kernel's own.
-	UnauthorizedSocketBuffer int
-	AuthorizedSocketBuffer   int
-	// SetSocketBuffer sets one accepted connection's buffers to size; nil
-	// sets them on a connection with SetReadBuffer and SetWriteBuffer (a
-	// *net.TCPConn) and does nothing to any other. For tests.
-	SetSocketBuffer func(c net.Conn, size int)
 	// Mount, if set, builds a handler for the requests on Path that are not
 	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
 	// how a second carrier shares this listener's port, session limits,
@@ -166,13 +152,6 @@ type Admission struct {
 	// reporting whether one was free. Release returns it.
 	Acquire func(source string) bool
 	Release func(source string)
-	// RaiseBuffers raises the socket buffers of the connection a request
-	// arrived on to an authorized pipe's (see
-	// ListenConfig.UnauthorizedSocketBuffer); a mounted carrier calls it for
-	// each request of a session whose peer is authorized. It does nothing
-	// when the buffers are left alone, and after the first call for a
-	// connection.
-	RaiseBuffers func(ctx context.Context)
 	// Admit, Screen and Rejected are the listener's (see ListenConfig); each
 	// may be nil.
 	Admit    func(remote string) (Ticket, error)
@@ -213,9 +192,8 @@ const (
 	// RejectNoToken: a carrier request -- a WebSocket upgrade, or a
 	// well-formed SYN -- without the token the listener requires.
 	RejectNoToken
-	// RejectNotCarrier: a request on the carrier path that is not a carrier
-	// request: a malformed SYN, or neither a token nor an upgrade where a
-	// token is required.
+	// RejectNotCarrier: a POST to the carrier path whose body is not a
+	// carrier SYN.
 	RejectNotCarrier
 )
 
@@ -229,73 +207,6 @@ func (r Rejection) String() string {
 		return "not_carrier"
 	}
 	return fmt.Sprintf("rejection(%d)", int(r))
-}
-
-// Socket buffer sizes for a listener serving without a token (see
-// ListenConfig.UnauthorizedSocketBuffer). The authorized size is final: on
-// Linux, setting a buffer turns off the kernel's autotuning of it, and the
-// kernel caps it at net.core.rmem_max / wmem_max.
-const (
-	DefaultUnauthorizedSocketBuffer = 32 << 10
-	DefaultAuthorizedSocketBuffer   = 4 << 20
-)
-
-// setSocketBuffer is ListenConfig.SetSocketBuffer's default.
-func setSocketBuffer(c net.Conn, size int) {
-	b, ok := c.(interface {
-		SetReadBuffer(int) error
-		SetWriteBuffer(int) error
-	})
-	if !ok {
-		return
-	}
-	_ = b.SetReadBuffer(size)
-	_ = b.SetWriteBuffer(size)
-}
-
-// bufListener starts each accepted connection with small socket buffers.
-type bufListener struct {
-	net.Listener
-	small, large int
-	set          func(net.Conn, int)
-}
-
-func (l *bufListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	l.set(c, l.small)
-	return &bufConn{Conn: c, large: l.large, set: l.set}, nil
-}
-
-// bufConn is an accepted connection whose buffers are raised once, when a
-// pipe on it is authorized.
-type bufConn struct {
-	net.Conn
-	large  int
-	set    func(net.Conn, int)
-	raised atomic.Bool
-}
-
-func (c *bufConn) raise() {
-	if c.raised.CompareAndSwap(false, true) {
-		c.set(c.Conn, c.large)
-	}
-}
-
-// connKey is the request-context key for the connection a request arrived on.
-type connKey struct{}
-
-// raiseBuffers raises the buffers of the connection ctx's request arrived on.
-func raiseBuffers(ctx context.Context) {
-	c, _ := ctx.Value(connKey{}).(net.Conn)
-	if tc, ok := c.(interface{ NetConn() net.Conn }); ok {
-		c = tc.NetConn() // a *tls.Conn
-	}
-	if bc, ok := c.(*bufConn); ok {
-		bc.raise()
-	}
 }
 
 // DefaultRetryAfter is the Retry-After sent with a refusal that names no
@@ -482,20 +393,6 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	if cfg.ReadLimit > 0 {
 		l.authReadLimit = cfg.ReadLimit
 	}
-	served := inner
-	if cfg.Verify == nil && cfg.UnauthorizedSocketBuffer >= 0 {
-		bl := &bufListener{Listener: inner, small: cfg.UnauthorizedSocketBuffer, large: cfg.AuthorizedSocketBuffer, set: cfg.SetSocketBuffer}
-		if bl.small == 0 {
-			bl.small = DefaultUnauthorizedSocketBuffer
-		}
-		if bl.large <= 0 {
-			bl.large = DefaultAuthorizedSocketBuffer
-		}
-		if bl.set == nil {
-			bl.set = setSocketBuffer
-		}
-		served = bl
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, l.handle)
 	if cfg.Mount != nil {
@@ -512,7 +409,6 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 			Admit:            cfg.Admit,
 			Screen:           cfg.Screen,
 			Rejected:         cfg.Rejected,
-			RaiseBuffers:     raiseBuffers,
 			Deliver:          l.deliver,
 			Done:             ctx.Done(),
 		})
@@ -524,12 +420,9 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		}
 	}
 	l.srv = &http.Server{
-		Handler:     mux,
-		TLSConfig:   cfg.TLS,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, connKey{}, c)
-		},
+		Handler:           mux,
+		TLSConfig:         cfg.TLS,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: orDuration(cfg.ReadHeaderTimeout, DefaultReadHeaderTimeout),
 		ReadTimeout:       orDuration(cfg.ReadTimeout, DefaultReadTimeout),
 		IdleTimeout:       orDuration(cfg.IdleTimeout, DefaultIdleTimeout),
@@ -537,9 +430,9 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	go func() {
 		var serveErr error
 		if cfg.TLS != nil {
-			serveErr = l.srv.ServeTLS(served, "", "")
+			serveErr = l.srv.ServeTLS(inner, "", "")
 		} else {
-			serveErr = l.srv.Serve(served)
+			serveErr = l.srv.Serve(inner)
 		}
 		_ = serveErr // Serve returns on Close; nothing to do
 	}()
@@ -564,11 +457,12 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		token := BearerToken(r)
 		if token == "" {
 			ticket.Done()
-			why := RejectNoToken
-			if !isUpgrade(r) {
-				why = RejectNotCarrier
+			// Only an upgrade is a carrier attempt. A bare request -- an
+			// uptime or load-balancer health check -- is answered and left
+			// alone.
+			if isUpgrade(r) {
+				l.reject(r, RejectNoToken)
 			}
-			l.reject(r, why)
 			http.Error(w, "missing bearer token", http.StatusUnauthorized)
 			return
 		}
@@ -622,11 +516,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 			limit = -1
 		}
 		c.SetReadLimit(limit)
-		ctx := r.Context()
-		wc.onAuthorize = func() {
-			c.SetReadLimit(l.authReadLimit)
-			raiseBuffers(ctx)
-		}
+		wc.onAuthorize = func() { c.SetReadLimit(l.authReadLimit) }
 		wc.freeUnauthorized = l.freeUnauthorized
 	}
 	released = true // wc owns the slot from here

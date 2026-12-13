@@ -7,7 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -260,51 +261,103 @@ func handshake(t *testing.T, conn net.Conn, command int) {
 	}
 }
 
-// Through a real broker, over both carriers: each connection to the carrier
-// port starts with small socket buffers, and a connection carrying an
-// authorized pipe -- for HTTPS, a request of an authorized session -- gets
-// the authorized size.
-func TestCarrierSocketBuffers(t *testing.T) {
-	for _, scheme := range []string{"ws", "https"} {
-		t.Run(scheme, func(t *testing.T) {
-			var mu sync.Mutex
-			sets := map[net.Conn][]int{}
-			_, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
-				c.carrierSetSocketBuffer = func(conn net.Conn, size int) {
-					mu.Lock()
-					defer mu.Unlock()
-					sets[conn] = append(sets[conn], size)
-				}
-			})
-			url := wsURL
-			if scheme == "https" {
-				url = pollURL(wsURL)
+// With the probation off, pipes that are never authorized do not hold their
+// source's pending places: more of them than the pending cap open from one
+// address.
+func TestCarrierProbationOffHoldsNoPending(t *testing.T) {
+	lim := lockoutLimits(BanEnforce)
+	lim.Default.MaxPending = 2
+	srv, wsURL := startAdmissionBroker(t, lim, func(c *Config) { c.CarrierPipeProbationOff = true })
+	for range 4 {
+		openPipe(t, wsURL)
+	}
+	if n := pendingFrom(srv.limits, "127.0.0.1"); n != 0 {
+		t.Fatalf("%d pending places held by pipes with the probation off", n)
+	}
+}
+
+// With a token required, plain GETs on the carrier path -- an uptime or
+// load-balancer health check -- are answered and not scored, and a node
+// from the same address still gets its tunnel.
+func TestCarrierHealthChecksAreNotScored(t *testing.T) {
+	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
+		c.CarrierUnauthenticated = false
+		c.CarrierTokenVerify = func(_ context.Context, tok string) (string, error) {
+			if tok != "good" {
+				return "", errors.New("bad token")
 			}
-			md := authorizedPipe(t, url)
-			raised := func() bool {
-				mu.Lock()
-				defer mu.Unlock()
-				for _, s := range sets {
-					if len(s) == 2 && s[0] == wscarrier.DefaultUnauthorizedSocketBuffer && s[1] == wscarrier.DefaultAuthorizedSocketBuffer {
-						return true
-					}
-				}
-				return false
-			}
-			// An HTTPS session's connections are raised by its next requests.
+			return "node", nil
+		}
+	})
+	httpURL := "http" + strings.TrimPrefix(wsURL, "ws")
+	for range 50 {
+		resp, err := http.Get(httpURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("a health check got %d", resp.StatusCode)
+		}
+	}
+	if lv := repLevel(srv.limits, "127.0.0.1", trackProbe) + repLevel(srv.limits, "127.0.0.1", trackAuth); lv != 0 {
+		t.Fatalf("health checks scored %v", lv)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Token: "good", Proxy: wscarrier.NoProxy})
+	if err != nil {
+		t.Fatalf("a node with a valid token was refused after the health checks: %v", err)
+	}
+	_ = c.Close()
+}
+
+// An inside broker whose pipe, each time it comes up, carries a burst of
+// outbound connections queued while it was down -- more than the stream cap,
+// each closing as a CEDAR client does when the broker closes it -- keeps its
+// pipe, is not scored, and is never locked out, however many times it
+// reconnects.
+func TestCarrierReconnectBurstsAreNotScored(t *testing.T) {
+	srv, wsURL := startAdmissionBroker(t, DefaultLimits(), nil)
+	const burst = 40
+	for cycle := range 5 {
+		md := openPipe(t, wsURL)
+		var refused atomic.Int32
+		var opened []net.Conn
+		for range burst {
 			st, err := md.Open(t.Context())
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("cycle %d: %v", cycle, err)
 			}
-			t.Cleanup(func() { _ = st.Close() })
-			waitUntil(t, "a connection's buffers to be raised", raised)
-			mu.Lock()
-			defer mu.Unlock()
-			for c, s := range sets {
-				if s[0] != wscarrier.DefaultUnauthorizedSocketBuffer {
-					t.Errorf("connection %v started at %d, want %d", c.RemoteAddr(), s[0], wscarrier.DefaultUnauthorizedSocketBuffer)
+			opened = append(opened, st)
+			go func() {
+				// A refused stream reads EOF at once; an accepted one reads
+				// nothing until the test closes it.
+				if _, err := st.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
+					refused.Add(1)
+					_ = st.Close()
 				}
-			}
+			}()
+		}
+		waitUntil(t, "the streams over the cap to be refused", func() bool {
+			return int(refused.Load()) == burst-carrier.DefaultUnauthorizedStreams
 		})
+		if md.Closed() {
+			t.Fatalf("cycle %d: the burst closed the pipe", cycle)
+		}
+		for _, st := range opened {
+			_ = st.Close()
+		}
+		_ = md.Close()
 	}
+	if lv := repLevel(srv.limits, "127.0.0.1", trackProbe); lv != 0 {
+		t.Fatalf("reconnect bursts scored %v: %v", lv, repReasons(srv.limits, "127.0.0.1", trackProbe))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+	if err != nil {
+		t.Fatalf("after five reconnect bursts the address is refused: %v", err)
+	}
+	_ = c.Close()
 }
