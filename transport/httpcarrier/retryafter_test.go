@@ -3,6 +3,7 @@ package httpcarrier
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -36,14 +37,20 @@ func secs(d time.Duration) string {
 
 // Refusals for capacity are given the times of the schedule for the limit
 // that refused them: a first request with no session slot free, and a SYN
-// with none, the session schedule; a first request with the sessions not yet
-// authorized at their limit, the schedule for those.
+// with none, what the listener's SessionRefused gives for the source; a
+// first request with the sessions not yet authorized at their limit, the
+// schedule for those.
 func TestBusyRetryAfterIsScheduled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
 		// The bubble's clock is frozen; ref replays what each schedule gives.
-		b.srv.cfg.Admission.SessionSchedule = wscarrier.NewSchedule(nil, 1)
+		sessions := wscarrier.NewSchedule(nil, 1)
+		var refusedFor []string
+		b.srv.cfg.Admission.SessionRefused = func(source string) time.Duration {
+			refusedFor = append(refusedFor, source)
+			return sessions.Refuse()
+		}
 		b.srv.cfg.Admission.UnauthorizedSchedule = wscarrier.NewSchedule(nil, 1)
 		ref := wscarrier.NewSchedule(nil, 1)
 		b.refuse.Store(true)
@@ -58,6 +65,9 @@ func TestBusyRetryAfterIsScheduled(t *testing.T) {
 			t.Fatalf("a SYN with no slot free answered %d, Retry-After %q; want 503, %q", rec.Code, rec.Header().Get("Retry-After"), want)
 		}
 		b.srv.cfg.Admission.Available = nil
+		if len(refusedFor) != 31 || refusedFor[0] != refusedFor[30] || refusedFor[0] == "" {
+			t.Fatalf("SessionRefused was asked for %d refusals, sources %q..%q; want 31 for the request's source", len(refusedFor), refusedFor[0], refusedFor[len(refusedFor)-1])
+		}
 		b.refuse.Store(false)
 		b.full.Store(true)
 		unauth := wscarrier.NewSchedule(nil, 1)
@@ -70,21 +80,41 @@ func TestBusyRetryAfterIsScheduled(t *testing.T) {
 	})
 }
 
-// A first request refused because too many sessions started lately is told
-// when the earliest of them can no longer be replayed, and a session can
-// start.
+// First requests refused because too many sessions started lately are each
+// told when the next place in the used set frees, in the order the IDs in it
+// expire: one place per refusal, the last told the latest expiry.
 func TestUsedIDsFullRetryAfter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		s := b.open(t)
+		now := time.Now()
 		b.srv.mu.Lock()
-		b.srv.used = newUsedIDs(1, time.Now())
-		b.srv.used.add("an earlier session", time.Now().Add(20*time.Second))
+		b.srv.used = newUsedIDs(3, now)
+		b.srv.used.add("a", now.Add(20*time.Second))
+		b.srv.used.add("b", now.Add(20*time.Second))
+		b.srv.used.add("c", now.Add(25*time.Second))
 		b.srv.mu.Unlock()
-		rec := b.post(t, s, ackParams{limit: DefaultWindow}.frame())
-		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "21" {
-			t.Fatalf("with the used-ID set full: %d, Retry-After %q; want 503, 21", rec.Code, rec.Header().Get("Retry-After"))
+		for i, want := range []string{"21", "21", "26", "26"} {
+			rec := b.post(t, b.open(t), ackParams{limit: DefaultWindow}.frame())
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+				t.Fatalf("refusal %d with the used-ID set full: %d, Retry-After %q; want 503, %s", i, rec.Code, rec.Header().Get("Retry-After"), want)
+			}
+		}
+		// Once the first two have expired and been forgotten, the two
+		// refusals told their time have had their places: the next is told
+		// the third place after those still promised, not the fifth.
+		time.Sleep(22 * time.Second) // the janitor prunes them, in the bubble's time
+		synctest.Wait()
+		now = time.Now()
+		b.srv.mu.Lock()
+		b.srv.used.max = 5
+		for i, after := range []time.Duration{40, 45, 50, 55} {
+			b.srv.used.add(fmt.Sprintf("later %d", i), now.Add(after*time.Second))
+		}
+		b.srv.mu.Unlock()
+		rec := b.post(t, b.open(t), ackParams{limit: DefaultWindow}.frame())
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "46" {
+			t.Fatalf("after two places freed: %d, Retry-After %q; want 503, 46", rec.Code, rec.Header().Get("Retry-After"))
 		}
 	})
 }

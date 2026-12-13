@@ -370,3 +370,31 @@ func TestTooLargeMessageRejected(t *testing.T) {
 		t.Fatalf("rejections %v, want one too_large for the unauthorized pipe only", ra.rejected)
 	}
 }
+
+// Refusals at a source's own MaxPerSource are spread on that source's
+// schedule, not the session limit's: one source over its cap does not set
+// the Retry-After every other source is told.
+func TestPerSourceSessionCapHasItsOwnSchedule(t *testing.T) {
+	clk := newFakeClock()
+	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, MaxSessions: 100, MaxPerSource: 1, Clock: clk.now})
+	c, err := dialUnauth(t, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { go c.Close() }()
+	acceptOne(t, ln)
+	var last string
+	for i := range 20 {
+		a := upgradeRequest(t, base, "")
+		if a.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("upgrade %d past the per-source cap got %d", i, a.StatusCode)
+		}
+		last = a.Header.Get("Retry-After")
+	}
+	if last == "1" {
+		t.Fatal("the source's refusals were not spread on its schedule")
+	}
+	if d := ln.sessionSched.RetryAfter(); d != MinRetryAfter {
+		t.Fatalf("after one source's refusals at its own cap, the session limit would tell any other source %v", d)
+	}
+}

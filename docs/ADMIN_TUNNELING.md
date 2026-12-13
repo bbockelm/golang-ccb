@@ -1057,7 +1057,9 @@ not yet authorized have a limit of their own, half `CCB_CARRIER_MAX_SESSIONS`
 (at least 256); past it a new connection is refused with `Retry-After` and the
 glidein's broker tries again shortly. With `CCB_CARRIER_PIPE_PROBATION = 0`, a
 connection that is never authorized keeps its place in that limit until it
-closes. With a token none of this applies: the
+closes, and nothing else bounds how many one address holds: set
+`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` there unless every glidein arrives
+through one proxy. With a token none of this applies: the
 token was checked when the connection was made.
 
 Expect a different symptom from a bad credential. It used to fail the dial with

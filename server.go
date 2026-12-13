@@ -447,6 +447,9 @@ type Server struct {
 	limits *limiter // rate limits and caps (see limiter.go)
 	// pipes admits the HTTP carrier listener's pipes (carrier_admission.go).
 	pipes *pipeAdmitter
+	// afterRegisterReply, if set, runs once a registration has been
+	// answered. For tests.
+	afterRegisterReply func()
 
 	stats *brokerStats // published by PublishStats (see stats.go)
 
@@ -1035,6 +1038,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	if err := t.write(ctx, reply); err != nil {
 		s.removeTarget(t)
 		return fmt.Errorf("register: reply: %w", err)
+	}
+	if s.afterRegisterReply != nil {
+		s.afterRegisterReply()
 	}
 	rt.end(TraceOK)
 	if reused {

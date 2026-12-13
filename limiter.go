@@ -17,6 +17,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // defaultClassName labels sources in no configured class.
@@ -78,6 +79,22 @@ type LimitError struct {
 	Wait time.Duration
 	// AtCap marks a refusal by a cap on what is held at once.
 	AtCap bool
+
+	// spreadOn and refusedAt are the bucket shared by many sources that
+	// refused a rate, and when: spreadWait gives the refusal a place on its
+	// tail. Refusals that tell no one a Retry-After never take one.
+	spreadOn  *bucket
+	refusedAt time.Time
+}
+
+// spreadWait sets Wait to a place on the shared bucket's tail, for a
+// refusal about to tell its peer a Retry-After. It does nothing for a
+// refusal on a source's own bucket, whose Wait is already its own.
+func (e *LimitError) spreadWait() {
+	if e.spreadOn != nil {
+		e.Wait = e.spreadOn.waitFor(e.refusedAt, e.Wait)
+		e.spreadOn = nil
+	}
 }
 
 // RetryAfter is how long the refused peer should wait: until its lockout
@@ -202,8 +219,10 @@ type bucket struct {
 	tail   time.Time
 }
 
-// maxSpreadWait caps the wait a refusal on a shared bucket is given.
-const maxSpreadWait = 5 * time.Minute
+// maxSpreadWait caps how far past the bucket's own delay the spread puts a
+// refusal on a shared bucket, as wscarrier.MaxScheduledRetryAfter caps a
+// schedule's.
+const maxSpreadWait = wscarrier.MaxScheduledRetryAfter
 
 // waitFor is how long a refusal at now should wait, delay being when the
 // bucket would admit it: delay itself for a source's own bucket, and the
@@ -218,7 +237,7 @@ func (b *bucket) waitFor(now time.Time, delay time.Duration) time.Duration {
 	if b.tail.Before(earliest) {
 		b.tail = earliest
 	}
-	if limit := now.Add(maxSpreadWait); b.tail.After(limit) {
+	if limit := now.Add(max(maxSpreadWait, delay)); b.tail.After(limit) {
 		b.tail = limit
 	}
 	d := b.tail.Sub(now)
@@ -491,7 +510,8 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 			cancelAll()
 			e := l.refuse(kind, b, eps)
 			if b.rate.Limited() {
-				e.Wait = b.waitFor(now, time.Duration(float64(time.Second)/b.rate.PerSecond))
+				e.Wait = time.Duration(float64(time.Second) / b.rate.PerSecond)
+				e.spreadOn, e.refusedAt = b, now
 			}
 			return e
 		}
@@ -503,7 +523,8 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	if delay > maxWait {
 		cancelAll()
 		e := l.refuse(kind, worst, eps)
-		e.Wait = worst.waitFor(now, delay)
+		e.Wait = delay
+		e.spreadOn, e.refusedAt = worst, now
 		return e
 	}
 	if delay <= 0 {

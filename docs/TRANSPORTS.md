@@ -493,11 +493,12 @@ WebSocket dial fell back to the HTTPS carrier, the longer of the two
 refusals' `Retry-After` counts. A `503` without the broker's `X-HTC-CCB`
 header came from something in the path and does not count. The broker's
 `Retry-After` is the time left on a lockout; the time until a rate limit
-admits, spread at the rate for one a class or the broker shares; the time
-until the earliest used ID expires, when the used-ID set is full; or, for a
-full limit (sessions, pipes not yet authorized, and a source's own pending
-and not-yet-authorized caps), a time on that limit's schedule, as
-RATE_LIMITS.md "Carrier pipes" describes. `Retry-After` is read in seconds
+admits, spread at the rate for one a class or the broker shares; when the
+used-ID set is full, the time the next place in it frees, after those
+already promised to earlier refusals; or, for a full limit (sessions, pipes
+not yet authorized, and a source's own `CCB_CARRIER_MAX_PER_SOURCE`, pending
+and not-yet-authorized caps), a time on that limit's schedule, at most ten
+seconds away, as RATE_LIMITS.md "Carrier pipes" describes. `Retry-After` is read in seconds
 or as an HTTP date. A broker that
 restarts no longer recognises the IDs it handed out: their requests are answered
 `404`, and the client dials again. A

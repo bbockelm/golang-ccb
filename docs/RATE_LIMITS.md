@@ -108,18 +108,22 @@ Requests within an established HTTPS carrier session are not admitted again.
 
 A refusal because a limit on what is held at once is full is given a time on
 that limit's schedule: the first refusal is told one second, and each later
-one a little more, at the rate the limit can admit pipes -- its size over how
-long a place in it has lately been held -- so that when every inside broker
-reconnects at once they are told to come back spread over the time the
-broker needs, at most five minutes. The carrier's session limit and its
-limit on pipes not yet authorized each have their own schedule, which the
-class-wide pending cap and the class and broker-wide byte caps share with
-the latter; a source's own caps (pending, bytes held, and pipes not yet
-authorized) have one per source, sized by its `CCB_LIMIT_MAX_PENDING`, so
-one source's refusals do not set any other source's `Retry-After`. A refusal on a connect rate a
-class or the whole broker shares is likewise given times spread at that
-rate. Inside brokers wait at least the `Retry-After` before opening another
-pipe.
+one a little more, at the rate the limit can admit pipes, so that inside
+brokers reconnecting at once are told to come back spread out, at most ten
+seconds away. For the limit on pipes not yet authorized, and a source's own
+caps, that rate is the limit's size over how long a place in it has lately
+been held; for the session limit, whose sessions may last days, it is how
+often sessions have lately ended. The carrier's session limit and its limit
+on pipes not yet authorized each have their own schedule, and the
+class-wide pending cap and a source's fair share of the class and
+broker-wide byte caps share the latter; a source's own caps (pending, bytes
+held, pipes not yet authorized, and `CCB_CARRIER_MAX_PER_SOURCE`) have one
+per source, so one source's refusals do not set any other source's
+`Retry-After`. A
+carrier pipe refused on a connect rate a class or the whole broker shares
+is likewise given a time spread at that rate; TCP connections refused there
+are told nothing and take no place in it. Inside brokers wait at least the
+`Retry-After` before opening another pipe.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until
@@ -127,8 +131,11 @@ it closes. With `CCB_CARRIER_AUTH = token`, a pipe is authorized when its
 token is verified. Pending pipes share the per-source pending count with the
 source's TCP connections. With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes
 that are never authorized are expected, a pipe is checked against the
-pending cap as it opens but does not hold a place there. A locked-out
-source's HTTPS carrier SYN is refused too, before a session is offered.
+pending cap as it opens but does not hold a place there; nothing then bounds
+the pipes one source holds unauthorized except
+`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, which such a broker should set
+unless its tunnels all arrive through one proxy. A locked-out source's HTTPS
+carrier SYN is refused too, before a session is offered.
 
 Until a pipe is authorized it holds at most
 `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4) open at once. Each
@@ -138,9 +145,11 @@ whatever it sends before its peer closes it is read and discarded. The cap
 lifts when the pipe is authorized, and with `CCB_CARRIER_PIPE_PROBATION = 0`
 it applies only if set. A burst of streams past the cap -- outbound
 connections an inside broker queued while its pipe was down -- costs those
-connections a retry and nothing more. A pipe is closed if its peer sends
-more than 64 KiB on one refused stream (scored, below), or keeps more than
-256 refused streams open at once (not scored).
+connections a retry and never closes the pipe. While 4096 refused streams
+are still open the pipe takes no new ones until some close or it is
+authorized; meanwhile yamux holds up to 256 waiting and resets any past
+that. A pipe not yet authorized is closed if its peer sends more than 64 KiB
+on one refused stream (scored, below).
 
 The bytes the broker holds for a pipe until it is authorized count against
 the byte caps: see [Bytes held before authorization](#bytes-held-before-authorization).

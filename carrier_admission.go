@@ -76,16 +76,14 @@ type pipeAdmitter struct {
 	unauth map[srcKey]int
 	// scheds spreads the Retry-After of refusals at a source's own caps,
 	// for the sources refused lately; a broker-wide schedule fed by one
-	// source's refusals would set every source's Retry-After.
-	scheds map[srcKey]*wscarrier.Schedule
+	// source's refusals would set every source's Retry-After. A schedule
+	// takes the cap's size at each refusal, so a reconfiguration applies.
+	scheds *wscarrier.SourceSchedules
 }
-
-// maxSourceSchedules bounds the per-source schedules kept.
-const maxSourceSchedules = 4096
 
 func newPipeAdmitter(lim *limiter, maxUnauthPerSource int, holdPending bool) *pipeAdmitter {
 	return &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, holdPending: holdPending,
-		unauth: map[srcKey]int{}, scheds: map[srcKey]*wscarrier.Schedule{}}
+		unauth: map[srcKey]int{}, scheds: wscarrier.NewSourceSchedules(nil, wscarrier.MaxSourceSchedules)}
 }
 
 // admit is wscarrier.ListenConfig.Admit.
@@ -122,12 +120,17 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 	if err != nil {
 		a.freeUnauth(key)
 		var le *LimitError
-		if errors.As(err, &le) && le.AtCap && le.Scope == scopeSource.String() {
-			// The source's own pending or byte cap: its own schedule, not
-			// the broker-wide one. Both are freed as the source's pipes are
-			// authorized or close, so one schedule, sized by its pending
-			// cap, serves both.
-			le.AtCap, le.Wait = false, a.sourceRefused(key, a.lim.policy().classify(ep.addr).lim.MaxPending)
+		if errors.As(err, &le) {
+			if le.AtCap && le.Scope == scopeSource.String() {
+				// The source's own pending or byte cap: its own schedule,
+				// not the broker-wide one. Both are freed as the source's
+				// pipes are authorized or close, so one schedule, sized by
+				// its pending cap, serves both.
+				le.AtCap, le.Wait = false, a.sourceRefused(key, a.lim.policy().classify(ep.addr).lim.MaxPending)
+			}
+			// This refusal will tell its peer a Retry-After: on a rate many
+			// sources share, it takes its place on that rate's tail.
+			le.spreadWait()
 		}
 		return nil, err
 	}
@@ -144,33 +147,13 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 // sourceRefused is the Retry-After for a refusal at one of key's own caps,
 // of capacity places: the next time on the source's own schedule.
 func (a *pipeAdmitter) sourceRefused(key srcKey, capacity int) time.Duration {
-	a.mu.Lock()
-	sch := a.scheds[key]
-	if sch == nil {
-		if len(a.scheds) >= maxSourceSchedules {
-			// Forget the sources whose refusals are all behind them.
-			for k, s := range a.scheds {
-				if s.RetryAfter() <= wscarrier.MinRetryAfter {
-					delete(a.scheds, k)
-				}
-			}
-		}
-		if len(a.scheds) < maxSourceSchedules {
-			sch = wscarrier.NewSchedule(nil, capacity)
-			a.scheds[key] = sch
-		}
-	}
-	a.mu.Unlock()
-	return sch.Refuse() // a nil Schedule gives DefaultRetryAfter
+	return a.scheds.Refuse(key.class+"\x00"+key.source, capacity)
 }
 
 // sourceHeld notes how long a pipe from a source refused lately held its
 // places, for the source's schedule.
 func (a *pipeAdmitter) sourceHeld(key srcKey, d time.Duration) {
-	a.mu.Lock()
-	sch := a.scheds[key]
-	a.mu.Unlock()
-	sch.Held(d)
+	a.scheds.Held(key.class+"\x00"+key.source, d)
 }
 
 // screen is wscarrier.ListenConfig.Screen: it refuses a locked-out source.

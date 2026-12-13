@@ -341,3 +341,31 @@ func TestSharedRateRefusalsAreSpread(t *testing.T) {
 		}
 	}
 }
+
+// Refusals of plain TCP connections on a rate many sources share are closed
+// at accept and tell no one a Retry-After, so they take no place on that
+// rate's spread: a carrier pipe refused on the same rate afterwards is told
+// about when the rate next admits.
+func TestTCPRefusalsLeaveTheSharedTail(t *testing.T) {
+	lim := DefaultLimits()
+	lim.Total.Connect = Rate{PerSecond: 10, Burst: 10}
+	lm, _, _ := newRepLimiter(t, lim)
+	refused := 0
+	for i := range 3000 {
+		if _, err := lm.admitConn(connFrom(fmt.Sprintf("192.0.2.%d", i%250+1))); err != nil {
+			refused++
+		}
+	}
+	if refused == 0 {
+		t.Fatal("no TCP connection was refused")
+	}
+	a := newPipeAdmitter(lm, 0, true)
+	_, err := a.admit("198.51.100.1:1234")
+	var le *LimitError
+	if !errors.As(err, &le) {
+		t.Fatalf("admit = %v, want a refusal on the shared connect rate", err)
+	}
+	if d := le.RetryAfter(); d > time.Second {
+		t.Fatalf("a carrier pipe refused on a 10/s broker-wide rate after %d TCP refusals is told %v", refused, d)
+	}
+}
