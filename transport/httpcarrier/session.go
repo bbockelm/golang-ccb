@@ -2,8 +2,12 @@ package httpcarrier
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +16,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/frame"
@@ -43,62 +46,31 @@ type Server struct {
 	window  uint64
 	log     *slog.Logger
 
+	// secret derives each session's key from its ID. It is per process: a
+	// broker that restarts no longer recognises the IDs it handed out, and
+	// their clients redial.
+	secret [32]byte
+
 	mu       sync.Mutex
 	sessions map[string]*session
-
-	// unconfirmed counts sessions between their SYN and their first request.
-	unconfirmed atomic.Int64
-
-	// Sessions not yet in use that were opened without a token have a limit
-	// of their own; see pendingLimit.
-	pendMu     sync.Mutex
-	pending    int
-	pendingMax int
+	// used holds the IDs of sessions created, until each ID's expiry, so an ID
+	// starts a session once.
+	used map[string]time.Time
 }
-
-// pendingLimit sizes the limit on sessions not yet in use that were opened
-// without a token: a quarter of the listener's session limit (at least 64). A
-// node's first request follows its SYN within a round trip, so this bounds
-// the rate at which sessions are opened rather than how many there are.
-// Sessions opened with a verified token are bounded only by the listener's
-// session limit, and every session, in use or not, counts against
-// CCB_CARRIER_MAX_PER_SOURCE when that is set.
-func pendingLimit(maxSessions int) int { return max(64, maxSessions/4) }
-
-// reserve takes a place among the sessions not yet in use opened without a
-// token, reporting whether one was free.
-func (s *Server) reserve() bool {
-	s.pendMu.Lock()
-	defer s.pendMu.Unlock()
-	if s.pending >= s.pendingMax {
-		return false
-	}
-	s.pending++
-	return true
-}
-
-func (s *Server) unreserve() {
-	s.pendMu.Lock()
-	defer s.pendMu.Unlock()
-	s.pending--
-}
-
-// Unconfirmed reports the number of sessions not yet in use: answered SYNs
-// with no request since.
-func (s *Server) Unconfirmed() int { return int(s.unconfirmed.Load()) }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
 // closed, which ends every session.
 func Handler(cfg ServerConfig) *Server {
 	s := &Server{
-		cfg:        cfg,
-		path:       strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
-		maxBody:    cfg.MaxBody,
-		window:     uint64(cfg.Window),
-		log:        cfg.Logger,
-		sessions:   make(map[string]*session),
-		pendingMax: pendingLimit(cfg.Admission.MaxSessions),
+		cfg:      cfg,
+		path:     strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
+		maxBody:  cfg.MaxBody,
+		window:   uint64(cfg.Window),
+		log:      cfg.Logger,
+		sessions: make(map[string]*session),
+		used:     make(map[string]time.Time),
 	}
+	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
 	}
@@ -123,7 +95,7 @@ func Handler(cfg ServerConfig) *Server {
 	return s
 }
 
-// Sessions reports the number of sessions held, confirmed or not.
+// Sessions reports the number of sessions held.
 func (s *Server) Sessions() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,19 +104,17 @@ func (s *Server) Sessions() int {
 
 // session is one client's pipe and its bookkeeping.
 type session struct {
-	id      string
-	limited bool // counted among the sessions not yet in use opened without a token
-	keyRaw  [sessionKeyLen]byte
-	key     string // hex; every request after the SYN must carry it
-	p       *pipe
-	source  string
-	srv     *Server
+	id     string
+	keyRaw [sessionKeyLen]byte
+	key    string // hex; every request after the SYN must carry it
+	p      *pipe
+	source string
+	srv    *Server
 
 	mu        sync.Mutex
 	lastSeen  time.Time
 	hold      time.Duration
 	inflight  int
-	confirmed bool
 	removed   bool
 	pollGen   uint64
 	pollCh    chan struct{} // closed when a newer poll supersedes the held one
@@ -176,6 +146,7 @@ func (sess *session) removedBecause() error {
 const writeSlack = 30 * time.Second
 
 var (
+	errSessionUnknown = errors.New("httpcarrier: unknown or expired session")
 	errSessionExpired = errors.New("httpcarrier: session expired: no request from the client within its lifetime")
 	errListenerClosed = errors.New("httpcarrier: listener closed")
 )
@@ -263,60 +234,104 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Sessions opened without a token have their own limits while they are
-	// not yet in use, on top of the shared one: such a session counts there
-	// from its SYN to its first request.
-	source := wscarrier.SourceOf(r)
-	limited := s.cfg.Admission.Verify == nil
-	if limited && !s.reserve() {
-		w.Header().Set("Retry-After", "1")
-		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet in use")
-		return
-	}
-	if !s.cfg.Admission.Acquire(source) {
-		if limited {
-			s.unreserve()
-		}
+	// The broker keeps no state for a session until its first request. The
+	// answer carries an ID that holds its own expiry, and the session's key,
+	// derived from the ID; the first request presents both, and only then is
+	// a slot taken and the session made. A broker with no slot free says so
+	// now, though, rather than at the first request.
+	if avail := s.cfg.Admission.Available; avail != nil && !avail(wscarrier.SourceOf(r)) {
 		w.Header().Set("Retry-After", "1")
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
-	s.unconfirmed.Add(1)
+	id := newSessionID(time.Now().Add(sessionIDLifetime))
+	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: s.sessionKey(id[:])}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
+}
 
+// newSessionID returns a session ID that expires at expiry: 16 random bytes,
+// then the expiry in Unix seconds.
+func newSessionID(expiry time.Time) [sessionIDLen]byte {
 	var id [sessionIDLen]byte
-	var key [sessionKeyLen]byte
-	_, _ = rand.Read(id[:])
-	_, _ = rand.Read(key[:])
+	_, _ = rand.Read(id[:16])
+	binary.BigEndian.PutUint64(id[16:], uint64(expiry.Unix()))
+	return id
+}
+
+// idExpiry is when a session ID stops being able to start a session.
+func idExpiry(id []byte) time.Time {
+	return time.Unix(int64(binary.BigEndian.Uint64(id[16:sessionIDLen])), 0)
+}
+
+// sessionKey is the key for the session with ID id: an HMAC of the ID under
+// the broker's secret, so the ID and key together show the broker issued the
+// ID, expiry included.
+func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
+	mac := hmac.New(sha256.New, s.secret[:])
+	mac.Write([]byte("key"))
+	mac.Write(id)
+	var k [sessionKeyLen]byte
+	copy(k[:], mac.Sum(nil))
+	return k
+}
+
+// errBusy is a first request that found no slot free.
+var errBusy = errors.New("httpcarrier: no carrier session slot is free")
+
+// create makes the session for ID id at its first request, whose key has
+// been checked: if the ID has not expired and has not started a session
+// before, it takes a slot, records the session, and hands its pipe to Accept.
+// A concurrent first request for the same ID gets the same session. It
+// returns errSessionUnknown for an expired or used ID and errBusy when no
+// slot is free.
+func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.Request) (*session, error) {
+	expiry := idExpiry(raw)
+	if time.Now().After(expiry) {
+		return nil, errSessionUnknown
+	}
+	source := wscarrier.SourceOf(r)
+	s.mu.Lock()
+	if sess := s.sessions[id]; sess != nil {
+		s.mu.Unlock()
+		return sess, nil
+	}
+	if _, used := s.used[id]; used {
+		s.mu.Unlock()
+		return nil, errSessionUnknown
+	}
+	if !s.cfg.Admission.Acquire(source) {
+		s.mu.Unlock()
+		return nil, errBusy
+	}
 	sess := &session{
+		id:       id,
+		keyRaw:   key,
+		key:      hex.EncodeToString(key[:]),
 		source:   source,
-		limited:  limited,
 		srv:      s,
 		lastSeen: time.Now(),
 		pollCh:   make(chan struct{}),
-	}
-	peerWindow := peer.window
-	if peerWindow == 0 {
-		peerWindow = DefaultWindow
 	}
 	var local net.Addr = sessionAddr{s.path}
 	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
 		local = a
 	}
-	sess.p = newPipe(s.window, peerWindow, local, remoteAddr(r))
+	// The client's receive limit arrives with every request it makes, this one
+	// included; until it is applied nothing is sent.
+	sess.p = newPipe(s.window, 0, local, remoteAddr(r))
 	sess.p.onClose = sess.closedLocally
-	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: key}
-	sess.id = answer.sessionID()
-	sess.key = answer.sessionKey()
-	sess.keyRaw = key
-
-	s.mu.Lock()
-	s.sessions[sess.id] = sess
+	s.sessions[id] = sess
+	s.used[id] = expiry
 	s.mu.Unlock()
-
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
+	go func() {
+		if err := s.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
+			s.remove(sess, err)
+		}
+	}()
+	return sess, nil
 }
 
 // remoteAddr is the client's address as a net.Addr, for the pipe's RemoteAddr.
@@ -333,29 +348,60 @@ func (s *Server) lookup(id string) *session {
 	return s.sessions[id]
 }
 
-func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
-	sess := s.lookup(id)
+// admit finds the session a request is for, or makes it at its first request,
+// checking the request's key. It returns the session and any leading KEY frame
+// it read from body; when ok is false it has already answered.
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body io.Reader) (sess *session, lead []byte, ok bool) {
 	unknown := func() { refuse(w, http.StatusNotFound, "unknown or expired session") }
-	body := http.MaxBytesReader(w, r.Body, s.maxBody)
+	raw, err := hex.DecodeString(id)
+	wellFormed := err == nil && len(raw) == sessionIDLen
+	sess = s.lookup(id)
+	var key [sessionKeyLen]byte
+	switch {
+	case sess != nil:
+		key = sess.keyRaw
+	case wellFormed:
+		key = s.sessionKey(raw) // a session's first request
+	}
+	known := sess != nil || wellFormed
 	// The session's key comes in KeyHeader and, for a path that drops headers
 	// it does not know, in a KEY frame leading the body. Without it in the
-	// header, the broker reads only that leading frame -- for any ID, known or
-	// not -- and answers as for a session that does not exist unless it
-	// carries the key. A request without the key touches nothing.
-	headerOK := sess != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) == 1
-	var lead []byte
+	// header, the broker reads only that leading frame -- for any ID, live,
+	// new or unknown -- and answers as for a session that does not exist
+	// unless it carries the key. A request without the key touches nothing.
+	headerOK := known && subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(hex.EncodeToString(key[:]))) == 1
 	if !headerOK {
 		lead = make([]byte, keyFrameLen)
 		if _, err := io.ReadFull(body, lead); err != nil {
 			unknown()
-			return
+			return nil, nil, false
 		}
 		f, n, err := frame.Decode(lead)
-		if err != nil || n != keyFrameLen || f.Type != frame.KEY || sess == nil ||
-			subtle.ConstantTimeCompare(f.Payload, sess.keyRaw[:]) != 1 {
+		if err != nil || n != keyFrameLen || f.Type != frame.KEY || !known ||
+			subtle.ConstantTimeCompare(f.Payload, key[:]) != 1 {
 			unknown()
-			return
+			return nil, nil, false
 		}
+	}
+	if sess == nil {
+		if sess, err = s.create(id, raw, key, r); err != nil {
+			if errors.Is(err, errBusy) {
+				w.Header().Set("Retry-After", "1")
+				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
+			} else {
+				unknown()
+			}
+			return nil, nil, false
+		}
+	}
+	return sess, lead, true
+}
+
+func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
+	body := http.MaxBytesReader(w, r.Body, s.maxBody)
+	sess, lead, ok := s.admit(w, r, id, body)
+	if !ok {
+		return
 	}
 	// The request carries the key. It keeps the session from expiring from
 	// here on, while the rest of its body arrives.
@@ -379,7 +425,6 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		refuse(w, http.StatusBadRequest, "malformed request body: "+err.Error())
 		return
 	}
-	sess.confirm()
 
 	var poll *pollParams
 	var buffered bool
@@ -632,30 +677,6 @@ func (sess *session) end() {
 	sess.lastSeen = time.Now()
 }
 
-// confirm marks the session in use and, the first time, hands its pipe to the
-// listener's Accept. The first request after the SYN is the proof the client
-// got the SYN's answer; a session never confirmed is never seen above.
-func (sess *session) confirm() {
-	sess.mu.Lock()
-	first := !sess.confirmed && !sess.removed
-	if first {
-		sess.confirmed = true
-	}
-	sess.mu.Unlock()
-	if !first {
-		return
-	}
-	sess.srv.unconfirmed.Add(-1)
-	if sess.limited {
-		sess.srv.unreserve()
-	}
-	go func() {
-		if err := sess.srv.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
-			sess.srv.remove(sess, err)
-		}
-	}()
-}
-
 // beginPoll makes this poll the session's current one, ending any poll still
 // held: a client that gave up on a poll (one a proxy is still holding, say)
 // has sent this one instead.
@@ -685,23 +706,18 @@ func (sess *session) closedLocally() {
 }
 
 // expired reports whether the session has gone unused past its lifetime:
-// unconfirmed sessions get unconfirmedTTL, confirmed ones twice their hold
-// time plus slack.
+// twice its hold time plus slack.
 func (sess *session) expired(now time.Time) bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	if sess.inflight > 0 {
 		return false
 	}
-	ttl := unconfirmedTTL
-	if sess.confirmed {
-		hold := sess.hold
-		if hold == 0 {
-			hold = DefaultHold
-		}
-		ttl = 2*hold + expirySlack
+	hold := sess.hold
+	if hold == 0 {
+		hold = DefaultHold
 	}
-	return now.Sub(sess.lastSeen) > ttl
+	return now.Sub(sess.lastSeen) > 2*hold+expirySlack
 }
 
 // remove ends a session: its pipe fails with err (a no-op if it already
@@ -716,12 +732,6 @@ func (s *Server) remove(sess *session, err error) {
 	sess.mu.Lock()
 	already := sess.removed
 	sess.removed = true
-	if !already && !sess.confirmed {
-		s.unconfirmed.Add(-1)
-		if sess.limited {
-			s.unreserve()
-		}
-	}
 	if !already && !clean {
 		sess.removeErr = err
 	}
@@ -764,6 +774,11 @@ func (s *Server) janitor() {
 			for _, sess := range s.sessions {
 				if sess.expired(now) {
 					stale = append(stale, sess)
+				}
+			}
+			for id, expiry := range s.used {
+				if now.After(expiry) {
+					delete(s.used, id)
 				}
 			}
 			s.mu.Unlock()

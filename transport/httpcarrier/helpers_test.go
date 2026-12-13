@@ -37,6 +37,8 @@ type serverOpts struct {
 	verify wscarrier.TokenVerifier
 	window int
 	wrap   func(http.Handler) http.Handler
+	// refuse, if set, makes Acquire refuse while it reports true.
+	refuse func() bool
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -44,9 +46,15 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 	ts := &testServer{conns: make(chan net.Conn, 16), done: make(chan struct{})}
 	ts.srv = Handler(ServerConfig{
 		Admission: wscarrier.Admission{
-			Path:    wscarrier.DefaultPath,
-			Verify:  o.verify,
-			Acquire: func(string) bool { ts.held.Add(1); return true },
+			Path:   wscarrier.DefaultPath,
+			Verify: o.verify,
+			Acquire: func(string) bool {
+				if o.refuse != nil && o.refuse() {
+					return false
+				}
+				ts.held.Add(1)
+				return true
+			},
 			Release: func(string) { ts.held.Add(-1) },
 			Deliver: func(ctx context.Context, c net.Conn) error {
 				select {

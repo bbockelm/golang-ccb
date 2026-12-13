@@ -67,10 +67,9 @@ const (
 	// bodySlack is room left in a request body for the frames' own overhead.
 	bodySlack = 16 << 10
 
-	// unconfirmedTTL is how long a session may sit between its SYN and its
-	// first request. A SYN whose response was lost leaves a session the client
-	// will never use; this reclaims it.
-	unconfirmedTTL = 10 * time.Second
+	// sessionIDLifetime is how long a session ID from a SYN can start a
+	// session: long enough for a first request that has to wait for a slot.
+	sessionIDLifetime = 60 * time.Second
 	// expirySlack is added to twice the hold time to get a session's idle
 	// lifetime.
 	expirySlack = 30 * time.Second
@@ -102,8 +101,10 @@ const (
 // POLL flags.
 const pollBuffered uint8 = 1 // end the response as soon as there is anything to send
 
-// sessionIDLen is the session ID's length in bytes: 128 random bits.
-const sessionIDLen = 16
+// sessionIDLen is the session ID's length in bytes: 128 random bits, then
+// the ID's expiry -- the latest its first request may arrive -- as 8 bytes of
+// Unix seconds.
+const sessionIDLen = 24
 
 // sessionKeyLen is the session key's length in bytes: 256 random bits. The
 // SYN's answer carries it, and every later request of the session sends it in

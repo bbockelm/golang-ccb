@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -275,8 +276,15 @@ func TestReconnectBurstWithTokensIsNotRefused(t *testing.T) {
 			dt := &delayTransport{base: &http.Transport{}, delay: 100 * time.Millisecond}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			c, err := Dial(ctx, DialConfig{URL: ts.url, Token: "pilot-token", Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second})
+			cfg := DialConfig{URL: ts.url, Token: "pilot-token", Proxy: wscarrier.NoProxy, Transport: dt, Hold: time.Second}
+			c, err := Dial(ctx, cfg)
 			var se *StatusError
+			// Redial a connect the test host's listen queue refused, as the
+			// carrier does (see the burst without tokens).
+			for attempt := 0; err != nil && !errors.As(err, &se) && attempt < 5; attempt++ {
+				time.Sleep(200 * time.Millisecond)
+				c, err = Dial(ctx, cfg)
+			}
 			switch {
 			case errors.As(err, &se) && se.StatusCode == http.StatusServiceUnavailable:
 				refused.Add(1)
@@ -389,4 +397,63 @@ func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
 		t.Errorf("all %d nodes got in, but it took %s", nodes, took.Round(100*time.Millisecond))
 	}
 	t.Logf("%d nodes in %s", nodes, took.Round(100*time.Millisecond))
+}
+
+// A client whose first request finds no slot free keeps retrying it, and gets
+// in once a slot frees up: the broker made nothing for the refused request,
+// so retrying it is the same as sending it for the first time.
+func TestClientGetsInOnceASlotFrees(t *testing.T) {
+	var full atomic.Bool
+	full.Store(true)
+	ts := startServer(t, serverOpts{refuse: full.Load})
+	c := dial(t, ts, DialConfig{Hold: time.Second})
+	before := ts.requests.Load()
+	eventually(t, 10*time.Second, "first requests to be refused", func() bool { return ts.requests.Load() >= before+3 })
+	if ts.srv.Sessions() != 0 || ts.held.Load() != 0 {
+		t.Fatal("a refused first request made a session")
+	}
+	full.Store(false)
+	echo(ts.accept(t))
+	roundTrip(t, c, []byte("in at last"), 15*time.Second)
+}
+
+// A broker that restarts no longer knows its sessions: the client's pipe ends
+// with the broker's 404, and dialling again -- what the carrier does next --
+// gets a new session from the restarted broker.
+func TestClientRedialsAfterABrokerRestart(t *testing.T) {
+	ts := startServer(t, serverOpts{})
+	var current atomic.Pointer[Server]
+	current.Store(ts.srv)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { current.Load().ServeHTTP(w, r) }))
+	t.Cleanup(front.Close)
+	u := "http://" + front.Listener.Addr().String() + wscarrier.DefaultPath
+
+	c := dial(t, ts, DialConfig{URL: u, Hold: time.Second})
+	echo(ts.accept(t))
+	roundTrip(t, c, []byte("before"), 10*time.Second)
+
+	restarted := Handler(ServerConfig{Admission: wscarrier.Admission{
+		Path:    wscarrier.DefaultPath,
+		Acquire: func(string) bool { return true },
+		Release: func(string) {},
+		Deliver: func(ctx context.Context, conn net.Conn) error {
+			select {
+			case ts.conns <- conn:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		Done: ts.done,
+	}})
+	current.Store(restarted)
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, err := c.Read(make([]byte, 1))
+	var se *StatusError
+	if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound || !se.FromBroker {
+		t.Fatalf("after the broker restarted the pipe ended with %v, want the broker's 404", err)
+	}
+	c2 := dial(t, ts, DialConfig{URL: u, Hold: time.Second})
+	echo(ts.accept(t))
+	roundTrip(t, c2, []byte("after"), 10*time.Second)
 }
