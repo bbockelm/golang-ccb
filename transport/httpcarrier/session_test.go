@@ -27,7 +27,9 @@ import (
 type bubbleServer struct {
 	srv    *Server
 	held   atomic.Int64
-	refuse atomic.Bool // Acquire refuses while set
+	unauth atomic.Int64 // places held among sessions not yet authorized
+	full   atomic.Bool  // HoldUnauthorized refuses while set
+	refuse atomic.Bool  // Acquire refuses while set
 	conns  chan net.Conn
 	done   chan struct{}
 }
@@ -49,6 +51,14 @@ func newBubbleServerVerifying(verify wscarrier.TokenVerifier) *bubbleServer {
 			return true
 		},
 		Release: func(string) { b.held.Add(-1) },
+		HoldUnauthorized: func() bool {
+			if b.full.Load() {
+				return false
+			}
+			b.unauth.Add(1)
+			return true
+		},
+		FreeUnauthorized: func() { b.unauth.Add(-1) },
 		Deliver: func(ctx context.Context, c net.Conn) error {
 			select {
 			case b.conns <- c:
@@ -730,5 +740,61 @@ func TestFirstRequestAfterTheListenerClosed(t *testing.T) {
 		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
 			t.Fatalf("a first request after the listener closed left %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
 		}
+	})
+}
+
+// Without a token a session holds a place among those not yet authorized from
+// its first request until its peer is authorized, it closes (its probation
+// ran out, say), or the listener closes -- exactly once -- and a first request
+// that finds no place free waits (503, Retry-After) without a slot.
+func TestSessionsNotYetAuthorizedAreCountedExactly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		first := ackParams{limit: DefaultWindow}.frame()
+		start := func() *pipe {
+			t.Helper()
+			s := b.open(t)
+			if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+				t.Fatalf("a first request answered %d", rec.Code)
+			}
+			return (<-b.conns).(*pipe)
+		}
+		check := func(why string, want int64) {
+			t.Helper()
+			synctest.Wait()
+			if got := b.unauth.Load(); got != want {
+				t.Fatalf("%s: %d places held, want %d", why, got, want)
+			}
+		}
+
+		p := start()
+		check("a session not yet authorized", 1)
+		p.Authorize()
+		p.Authorize()
+		check("authorized (twice)", 0)
+
+		p = start()
+		_ = p.Close()
+		check("closed before it was authorized", 0)
+		p.Authorize()
+		check("authorized after it closed", 0)
+
+		b.full.Store(true)
+		slots := b.held.Load()
+		s := b.open(t)
+		rec := b.post(t, s, first)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a first request with no place free answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		if b.held.Load() != slots {
+			t.Fatalf("a refused first request took a slot: %d, was %d", b.held.Load(), slots)
+		}
+		b.full.Store(false)
+
+		start()
+		start()
+		check("two more", 2)
+		close(b.done)
+		check("the listener closed", 0)
 	})
 }

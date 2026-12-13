@@ -161,14 +161,28 @@ func (p synParams) sessionKey() string { return hex.EncodeToString(p.key[:]) }
 type ackParams struct {
 	recvd uint64
 	limit uint64
+	// maxBody, from the broker, is the largest request body it now accepts,
+	// which grows once the session's peer is authorized. It is a trailing
+	// field: 0 is not sent, and a peer that does not know it ignores it.
+	maxBody uint32
 }
 
-const ackLen = 16
+const (
+	ackLen     = 16
+	ackBodyLen = ackLen + 4
+)
 
 func (a ackParams) frame() *frame.Frame {
-	b := make([]byte, ackLen)
+	n := ackLen
+	if a.maxBody > 0 {
+		n = ackBodyLen
+	}
+	b := make([]byte, n)
 	binary.BigEndian.PutUint64(b[0:8], a.recvd)
 	binary.BigEndian.PutUint64(b[8:16], a.limit)
+	if a.maxBody > 0 {
+		binary.BigEndian.PutUint32(b[16:20], a.maxBody)
+	}
 	return &frame.Frame{Type: frame.ACK, Payload: b}
 }
 
@@ -184,7 +198,11 @@ func decodeAck(b []byte) (ackParams, error) {
 	if len(b) < ackLen {
 		return ackParams{}, fmt.Errorf("httpcarrier: bad ACK payload length %d", len(b))
 	}
-	return ackParams{recvd: binary.BigEndian.Uint64(b[0:8]), limit: binary.BigEndian.Uint64(b[8:16])}, nil
+	a := ackParams{recvd: binary.BigEndian.Uint64(b[0:8]), limit: binary.BigEndian.Uint64(b[8:16])}
+	if len(b) >= ackBodyLen {
+		a.maxBody = binary.BigEndian.Uint32(b[16:20])
+	}
+	return a, nil
 }
 
 // pollParams is a POLL frame's payload: how long the server may hold the poll,

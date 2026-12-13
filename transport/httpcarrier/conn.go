@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,6 +46,43 @@ type pipe struct {
 	local, remote net.Addr
 	closeOnce     sync.Once
 	onClose       func()
+
+	// bodyLimit, on the broker's side, is the largest request body it accepts
+	// now; every ACK carries it. 0 on the client's side.
+	bodyLimit uint32
+	// authorized and onAuthorize: see Authorize.
+	authorized  atomic.Bool
+	onAuthorize func()
+}
+
+// Authorized reports whether the session's peer was authorized when it was
+// admitted (it presented a verified token). See carrier.Authorizer.
+func (p *pipe) Authorized() bool { return p.authorized.Load() }
+
+// Authorize is called once a command over the pipe is authorized; on the
+// broker's side it lifts the session to an authorized peer's window and
+// request-body limit. See carrier.Authorizer.
+func (p *pipe) Authorize() {
+	if p.authorized.CompareAndSwap(false, true) && p.onAuthorize != nil {
+		p.onAuthorize()
+	}
+}
+
+// lift raises the window and the request-body limit, announced from the next
+// ACK on.
+func (p *pipe) lift(window uint64, bodyLimit uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.window = max(p.window, window)
+	p.bodyLimit = max(p.bodyLimit, bodyLimit)
+	p.notifyLocked()
+}
+
+// requestLimit is the largest request body the broker side accepts now.
+func (p *pipe) requestLimit() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return int64(p.bodyLimit)
 }
 
 func newPipe(window, peerWindow uint64, local, remote net.Addr) *pipe {
@@ -290,7 +328,7 @@ func (p *pipe) limitLocked() uint64 {
 func (p *pipe) ackState() ackParams {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return ackParams{recvd: p.rrecvd, limit: p.limitLocked()}
+	return ackParams{recvd: p.rrecvd, limit: p.limitLocked(), maxBody: p.bodyLimit}
 }
 
 // fail ends the pipe with err. The first failure wins.

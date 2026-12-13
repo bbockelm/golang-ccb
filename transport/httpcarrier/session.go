@@ -44,7 +44,11 @@ type Server struct {
 	path    string
 	maxBody int64
 	window  uint64
-	log     *slog.Logger
+	// authMaxBody and authWindow are a session's once its peer is authorized;
+	// maxBody and window are where a session without a token starts.
+	authMaxBody int64
+	authWindow  uint64
+	log         *slog.Logger
 
 	// secret derives each session's key from its ID. It is per process: a
 	// broker that restarts no longer recognises the IDs it handed out, and
@@ -80,6 +84,13 @@ func Handler(cfg ServerConfig) *Server {
 			s.maxBody = DefaultAuthMaxBody
 		}
 	}
+	s.authMaxBody, s.authWindow = s.maxBody, s.window
+	if cfg.MaxBody <= 0 {
+		s.authMaxBody = DefaultAuthMaxBody
+	}
+	if cfg.Window <= 0 {
+		s.authWindow = DefaultWindow
+	}
 	if s.window == 0 {
 		// Unauthenticated sessions use the WebSocket carrier's read limit as
 		// their window, as a WebSocket pipe does for one message.
@@ -111,15 +122,30 @@ type session struct {
 	source string
 	srv    *Server
 
-	mu        sync.Mutex
-	lastSeen  time.Time
-	hold      time.Duration
-	inflight  int
-	removed   bool
-	pollGen   uint64
-	pollCh    chan struct{} // closed when a newer poll supersedes the held one
-	finSent   bool          // a poll response has carried the broker side's FIN
-	removeErr error         // why the session was removed, if not a clean close
+	mu       sync.Mutex
+	lastSeen time.Time
+	hold     time.Duration
+	inflight int
+	removed  bool
+	pollGen  uint64
+	pollCh   chan struct{} // closed when a newer poll supersedes the held one
+	finSent  bool          // a poll response has carried the broker side's FIN
+	// holdsUnauth: the session holds a place among those not yet authorized,
+	// until its peer is authorized or it ends.
+	holdsUnauth bool
+	removeErr   error // why the session was removed, if not a clean close
+}
+
+// freeUnauthorized returns the session's place among those not yet
+// authorized, once.
+func (sess *session) freeUnauthorized() {
+	sess.mu.Lock()
+	held := sess.holdsUnauth
+	sess.holdsUnauth = false
+	sess.mu.Unlock()
+	if free := sess.srv.cfg.Admission.FreeUnauthorized; held && free != nil {
+		free()
+	}
 }
 
 func (sess *session) markFinSent() {
@@ -319,6 +345,13 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		return nil, errBusy
 	}
+	if hold := s.cfg.Admission.HoldUnauthorized; s.cfg.Admission.Verify == nil && hold != nil && !hold() {
+		// Too many sessions whose peers are not yet authorized: wait for some
+		// to be, or to go.
+		s.cfg.Admission.Release(source)
+		s.mu.Unlock()
+		return nil, errBusy
+	}
 	sess := &session{
 		id:       id,
 		keyRaw:   key,
@@ -335,7 +368,19 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	// The client's receive limit arrives with every request it makes, this one
 	// included; until it is applied nothing is sent.
 	sess.p = newPipe(s.window, 0, local, remoteAddr(r))
+	sess.p.bodyLimit = uint32(s.maxBody)
 	sess.p.onClose = sess.closedLocally
+	if s.cfg.Admission.Verify != nil {
+		// A verified token: authorized from the start.
+		sess.p.authorized.Store(true)
+		sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+	} else {
+		sess.holdsUnauth = true
+		sess.p.onAuthorize = func() {
+			sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+			sess.freeUnauthorized()
+		}
+	}
 	s.sessions[id] = sess
 	s.used.add(id, expiry)
 	s.mu.Unlock()
@@ -414,8 +459,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 }
 
 func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
-	body := http.MaxBytesReader(w, r.Body, s.maxBody)
-	sess, lead, ok := s.admit(w, r, id, body)
+	sess, lead, ok := s.admit(w, r, id, r.Body)
 	if !ok {
 		return
 	}
@@ -423,11 +467,12 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 	// here on, while the rest of its body arrives.
 	sess.begin()
 	defer sess.end()
-	rest, err := io.ReadAll(body)
+	limit := sess.p.requestLimit()
+	rest, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0)))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
 		} else {
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
 		}
@@ -716,6 +761,10 @@ func (sess *session) supersededBy(gen uint64) bool {
 // FIN still go out in the next poll response; the session ends when the
 // client's own FIN arrives, or when it expires.
 func (sess *session) closedLocally() {
+	// Closed before its peer was authorized -- its probation ran out, say --
+	// the session never will be: its place among those not yet authorized is
+	// free from now.
+	sess.freeUnauthorized()
 	if sess.p.finished() {
 		sess.srv.remove(sess, net.ErrClosed)
 	}
@@ -763,6 +812,7 @@ func (s *Server) remove(sess *session, err error) {
 	if !clean {
 		sess.p.fail(err)
 	}
+	sess.freeUnauthorized()
 	s.cfg.Admission.Release(sess.source)
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }

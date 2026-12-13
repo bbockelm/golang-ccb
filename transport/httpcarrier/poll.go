@@ -168,9 +168,12 @@ type client struct {
 	hc      *http.Client
 	ownTr   *http.Transport // closed with the session when Dial built it
 	sessURL string
-	sessKey string // sent with every request; see KeyHeader
-	maxBody int
-	log     *slog.Logger
+	sessKey string       // sent with every request; see KeyHeader
+	maxBody atomic.Int64 // the broker's request-body limit, raised by its ACKs
+	// liftWindow: the window started at the unauthenticated size by default,
+	// and grows to DefaultWindow once the broker's ACKs show it authorized us.
+	liftWindow bool
+	log        *slog.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -260,6 +263,7 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("httpcarrier: DialConfig.URL is required")
 	}
+	liftWindow := cfg.Window <= 0 && cfg.Unauthenticated
 	cfg = resolveDial(cfg)
 	proxyURL, err := cfg.ResolvedProxy()
 	if err != nil {
@@ -275,18 +279,19 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 	}
 	sessURL := strings.TrimSuffix(cfg.URL, "/") + "/" + syn.sessionID()
 	c := &client{
-		pipe:    newPipe(uint64(cfg.Window), syn.window, sessionAddr{"client"}, sessionAddr{cfg.URL}),
-		cfg:     cfg,
-		hc:      hc,
-		ownTr:   tr,
-		sessURL: sessURL,
-		sessKey: syn.sessionKey(),
-		maxBody: int(syn.maxBody),
-		log:     cfg.Logger.With("carrier", cfg.URL),
+		pipe:       newPipe(uint64(cfg.Window), syn.window, sessionAddr{"client"}, sessionAddr{cfg.URL}),
+		liftWindow: liftWindow,
+		cfg:        cfg,
+		hc:         hc,
+		ownTr:      tr,
+		sessURL:    sessURL,
+		sessKey:    syn.sessionKey(),
+		log:        cfg.Logger.With("carrier", cfg.URL),
 	}
 	c.hold.Store(int64(cfg.Hold))
-	if c.maxBody <= bodySlack {
-		c.maxBody = DefaultUnauthMaxBody
+	c.maxBody.Store(int64(syn.maxBody))
+	if c.maxBody.Load() <= bodySlack {
+		c.maxBody.Store(DefaultUnauthMaxBody)
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.markOK()
@@ -640,6 +645,14 @@ func (c *client) apply(f frame.Frame) error {
 		if err != nil {
 			return err
 		}
+		if a.maxBody > 0 && int64(a.maxBody) > c.maxBody.Load() {
+			c.maxBody.Store(int64(a.maxBody)) // the broker now accepts more per request
+			if c.liftWindow && a.maxBody > DefaultUnauthMaxBody {
+				// The broker has authorized this side: use the full window too,
+				// as a session with a token does, unless one was configured.
+				c.lift(DefaultWindow, 0)
+			}
+		}
 		return c.onAck(a)
 	case frame.FIN:
 		c.onFin(f.DataOff)
@@ -745,7 +758,7 @@ func (c *client) sendLoop() {
 		if c.ctx.Err() != nil || c.failure() != nil {
 			return
 		}
-		out := c.sendable(0, c.maxBody-bodySlack)
+		out := c.sendable(0, int(c.maxBody.Load())-bodySlack)
 		ack := c.ackState()
 		ackDue := ack.limit-c.advertised.Load() >= uint64(c.cfg.Window)/4
 		finDue := out.fin && !finSent
