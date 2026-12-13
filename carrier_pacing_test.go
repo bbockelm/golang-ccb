@@ -160,7 +160,10 @@ func TestCarrierPacingRespectsContext(t *testing.T) {
 		if n := s.count(); n != 1 {
 			t.Fatalf("%d dials before the broker's time, want only the refused one", n)
 		}
-		<-aDone // A dials once the time has passed
+		// A dials once the time has passed, and is refused as scripted.
+		if err := <-aDone; err == nil || errors.As(err, &pe) {
+			t.Fatalf("the waiting caller's session = %v, want the dial's refusal", err)
+		}
 		if n := s.count(); n != 2 {
 			t.Fatalf("%d dials after the broker's time, want 2", n)
 		}

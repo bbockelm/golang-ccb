@@ -169,14 +169,19 @@ func upstream(t *testing.T, c net.Conn, sc *pipe, n int) time.Duration {
 	return time.Since(start)
 }
 
-// With 50 ms added to every exchange, the larger windows and request bodies an
-// authorized session gets carry data faster both ways. Data to the node is
+// With 250 ms added to every exchange, the larger windows and request bodies
+// an authorized session gets carry data faster both ways. Data to the node is
 // bound by the window and gains several times over; data from the node gains
-// less, and under the race detector on a shared runner it is partly bound by
-// CPU, so only a gain is required there. The limits themselves are checked
-// exactly by TestAuthorizationLiftsTheWindowAndBodyLimit.
+// less, and only a gain is required there. The delay is what makes the
+// transfers bound by the exchanges rather than by CPU: under the race
+// detector 16 MiB takes the client and broker about two seconds of work, so
+// at 50 ms an exchange the unauthorized body limit was already as fast as the
+// CPU allowed, and on a busy runner authorization showed no gain. The limits
+// themselves are checked exactly by
+// TestAuthorizationLiftsTheWindowAndBodyLimit.
 func TestAuthorizationRaisesThroughput(t *testing.T) {
-	ln, url := mountedListener(t, wscarrier.ListenConfig{AllowUnauthenticated: true}, 50*time.Millisecond)
+	const delay = 250 * time.Millisecond
+	ln, url := mountedListener(t, wscarrier.ListenConfig{AllowUnauthenticated: true}, delay)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, err := Dial(ctx, DialConfig{URL: url, Unauthenticated: true, Proxy: wscarrier.NoProxy})
@@ -193,8 +198,8 @@ func TestAuthorizationRaisesThroughput(t *testing.T) {
 	})
 	upAfter, downAfter := upstream(t, c, sc, n), downstream(t, c, sc, n)
 	mib := func(d time.Duration) float64 { return float64(n>>20) / d.Seconds() }
-	t.Logf("16 MiB at 50 ms per exchange: from the node %.1f MiB/s before authorization, %.1f after; to the node %.1f before, %.1f after",
-		mib(upBefore), mib(upAfter), mib(downBefore), mib(downAfter))
+	t.Logf("16 MiB at %v per exchange: from the node %.1f MiB/s before authorization, %.1f after; to the node %.1f before, %.1f after",
+		delay, mib(upBefore), mib(upAfter), mib(downBefore), mib(downAfter))
 	if upAfter >= upBefore || downAfter*2 > downBefore {
 		t.Fatalf("authorization did not raise throughput: from the node %s then %s, to it %s then %s", upBefore, upAfter, downBefore, downAfter)
 	}
