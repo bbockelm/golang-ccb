@@ -26,13 +26,15 @@ type recordingAdmit struct {
 func newRecordingAdmit() *recordingAdmit { return &recordingAdmit{changed: make(chan struct{}, 64)} }
 
 type recTicket struct {
-	r          *recordingAdmit
-	authorized int
-	done       int
+	r           *recordingAdmit
+	authorized  int
+	done        int
+	established int
 }
 
-func (t *recTicket) Authorized() { t.r.mu.Lock(); t.authorized++; t.r.mu.Unlock(); t.r.notify() }
-func (t *recTicket) Done()       { t.r.mu.Lock(); t.done++; t.r.mu.Unlock(); t.r.notify() }
+func (t *recTicket) Established() { t.r.mu.Lock(); t.established++; t.r.mu.Unlock(); t.r.notify() }
+func (t *recTicket) Authorized()  { t.r.mu.Lock(); t.authorized++; t.r.mu.Unlock(); t.r.notify() }
+func (t *recTicket) Done()        { t.r.mu.Lock(); t.done++; t.r.mu.Unlock(); t.r.notify() }
 
 func (r *recordingAdmit) notify() {
 	select {
@@ -135,8 +137,9 @@ func TestAdmitTicketFollowsThePipe(t *testing.T) {
 	ra.waitFor(t, "the close", func() bool { return tk.done == 1 })
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
-	if tk.authorized != 1 || tk.done != 1 {
-		t.Fatalf("ticket authorized %d times and done %d times, want once each", tk.authorized, tk.done)
+	if tk.authorized != 1 || tk.done != 1 || tk.established != 1 {
+		t.Fatalf("ticket established %d times, authorized %d times and done %d times, want once each",
+			tk.established, tk.authorized, tk.done)
 	}
 }
 
@@ -189,6 +192,38 @@ func TestAdmitRefusal(t *testing.T) {
 			t.Fatal("a second pipe was admitted past MaxSessions = 1")
 		}
 		ra.waitFor(t, "the refused pipe's ticket", func() bool { return len(ra.tickets) == 2 && ra.tickets[1].done == 1 })
+		ra.mu.Lock()
+		defer ra.mu.Unlock()
+		if ra.tickets[0].established != 1 || ra.tickets[1].established != 0 {
+			t.Fatalf("established: the accepted pipe %d times, the refused one %d times; want once and never",
+				ra.tickets[0].established, ra.tickets[1].established)
+		}
+	})
+	t.Run("token missing or refused", func(t *testing.T) {
+		ra := newRecordingAdmit()
+		verify := func(_ context.Context, tok string) (string, error) {
+			if tok != "good" {
+				return "", errors.New("bad token")
+			}
+			return "x", nil
+		}
+		_, base := listenLocal(t, ListenConfig{Verify: verify, Admit: ra.admit})
+		for _, tok := range []string{"", "bad"} {
+			resp := upgradeRequest(t, base, tok)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("token %q: %d, want 401", tok, resp.StatusCode)
+			}
+		}
+		ra.waitFor(t, "the refused pipes' tickets", func() bool {
+			return len(ra.tickets) == 2 && ra.tickets[0].done == 1 && ra.tickets[1].done == 1
+		})
+		ra.mu.Lock()
+		defer ra.mu.Unlock()
+		for i, tk := range ra.tickets {
+			if tk.established != 0 {
+				t.Fatalf("refused pipe %d was reported established", i)
+			}
+		}
 	})
 }
 

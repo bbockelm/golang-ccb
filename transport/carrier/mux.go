@@ -93,8 +93,7 @@ const DefaultUnauthorizedStreams = 4
 // in yamux's accept backlog, which resets those past it, until some of the
 // refused are closed or the pipe is authorized. A burst never closes the
 // pipe. Since reaching maxRefusedDraining only pauses accepting, it need not
-// be large: each refused stream being drained costs about 16 KiB, so 256 is
-// about 4 MiB a pipe.
+// be large: 256 refused streams being drained cost a pipe about 5 MiB.
 const (
 	overrunBytes       = 64 << 10
 	maxRefusedDraining = 256

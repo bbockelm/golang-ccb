@@ -28,9 +28,11 @@ type admitRecorder struct {
 }
 
 type admitTicket struct {
-	r                *admitRecorder
-	authorized, done int
+	r                             *admitRecorder
+	authorized, done, established int
 }
+
+func (t *admitTicket) Established() { t.r.mu.Lock(); t.established++; t.r.mu.Unlock() }
 
 func (t *admitTicket) Authorized() { t.r.mu.Lock(); t.authorized++; t.r.mu.Unlock() }
 func (t *admitTicket) Done()       { t.r.mu.Lock(); t.done++; t.r.mu.Unlock() }
@@ -100,8 +102,9 @@ func TestSessionAdmittedOnce(t *testing.T) {
 		if len(ar.screened) != 1 {
 			t.Fatalf("the SYN was screened %d times, want once", len(ar.screened))
 		}
-		if ar.tickets[0].authorized != 1 {
-			t.Fatalf("the ticket was told of authorization %d times, want once", ar.tickets[0].authorized)
+		if ar.tickets[0].authorized != 1 || ar.tickets[0].established != 1 {
+			t.Fatalf("the ticket was told of authorization %d times and of the session made %d times, want once each",
+				ar.tickets[0].authorized, ar.tickets[0].established)
 		}
 	})
 	if got := s.(wscarrier.Ticketed).Ticket(); got != wscarrier.Ticket(ar.tickets[0]) {
@@ -268,5 +271,36 @@ func TestHTTPSSessionLimit(t *testing.T) {
 		if n := b.held.Load(); n != 1 {
 			t.Fatalf("%d listener slots held, want only the first session's", n)
 		}
+	})
+}
+
+// A session's ticket is told the session was made; a first request refused
+// after admission (here at the HTTPS session limit) returns its ticket
+// without that, so the broker can tell its own refusals from pipes that
+// closed.
+func TestSessionTicketEstablished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		ar := &admitRecorder{}
+		b.srv.cfg.Admission.Admit = ar.opts(serverOpts{}).admit
+		b.srv.maxSessions = 1
+		first, waiting := b.open(t), b.open(t)
+		if rec := b.post(t, first, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusOK {
+			t.Fatalf("the first session's first request answered %d", rec.Code)
+		}
+		<-b.conns
+		if rec := b.post(t, waiting, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a first request past the HTTPS limit answered %d, want 503", rec.Code)
+		}
+		ar.locked(func() {
+			if len(ar.tickets) != 2 {
+				t.Fatalf("%d tickets, want 2", len(ar.tickets))
+			}
+			if made, refused := ar.tickets[0], ar.tickets[1]; made.established != 1 || refused.established != 0 || refused.done != 1 {
+				t.Fatalf("made session established %d; refused one established %d, done %d; want 1, 0, 1",
+					made.established, refused.established, refused.done)
+			}
+		})
 	})
 }

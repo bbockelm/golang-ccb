@@ -120,7 +120,10 @@ caps (pending pipes, pipes not yet authorized, and
 `CCB_CARRIER_MAX_PER_SOURCE`) have one per source, so one source's refusals
 do not set any other source's `Retry-After`. A carrier pipe refused on a
 connect rate a class or the whole broker shares, or on its source's pipe
-churn, is likewise given a time spread at that rate; TCP connections refused there
+churn, is likewise given a time spread at that rate, at most ten seconds
+away or, if later, when the bucket next admits; for pipe churn, whose
+bucket goes at most one burst below empty, that is at most
+(burst + 1) ÷ rate, 40 s at the defaults; TCP connections refused there
 are told nothing and take no place in it. Inside brokers wait at least the
 `Retry-After` before opening another pipe.
 
@@ -128,11 +131,21 @@ The per-source connection rate (`CCB_LIMIT_CONNECT_RATE`) and pending cap
 (`CCB_LIMIT_MAX_PENDING`) do not apply to pipes: a pipe is one inside broker,
 and a site of thousands behind one address reconnects them all at once after
 a broker restart. Pipes have their own per-source pending cap,
-`CCB_LIMIT_MAX_PENDING_PIPES`, and their own rate, `CCB_LIMIT_PIPE_CHURN_RATE`,
-which is spent only by a pipe that closes before it is authorized. An inside
-broker whose pipe is authorized reconnects as often as it needs to; a source
-that opens pipes and drops them is refused new ones once its burst is spent,
-until the bucket refills.
+`CCB_LIMIT_MAX_PENDING_PIPES`, and their own rate, `CCB_LIMIT_PIPE_CHURN_RATE`.
+A pipe spends a token of its source's churn only if it was established --
+not refused by the broker itself, at a session limit, for its token, or at
+the HTTPS limits -- and closed before it was authorized, within the
+probation (`CCB_CARRIER_PIPE_PROBATION`) plus 10 s of being established. A
+pipe that lived longer is not churn, and with the probation off no pipe
+spends. A source spends nothing while the broker's own pending connections
+are high, for a minute after it hit its pending cap (the broker may be the
+slow one), or while it is vouched for (see [Vouching](#vouching)): one
+inside broker authorized behind a shared address keeps failing neighbours
+from closing the rest out. An inside broker whose pipe is authorized
+reconnects as often as it needs to; a source that opens pipes and drops
+them is refused new ones once its burst is spent, until the bucket refills.
+The bucket goes at most one burst below empty, so such a source waits at
+most (burst + 1) ÷ rate, 40 s by default.
 
 An HTTPS carrier session keeps its ID for 30 s after it starts, in a set of
 at least 100,000 IDs. One address (one /64 for IPv6) may start new HTTPS
@@ -163,7 +176,9 @@ connections an inside broker queued while its pipe was down -- costs those
 connections a retry and never closes the pipe. While 256 refused streams
 are still open the pipe takes no new ones until some close or it is
 authorized; meanwhile yamux holds up to 256 waiting and resets any past
-that. A pipe not yet authorized is closed if its peer sends more than 64 KiB
+that. A pipe holding that many refused streams costs about 5 MiB, so the
+broker-wide `CCB_CARRIER_MAX_UNAUTHORIZED` of 1024 bounds it at about
+5 GiB. A pipe not yet authorized is closed if its peer sends more than 64 KiB
 on one refused stream (scored, below).
 
 While a pipe is not yet authorized, what its streams do is scored against the
@@ -673,7 +688,7 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_CONNECT_TOTAL_RATE`, `_BURST` | | New connections, broker-wide. |
 | `CCB_LIMIT_MAX_PENDING` | class | Connections per source still in their handshake. |
 | `CCB_LIMIT_MAX_PENDING_PIPES` | class | Carrier pipes per source not yet authorized. Default 1024. |
-| `CCB_LIMIT_PIPE_CHURN_RATE`, `_BURST` | class | Carrier pipes per source that close before they are authorized. Default 50/s, burst 2000. |
+| `CCB_LIMIT_PIPE_CHURN_RATE`, `_BURST` | class | Carrier pipes per source that close soon after opening, before they are authorized. Default 50/s, burst 2000. |
 | `CCB_LIMIT_REGISTER_RATE`, `_BURST` | class | CCB_REGISTER per source. |
 | `CCB_LIMIT_REGISTER_CLASS_RATE`, `_BURST` | class | CCB_REGISTER, whole class. |
 | `CCB_LIMIT_REGISTER_TOTAL_RATE`, `_BURST` | | CCB_REGISTER, broker-wide. |
