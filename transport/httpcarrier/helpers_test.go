@@ -43,6 +43,8 @@ type serverOpts struct {
 	admit    func(string) (wscarrier.Ticket, error)
 	screen   func(string) error
 	rejected func(string, wscarrier.Rejection)
+	// expirySlack, if set, shortens a session's idle lifetime.
+	expirySlack time.Duration
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -75,7 +77,8 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 			Screen:   o.screen,
 			Rejected: o.rejected,
 		},
-		Window: o.window,
+		Window:      o.window,
+		expirySlack: o.expirySlack,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)

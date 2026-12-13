@@ -158,11 +158,18 @@ const (
 	DefaultVouchTime        = time.Hour
 )
 
-// NetworkClass is a named set of networks that gets its own limits.
+// NetworkClass is a named set of networks that gets its own limits. Its
+// networks are listed as CIDR prefixes, as autonomous system numbers, or
+// both.
 type NetworkClass struct {
 	Name     string
 	Networks []netip.Prefix
 	Limits   ClassLimits
+	// ASNs are origin AS numbers: a source in no class's Networks is in this
+	// class if Limits.ASNTable lists one of these among the origins of the
+	// most specific prefix containing it. An AS number may be in one class
+	// only.
+	ASNs []uint32
 }
 
 // TotalLimits apply to the broker as a whole, whatever the source.
@@ -179,10 +186,22 @@ type Limits struct {
 	Default ClassLimits
 	// Classes are matched by longest prefix: a source belongs to the class
 	// with the most specific network containing it (the first listed, on a
-	// tie). A class's ClassLimits are complete -- it does not inherit from
-	// Default; LimitsFromConfig does that inheritance for configuration.
+	// tie). A source in no class's Networks belongs to the first listed
+	// class with one of its origin ASNs, and to Default if none has. A
+	// class's ClassLimits are complete -- it does not inherit from Default;
+	// LimitsFromConfig does that inheritance for configuration.
 	Classes []NetworkClass
 	Total   TotalLimits
+
+	// ASNFiles are the prefix-to-AS files that classes with ASNs are matched
+	// against. The Server loads them into ASNTable when ASNTable is nil, and
+	// on SetLimits reloads them if they changed (see ASNLoader). If a reload
+	// fails, the table in force stays in use. A first load that fails is an
+	// error if a class lists ASNs; otherwise the Server runs without a table.
+	ASNFiles []string
+	// ASNTable is the prefix-to-AS table classes with ASNs are matched
+	// against. Leave it nil to have the Server load ASNFiles.
+	ASNTable *ASNTable
 
 	// MaxWait is how long a register, request or proxy-connect over its rate
 	// may queue for a token before it is refused. Queueing smooths a burst
@@ -252,6 +271,8 @@ func (l *Limits) validate() error {
 		return err
 	}
 	seen := map[string]bool{}
+	asnOwner := map[uint32]string{}
+	anyASN := false
 	for _, c := range l.Classes {
 		if c.Name == "" {
 			return fmt.Errorf("ccbserver: a network class has no name")
@@ -264,8 +285,19 @@ func (l *Limits) validate() error {
 		if key == defaultClassName {
 			return fmt.Errorf("ccbserver: network class name %q is reserved", c.Name)
 		}
-		if len(c.Networks) == 0 {
-			return fmt.Errorf("ccbserver: network class %q lists no networks", c.Name)
+		if len(c.Networks) == 0 && len(c.ASNs) == 0 {
+			return fmt.Errorf("ccbserver: network class %q lists no networks and no ASNs", c.Name)
+		}
+		for _, n := range c.ASNs {
+			if n == 0 {
+				return fmt.Errorf("ccbserver: network class %q lists AS0", c.Name)
+			}
+			if prev, ok := asnOwner[n]; ok && prev != c.Name {
+				return fmt.Errorf("ccbserver: AS%d is listed in network classes %s and %s; an AS may be in one class only",
+					n, prev, c.Name)
+			}
+			asnOwner[n] = c.Name
+			anyASN = true
 		}
 		for _, p := range c.Networks {
 			if !p.IsValid() {
@@ -275,6 +307,9 @@ func (l *Limits) validate() error {
 		if err := c.Limits.validate(c.Name); err != nil {
 			return err
 		}
+	}
+	if anyASN && l.ASNTable == nil && len(l.ASNFiles) == 0 {
+		return fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS data is configured (%s)", knobASNFiles)
 	}
 	for _, r := range []Rate{l.Total.Connect, l.Total.Register, l.Total.Request, l.Total.ProxyConnect, l.Total.Bandwidth} {
 		if err := r.validate("total"); err != nil {
@@ -367,11 +402,19 @@ func (c *ClassLimits) prefixBits() (v4, v6 int) {
 func (l *Limits) Describe() []string {
 	lines := []string{"default: " + l.Default.describe()}
 	for _, c := range l.Classes {
-		nets := make([]string, len(c.Networks))
-		for i, n := range c.Networks {
-			nets[i] = n.String()
+		nets := make([]string, 0, len(c.Networks)+len(c.ASNs))
+		for _, n := range c.Networks {
+			nets = append(nets, n.String())
+		}
+		for _, n := range c.ASNs {
+			nets = append(nets, fmt.Sprintf("AS%d", n))
 		}
 		lines = append(lines, fmt.Sprintf("%s (%s): %s", c.Name, strings.Join(nets, ","), c.Limits.describe()))
+	}
+	if t := l.ASNTable; t != nil {
+		i := t.Info()
+		lines = append(lines, fmt.Sprintf("asn table: %d IPv4 and %d IPv6 prefixes, %d skipped lines, data from %s, loaded %s",
+			i.PrefixesV4, i.PrefixesV6, i.Skipped, i.OldestData().UTC().Format(time.RFC3339), i.LoadedAt.UTC().Format(time.RFC3339)))
 	}
 	t := l.Total
 	lines = append(lines, "total: "+joinParts(
