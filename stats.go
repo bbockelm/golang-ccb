@@ -541,10 +541,16 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 }
 
 // publishASNTable describes the prefix-to-AS table in use, and counts the
-// loads that failed, when CCB_LIMIT_ASN_FILES is set or a table is in use.
+// loads that failed, when CCB_LIMIT_ASN_FILES is set, the files are
+// downloaded, or a table is in use; and the AS organizations table and the
+// downloads, when there are any.
 func (s *Server) publishASNTable(ad *classad.ClassAd) {
 	p := s.limits.policy()
-	if p == nil || (p.limits.ASNTable == nil && len(p.limits.ASNFiles) == 0) {
+	if p == nil {
+		return
+	}
+	s.publishASNDownload(ad, p.limits.ASNDownload)
+	if p.limits.ASNTable == nil && len(p.limits.ASNFiles) == 0 && !p.limits.ASNDownload.Prefixes {
 		return
 	}
 	ad.InsertAttr("CCBASNTableLoadFailures", s.asnFailures.Load())
@@ -622,5 +628,54 @@ func isEnvAssignment(w string) bool {
 func (s *Server) PublicAddress() string { return s.cfg.PublicAddress }
 
 // Inside reports whether this is an inside broker: one with an upstream
-// broker or an outbound next hop.
-func (s *Server) Inside() bool { return s.cfg.Upstream != nil || s.cfg.OutboundNextHop != "" }
+// broker or an outbound next hop (Config.Inside).
+func (s *Server) Inside() bool { return s.cfg.Inside() }
+
+// Inside reports whether c describes an inside broker: one with an
+// upstream broker or an outbound next hop, in either of its spellings.
+func (c *Config) Inside() bool { return c.Upstream != nil || len(c.nextHops()) > 0 }
+
+// publishASNDownload describes the AS organizations table and the
+// downloads.
+func (s *Server) publishASNDownload(ad *classad.ClassAd, d ASNDownload) {
+	unix := func(name string, t time.Time) {
+		if !t.IsZero() {
+			ad.InsertAttr(name, t.Unix())
+		}
+	}
+	if d.Orgs {
+		ad.InsertAttr("CCBASNOrgTableLoadFailures", s.asnOrgFailures.Load())
+		if t := s.limits.rep.orgs.Load(); t != nil {
+			i := t.Info()
+			ad.InsertAttr("CCBASNOrgTableASNs", int64(i.ASNs))
+			unix("CCBASNOrgTableDataTime", i.File.ModTime)
+			unix("CCBASNOrgTableLoadTime", i.LoadedAt)
+		}
+	}
+	dl := s.asnDL.Load()
+	if dl == nil {
+		return
+	}
+	st := dl.status()
+	for _, j := range []struct{ job, prefix string }{
+		{asnJobPrefixes, "CCBASNDownload"}, {asnJobOrgs, "CCBASNOrgDownload"}} {
+		js, ok := st.jobs[j.job]
+		if !ok {
+			continue
+		}
+		unix(j.prefix+"LastAttempt", js.lastAttempt)
+		unix(j.prefix+"LastSuccess", js.lastSuccess)
+		unix(j.prefix+"NextAttempt", js.next)
+		ad.InsertAttr(j.prefix+"Failures", int64(js.failures))
+	}
+	for _, f := range []struct{ key, name, time string }{
+		{asnSetV4.key, "CCBASNDownloadFileV4", "CCBASNDownloadFileTimeV4"},
+		{asnSetV6.key, "CCBASNDownloadFileV6", "CCBASNDownloadFileTimeV6"},
+		{asnSetOrg.key, "CCBASNOrgDownloadFile", "CCBASNOrgDownloadFileTime"},
+	} {
+		if fs, ok := st.files[f.key]; ok {
+			ad.InsertAttrString(f.name, fs.source)
+			unix(f.time, fs.generated)
+		}
+	}
+}

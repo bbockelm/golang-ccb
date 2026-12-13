@@ -85,7 +85,7 @@ turned on: run with `CCB_LIMIT_BAN_MODE = observe`, then read
 reconfig that changes the mode moves the lockouts in force between
 `CCBLockoutsActive` and `CCBLockoutsActiveObserved`.
 
-With `CCB_LIMIT_ASN_FILES` set
+With `CCB_LIMIT_ASN_FILES` set or the prefix-to-AS files downloaded
 ([RATE_LIMITS.md](RATE_LIMITS.md#classes-by-asn)), the ad describes the
 prefix-to-AS table in use. Only `CCBASNTableLoadFailures` is published
 while there is no table.
@@ -96,7 +96,31 @@ while there is no table.
 | `CCBASNTableSkippedLines` | Lines of the files that did not parse and were left out. |
 | `CCBASNTableDataTime` | Unix time the oldest of the files was last modified. |
 | `CCBASNTableLoadTime` | Unix time the table was loaded. |
-| `CCBASNTableLoadFailures` | Loads of the files that failed since the broker started, at startup or reconfig: each kept the table in force, or ran without one. A reconfig refused for another reason is not counted. |
+| `CCBASNTableLoadFailures` | Loads of the files that failed since the broker started, at startup, reconfig or after a download: each kept the table in force, used the previous download, or ran without one. A reconfig refused for another reason is not counted. |
+
+When the broker downloads the data itself
+([RATE_LIMITS.md](RATE_LIMITS.md#downloading-the-data)), the ad describes
+the downloads. Times are Unix times; an attribute is left out until there is
+a value for it.
+
+| Attribute | Meaning |
+|---|---|
+| `CCBASNDownloadLastAttempt`, `CCBASNOrgDownloadLastAttempt` | When the prefix-to-AS files, or the AS Organizations file, were last checked. |
+| `CCBASNDownloadLastSuccess`, `CCBASNOrgDownloadLastSuccess` | When a check last succeeded, whether or not it found a new file. |
+| `CCBASNDownloadFailures`, `CCBASNOrgDownloadFailures` | Checks that failed in a row since the last success. A check that finds the newest file still one the broker refused counts. |
+| `CCBASNDownloadNextAttempt`, `CCBASNOrgDownloadNextAttempt` | When the next check is due. |
+| `CCBASNDownloadFileV4`, `CCBASNDownloadFileV6` | The name of the prefix-to-AS file in use, as the server lists it, e.g. `routeviews-rv2-20261212-1200.pfx2as.gz`. |
+| `CCBASNDownloadFileTimeV4`, `CCBASNDownloadFileTimeV6` | When the server says it made that file. |
+| `CCBASNOrgDownloadFile`, `CCBASNOrgDownloadFileTime` | The AS Organizations file in use, and the server's modification time for it. |
+| `CCBASNOrgTableASNs` | AS numbers the AS Organizations table names. |
+| `CCBASNOrgTableDataTime`, `CCBASNOrgTableLoadTime` | The file's modification time, and when it was loaded. |
+| `CCBASNOrgTableLoadFailures` | Loads of the AS Organizations file that failed since the broker started. |
+
+Alert when downloads keep failing:
+
+```sh
+condor_status -subsystem CCB -const 'CCBASNDownloadFailures >= 5 || CCBASNOrgDownloadFailures >= 5'
+```
 
 ### Inside broker
 

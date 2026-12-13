@@ -22,7 +22,7 @@ func TestBrokerLimitsDerivesSpliceCap(t *testing.T) {
 		t.Skip("no finite descriptor limit on this platform")
 	}
 	cfg := config.NewEmpty()
-	l, err := brokerLimits(cfg)
+	l, err := brokerLimits(cfg, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestBrokerLimitsDerivesSpliceCap(t *testing.T) {
 		t.Errorf("derived MaxSplices = %d, want %d", l.Total.MaxSplices, want)
 	}
 	cfg.Set("CCB_LIMIT_MAX_SPLICES_TOTAL", "0")
-	if l, err = brokerLimits(cfg); err != nil || l.Total.MaxSplices != 0 {
+	if l, err = brokerLimits(cfg, false); err != nil || l.Total.MaxSplices != 0 {
 		t.Errorf("explicit 0 gave %d, %v; want unlimited", l.Total.MaxSplices, err)
 	}
 }
@@ -88,7 +88,7 @@ func TestReloadLimitsReloadsASNFiles(t *testing.T) {
 	cfg.Set("CCB_LIMIT_ASN_FILES", file)
 	cfg.Set("CCB_LIMIT_CLASSES", "POOL")
 	cfg.Set("CCB_LIMIT_POOL_ASNS", "AS64496")
-	l, err := brokerLimits(cfg)
+	l, err := brokerLimits(cfg, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,5 +119,27 @@ func plaintextTestSec() *security.SecurityConfig {
 		Authentication: security.SecurityNever,
 		Encryption:     security.SecurityNever,
 		Integrity:      security.SecurityNever,
+	}
+}
+
+// TestBrokerLimitsInsideBrokerDoesNotDownload: an inside broker downloads
+// the ASN data only when told to; an outside one does by default.
+func TestBrokerLimitsInsideBrokerDoesNotDownload(t *testing.T) {
+	cfg := config.NewEmpty()
+	cfg.Set("SPOOL", t.TempDir())
+	l, err := brokerLimits(cfg, false)
+	if err != nil || !l.ASNDownload.Prefixes || !l.ASNDownload.Orgs {
+		t.Fatalf("outside broker: %+v, %v", l.ASNDownload, err)
+	}
+	if l, err = brokerLimits(cfg, true); err != nil || l.ASNDownload.Prefixes || l.ASNDownload.Orgs {
+		t.Fatalf("inside broker: %+v, %v", l.ASNDownload, err)
+	}
+	cfg.Set("CCB_LIMIT_ASN_DOWNLOAD", "true")
+	if l, err = brokerLimits(cfg, true); err != nil || !l.ASNDownload.Prefixes || !l.ASNDownload.Orgs {
+		t.Fatalf("inside broker told to download: %+v, %v", l.ASNDownload, err)
+	}
+	cfg.Set("CCB_LIMIT_ASN_ORG_DOWNLOAD", "false")
+	if l, err = brokerLimits(cfg, true); err != nil || !l.ASNDownload.Prefixes || l.ASNDownload.Orgs {
+		t.Fatalf("inside broker, prefixes only: %+v, %v", l.ASNDownload, err)
 	}
 }
