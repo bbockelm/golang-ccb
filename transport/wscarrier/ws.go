@@ -121,6 +121,9 @@ type Admission struct {
 	// MaxSessions is the listener's session limit (ListenConfig.MaxSessions,
 	// resolved), which a mounted carrier scales its own limits by.
 	MaxSessions int
+	// Available reports whether Acquire would succeed for source now, without
+	// taking a slot.
+	Available func(source string) bool
 	// Acquire claims a session slot for a peer at source (see SourceOf),
 	// reporting whether one was free. Release returns it.
 	Acquire func(source string) bool
@@ -224,6 +227,7 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 			Verify:      cfg.Verify,
 			ReadLimit:   readLimit,
 			MaxSessions: maxSessions,
+			Available:   l.available,
 			Acquire:     l.acquire,
 			Release:     l.release,
 			Deliver:     l.deliver,
@@ -532,6 +536,13 @@ func (l *Listener) acquire(source string) bool {
 	l.sessions++
 	l.perSource[source]++
 	return true
+}
+
+// available reports whether acquire would succeed for source now.
+func (l *Listener) available(source string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sessions < l.maxSessions && (l.maxPerSource <= 0 || l.perSource[source] < l.maxPerSource)
 }
 
 // release returns a slot taken by acquire. It is idempotent per connWrap, which
