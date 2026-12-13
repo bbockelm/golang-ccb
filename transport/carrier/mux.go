@@ -440,6 +440,9 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 		if err != nil {
 			return // session died
 		}
+		if m != nil {
+			m.accepted(raw.StreamID())
+		}
 		if limited && !state.authorized.Load() && int(state.open.Load()) >= l.unauthStreams {
 			// Over the cap: closed, not queued.
 			refused.refuse(raw)

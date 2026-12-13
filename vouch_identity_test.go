@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
+	"github.com/htcondor/cedar/stream"
 )
 
 // Only a peer that authenticated as a real identity -- not anonymous,
@@ -124,4 +127,119 @@ func TestVouchedShareIsBounded(t *testing.T) {
 	if got > 8*mib {
 		t.Fatalf("a vouched source took %d MiB past seven eighths, more than twice its share", got/mib)
 	}
+}
+
+// tokenTrustDomain is the trust domain of the tokens tokenSecurity mints.
+const tokenTrustDomain = "vouch.test.example"
+
+// tokenSecurity returns a server configuration that authenticates IDTOKENS
+// signed with a fresh POOL key, and a client configuration presenting one
+// for condor@tokenTrustDomain: a real identity, as a pool's daemons have.
+func tokenSecurity(t *testing.T) (server func() *security.SecurityConfig, client func() *security.SecurityConfig) {
+	t.Helper()
+	dir := t.TempDir()
+	key := []byte("vouch_identity_test_pool_key_32b")
+	scramble := []byte{0xde, 0xad, 0xbe, 0xef}
+	for i := range key {
+		key[i] ^= scramble[i%len(scramble)]
+	}
+	if err := os.WriteFile(filepath.Join(dir, "POOL"), key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	token, err := security.GenerateJWT(dir, "POOL", "condor@"+tokenTrustDomain, tokenTrustDomain, now, now+3600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := func() *security.SecurityConfig {
+		return &security.SecurityConfig{
+			AuthMethods:    []security.AuthMethod{security.AuthIDTokens},
+			Authentication: security.SecurityRequired,
+			Encryption:     security.SecurityRequired,
+			Integrity:      security.SecurityRequired,
+			CryptoMethods:  []security.CryptoMethod{security.CryptoAES},
+			TrustDomain:    tokenTrustDomain,
+			SessionCache:   security.NewSessionCache(),
+			RemoteVersion:  testStreamingVersion,
+		}
+	}
+	server = func() *security.SecurityConfig {
+		c := base()
+		c.TokenPoolSigningKeyFile = filepath.Join(dir, "POOL")
+		c.TokenSigningKeyDir = dir
+		return c
+	}
+	client = func() *security.SecurityConfig {
+		c := base()
+		c.Token = token
+		c.IssuerKeys = []string{"POOL"}
+		return c
+	}
+	return server, client
+}
+
+// Through a real broker, with no test switch: a carrier pipe authorized by a
+// command from a peer holding an IDTOKEN vouches for the address it came
+// from, and so does a TCP registration made with one.
+func TestRealIdentityVouches(t *testing.T) {
+	serverSec, clientSec := tokenSecurity(t)
+	t.Run("carrier pipe", func(t *testing.T) {
+		srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) { c.Security = serverSec() })
+		md := openPipe(t, wsURL)
+		conn, err := md.Open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		cfg := clientSec()
+		cfg.Command = ccb.CommandProxyConnect
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		neg, err := security.NewAuthenticator(cfg, stream.NewStream(conn)).ClientHandshake(ctx)
+		if err != nil {
+			t.Fatalf("handshake: %v", err)
+		}
+		if neg.NegotiatedAuth == security.AuthClaimToBe || neg.NegotiatedAuth == security.AuthNone {
+			t.Fatalf("the handshake negotiated %q, not a token", neg.NegotiatedAuth)
+		}
+		waitUntil(t, "the pipe to be authorized", func() bool { return pendingFrom(srv.limits, "127.0.0.1") == 0 })
+		// The pipe itself holds the source's immunity, as a registration
+		// does, not only the command's own vouch.
+		if !repVouched(srv.limits, "127.0.0.1") || repLiveRegs(srv.limits, "127.0.0.1") != 1 {
+			t.Fatal("a pipe authorized with an IDTOKEN did not vouch for its source")
+		}
+	})
+	t.Run("TCP registration", func(t *testing.T) {
+		rec := &logCatcher{}
+		srv, _ := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
+			c.Security = serverSec()
+			c.Logger = slog.New(rec)
+		})
+		lis := ccb.NewListener(ccb.ListenerConfig{
+			BrokerAddr:        srv.cfg.PublicAddress,
+			Security:          clientSec(),
+			Name:              "token",
+			HeartbeatInterval: 30 * time.Second,
+			Handler:           func(c net.Conn, _ ccb.InboundMeta) { _ = c.Close() },
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = lis.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+		waitUntil(t, "the registration", func() bool { return rec.saw("target registered") })
+		if !repVouched(srv.limits, "127.0.0.1") || repLiveRegs(srv.limits, "127.0.0.1") != 1 {
+			t.Fatal("a registration made with an IDTOKEN did not vouch for its source")
+		}
+	})
+}
+
+// repLiveRegs is how many registrations, and authorized pipes, vouch for ip
+// in the default class now.
+func repLiveRegs(lm *limiter, ip string) int {
+	lm.rep.mu.Lock()
+	defer lm.rep.mu.Unlock()
+	if st := lm.rep.sources[srcKey{defaultClassName, ip}]; st != nil {
+		return st.liveRegs
+	}
+	return 0
 }

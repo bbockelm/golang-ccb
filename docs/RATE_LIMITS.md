@@ -192,7 +192,9 @@ yet authorized:
   while it is read;
 - yamux's buffers for each stream of a carrier pipe: what the peer sent that
   the broker has not yet read, including streams refused over
-  `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` until they are drained;
+  `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` until they are drained. A stream
+  yamux resets because its queue of streams awaiting accept is full stops
+  counting once a stream opened after it is accepted;
 - CEDAR's frame buffers for a connection still in its security handshake,
   until it reaches its command handler or closes.
 
