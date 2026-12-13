@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/golang-htcondor/logging"
 
 	ccbserver "github.com/bbockelm/golang-ccb"
 )
@@ -268,5 +269,57 @@ CCB_CARRIER_MAX_UNAUTHORIZED = 2048
 	}
 	if bare.httpsMaxSessions != 0 || bare.maxUnauthorized != 0 {
 		t.Fatal("unset knobs should stay zero so the defaults apply")
+	}
+}
+
+// CCB_CARRIER_HTTPS_AUTHORIZED_BYTES: unset leaves the default, a size sets
+// it, and 0 turns it off.
+func TestCarrierHTTPSAuthorizedBytes(t *testing.T) {
+	for text, want := range map[string]int64{
+		"": 0,
+		"CCB_CARRIER_HTTPS_AUTHORIZED_BYTES = 512M": 512 << 20,
+		"CCB_CARRIER_HTTPS_AUTHORIZED_BYTES = 0":    -1,
+	} {
+		cc, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n"+text+"\n", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cc.httpsAuthorizedBytes != want {
+			t.Errorf("%q: %d, want %d", text, cc.httpsAuthorizedBytes, want)
+		}
+	}
+	if _, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\nCCB_CARRIER_HTTPS_AUTHORIZED_BYTES = lots\n", "", nil); err == nil {
+		t.Error("a bad size was accepted")
+	}
+}
+
+// The trust file defaults to $(SPOOL), CCB_TRUST_FILE moves it, and the
+// broker warns when condor_preen would delete it.
+func TestTrustFileAndPreen(t *testing.T) {
+	cfg := testConfig(t, "SPOOL = /var/lib/condor/spool\n")
+	if got := trustFilePath(cfg); got != "/var/lib/condor/spool/htc-ccb-trust.json" {
+		t.Fatalf("default %q", got)
+	}
+	cfg = testConfig(t, "SPOOL = /var/lib/condor/spool\nCCB_TRUST_FILE = /srv/ccb/trust.json\n")
+	if got := trustFilePath(cfg); got != "/srv/ccb/trust.json" {
+		t.Fatalf("CCB_TRUST_FILE gave %q", got)
+	}
+
+	log, err := logging.New(&logging.Config{OutputPath: filepath.Join(t.TempDir(), "log")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warned := func(text string) bool {
+		c := testConfig(t, text)
+		return warnTrustFilePreen(log, c, trustFilePath(c))
+	}
+	if !warned("SPOOL = /var/lib/condor/spool\n") {
+		t.Error("no warning with VALID_SPOOL_FILES unset")
+	}
+	if warned("SPOOL = /var/lib/condor/spool\nVALID_SPOOL_FILES = job_queue.log htc-ccb-trust.json*\n") {
+		t.Error("a warning with the file named")
+	}
+	if warned("SPOOL = /var/lib/condor/spool\nCCB_TRUST_FILE = /srv/ccb/trust.json\n") {
+		t.Error("a warning for a file outside SPOOL")
 	}
 }

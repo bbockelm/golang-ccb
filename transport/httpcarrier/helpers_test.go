@@ -49,6 +49,8 @@ type serverOpts struct {
 	unauthSched *wscarrier.Schedule
 	// expirySlack, if set, shortens a session's idle lifetime.
 	expirySlack time.Duration
+	// authorizedBudget is ServerConfig.AuthorizedBudget.
+	authorizedBudget int64
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -83,9 +85,10 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 
 			UnauthorizedSchedule: o.unauthSched,
 		},
-		Window:      o.window,
-		Tight:       o.tight,
-		expirySlack: o.expirySlack,
+		Window:           o.window,
+		Tight:            o.tight,
+		expirySlack:      o.expirySlack,
+		AuthorizedBudget: o.authorizedBudget,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)

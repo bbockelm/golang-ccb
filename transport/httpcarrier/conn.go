@@ -57,10 +57,49 @@ type pipe struct {
 	onAuthorize func()
 	// ticket is the broker-side session's admission; nil on the client's side.
 	ticket *wscarrier.PipeTicket
-	// budget, on the broker's side of a session whose peer is not yet
-	// authorized, counts the bytes in sbuf and rbuf (see wscarrier.Budget);
+	// budget, on the broker's side, counts the bytes in sbuf and rbuf (see
+	// wscarrier.Budget): against the session's admission until its peer is
+	// authorized, then against the broker's budget for authorized sessions;
 	// nil otherwise. It is called with mu held.
 	budget wscarrier.Budget
+	// windowCap, if set, bounds the window: the broker's window for an
+	// authorized session, which shrinks as authorized sessions together
+	// hold more (Server.authorizedWindow). It is called with mu held.
+	windowCap func() uint64
+	// advertised is the highest receive limit this side has announced; the
+	// limit never goes below it, so a window that shrinks never takes back
+	// room the peer was given.
+	advertised uint64
+}
+
+// windowLocked is the window now. The caller holds p.mu.
+func (p *pipe) windowLocked() uint64 {
+	if p.windowCap != nil {
+		return min(p.window, p.windowCap())
+	}
+	return p.window
+}
+
+// useBudget moves what the pipe holds to b, and bounds its window by
+// windowCap from now on.
+func (p *pipe) useBudget(b wscarrier.Budget, windowCap func() uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.sbuf) + len(p.rbuf)
+	p.unhold(n)
+	p.budget = b
+	_ = p.hold(n)
+	p.windowCap = windowCap
+	p.notifyLocked()
+}
+
+// dropBudget returns what the pipe holds to its budget, which counts nothing
+// for it from then on: the session has ended.
+func (p *pipe) dropBudget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unhold(len(p.sbuf) + len(p.rbuf))
+	p.budget = nil
 }
 
 // hold reserves n bytes from the budget. The caller holds p.mu.
@@ -195,7 +234,7 @@ func (p *pipe) Write(b []byte) (int, error) {
 			p.mu.Unlock()
 			return total, err
 		}
-		if room := int(p.window) - len(p.sbuf); room > 0 {
+		if room := int(p.windowLocked()) - len(p.sbuf); room > 0 {
 			n := min(room, len(b))
 			if err := p.hold(n); err != nil {
 				p.mu.Unlock()
@@ -371,14 +410,16 @@ func (p *pipe) onFin(off uint64) {
 }
 
 func (p *pipe) limitLocked() uint64 {
-	return p.rrecvd - uint64(len(p.rbuf)) + p.window
+	return max(p.rrecvd-uint64(len(p.rbuf))+p.windowLocked(), p.advertised)
 }
 
 // ackState is this side's receive state, for an ACK or a POLL.
 func (p *pipe) ackState() ackParams {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return ackParams{recvd: p.rrecvd, limit: p.limitLocked(), maxBody: p.bodyLimit}
+	limit := p.limitLocked()
+	p.advertised = limit
+	return ackParams{recvd: p.rrecvd, limit: limit, maxBody: p.bodyLimit}
 }
 
 // fail ends the pipe with err. The first failure wins.

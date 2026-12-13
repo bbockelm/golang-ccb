@@ -465,6 +465,9 @@ func TestFewSourcesDoNotCrowdOthers(t *testing.T) {
 func TestPipeStreamsSkipClassPending(t *testing.T) {
 	l := lockoutLimits(BanEnforce)
 	l.Default.MaxPendingClass = 2
+	// The authorized pipe makes its block known; with a cap of 2 the
+	// unknown tier's slice would be 1, which is not what this is about.
+	l.UnknownShare = 0
 	a, lm, _ := newAdmitter(t, l, 0)
 	ps := newPipeStreams(t)
 	tk := mustAdmit(t, a, "198.51.100.7:1")

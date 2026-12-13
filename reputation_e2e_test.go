@@ -353,8 +353,8 @@ func TestScenarioNATStorm(t *testing.T) {
 		if !b.log.saw("rate limit refusing") {
 			t.Fatal("the storm never reached the rate limits, so this proves nothing")
 		}
-		if b.srv.limits.rep.lockoutCount() != 0 || len(b.journal.all()) != 0 {
-			t.Errorf("the storm produced lockouts or records: %+v", b.journal.all())
+		if b.srv.limits.rep.lockoutCount() != 0 || len(b.journal.lockouts()) != 0 {
+			t.Errorf("the storm produced lockouts or records: %+v", b.journal.lockouts())
 		}
 		if b.level(nat, trackAuth) != 0 || b.level(nat, trackProbe) != 0 {
 			t.Errorf("the storm was scored: probe %v auth %v", b.reasons(nat, trackProbe), b.reasons(nat, trackAuth))
@@ -426,8 +426,8 @@ func TestScenarioMixedNAT(t *testing.T) {
 		if len(v) != 1 || detailInt(t, v[0], "Registrations") != 100 {
 			t.Errorf("vouched records %+v, want one naming 100 registrations", v)
 		}
-		if len(b.journal.all()) != 1 {
-			t.Errorf("records %+v, want only the vouched one", b.journal.all())
+		if len(b.journal.lockouts()) != 1 {
+			t.Errorf("records %+v, want only the vouched one", b.journal.lockouts())
 		}
 	})
 }
@@ -483,8 +483,8 @@ func TestScenarioWholeSiteFailure(t *testing.T) {
 		lm.rep.sweep(time.Now())
 
 		starts, ends := b.journal.of(recordLockoutStart), b.journal.of(recordLockoutEnd)
-		if len(starts) != 6 || len(ends) != 6 || len(b.journal.all()) != 12 {
-			t.Fatalf("%d starts, %d ends, %d records; want 6, 6 and 12", len(starts), len(ends), len(b.journal.all()))
+		if len(starts) != 6 || len(ends) != 6 || len(b.journal.lockouts()) != 12 {
+			t.Fatalf("%d starts, %d ends, %d records; want 6, 6 and 12", len(starts), len(ends), len(b.journal.lockouts()))
 		}
 		// The first 15-minute lockout refused 200 tries a minute for all of
 		// it (the second was cut short by the fix).
@@ -576,8 +576,8 @@ func TestScenarioHealthChecks(t *testing.T) {
 			b.send(lb, nil)
 			time.Sleep(10 * time.Second)
 		}
-		if b.level(lb, trackProbe) != 0 || b.refused(lb) || len(b.journal.all()) != 0 {
-			t.Errorf("health checks scored %v, records %+v", b.reasons(lb, trackProbe), b.journal.all())
+		if b.level(lb, trackProbe) != 0 || b.refused(lb) || len(b.journal.lockouts()) != 0 {
+			t.Errorf("health checks scored %v, records %+v", b.reasons(lb, trackProbe), b.journal.lockouts())
 		}
 	})
 }

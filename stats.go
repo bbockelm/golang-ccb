@@ -46,6 +46,11 @@ const (
 	statLockoutRefusals
 	statLockoutRefusalsObserved
 	statUpstreamReconnects
+	statTierRefusals
+	statASNBudgetRefusals
+	statASNBudgetShrinks
+	statHTTPSAllowanceRefusals
+	statHTTPSAllowanceResets
 	numStats
 )
 
@@ -71,6 +76,11 @@ var statNames = [numStats]string{
 	statLockoutRefusals:         "CCBLockoutRefusals",
 	statLockoutRefusalsObserved: "CCBLockoutRefusalsObserved",
 	statUpstreamReconnects:      "CCBUpstreamReconnects",
+	statTierRefusals:            "CCBUnknownShareRefusals",
+	statASNBudgetRefusals:       "CCBASNBudgetRefusals",
+	statASNBudgetShrinks:        "CCBASNBudgetShrinks",
+	statHTTPSAllowanceRefusals:  "CCBHTTPSAllowanceRefusals",
+	statHTTPSAllowanceResets:    "CCBHTTPSAllowanceResets",
 }
 
 // gaugeID names a gauge.
@@ -515,6 +525,7 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttr("CCBLockoutsActiveObserved", int64(observed))
 	ad.InsertAttrString("CCBLockoutMode", string(s.limits.rep.currentMode()))
 	s.publishASNTable(ad)
+	s.publishPriorities(ad)
 
 	if s.cfg.OutboundNextHop != "" {
 		ad.InsertAttrString("CCBOutboundNextHop", PublishableAddress(s.cfg.OutboundNextHop))

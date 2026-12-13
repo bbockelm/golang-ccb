@@ -210,7 +210,9 @@ func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
 // whatever its source holds.
 func (r *reputation) observeConn(l *limiter, conn net.Conn, e audit.Event) {
 	if vouches(e) {
-		r.vouch(l.eventEndpoint(conn, e))
+		ep := l.eventEndpoint(conn, e)
+		r.vouch(ep)
+		l.noteTrusted(ep, trustCauseCommand)
 		return
 	}
 	p, ok := penaltyFor(e)

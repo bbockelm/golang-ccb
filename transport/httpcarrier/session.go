@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/frame"
@@ -47,12 +48,36 @@ type ServerConfig struct {
 	// fallback for the few nodes that cannot upgrade.
 	MaxSessions int
 
+	// AuthorizedBudget is what the broker means the sessions whose peers are
+	// authorized to hold together in their send and receive buffers. Up to
+	// half of it, each gets the full window; from there to all of it, the
+	// window each advertises shrinks in proportion, to MinAuthorizedWindow
+	// (or the full window, if smaller) at the budget, and it grows back as
+	// they hold less. A window never takes back room it gave. 0 means
+	// DefaultAuthorizedBudget; a negative value turns it off.
+	AuthorizedBudget int64
+
 	// expirySlack overrides the package's expirySlack (tests).
 	expirySlack time.Duration
 }
 
 // DefaultMaxSessions is ServerConfig.MaxSessions's default.
 const DefaultMaxSessions = 512
+
+// DefaultAuthorizedBudget is ServerConfig.AuthorizedBudget's default: a
+// quarter of what DefaultMaxSessions sessions hold with full windows both
+// ways, so a busy broker shrinks its windows well before it holds that.
+const DefaultAuthorizedBudget = 1 << 30
+
+// MinAuthorizedWindow is the least window an authorized session is shrunk
+// to: a few round trips of a busy CEDAR session at a modest rate.
+const MinAuthorizedWindow = 256 << 10
+
+// authAccount counts the bytes authorized sessions hold. It never refuses.
+type authAccount struct{ held *atomic.Int64 }
+
+func (a authAccount) Reserve(n int) error { a.held.Add(int64(n)); return nil }
+func (a authAccount) Release(n int)       { a.held.Add(-int64(n)) }
 
 // The window and request-body limit of a session ServerConfig.Tight says
 // starts small. A cedar handshake is a few KiB to a
@@ -94,6 +119,11 @@ type Server struct {
 	smallMaxBody int64
 	smallWindow  uint64
 	log          *slog.Logger
+
+	// authBudget is ServerConfig.AuthorizedBudget, resolved (0 is off), and
+	// authHeld what authorized sessions hold.
+	authBudget int64
+	authHeld   atomic.Int64
 
 	// secret derives each session's key from its ID. It is per process: a
 	// broker that restarts no longer recognises the IDs it handed out, and
@@ -155,12 +185,49 @@ func Handler(cfg ServerConfig) *Server {
 	}
 	s.smallWindow = min(s.window, ConstrainedWindow)
 	s.smallMaxBody = min(s.maxBody, ConstrainedMaxBody)
+	switch {
+	case cfg.AuthorizedBudget == 0:
+		s.authBudget = DefaultAuthorizedBudget
+	case cfg.AuthorizedBudget > 0:
+		s.authBudget = cfg.AuthorizedBudget
+	}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
 	go s.janitor()
 	return s
 }
+
+// AuthorizedBytes is what the sessions whose peers are authorized hold in
+// their buffers.
+func (s *Server) AuthorizedBytes() int64 { return s.authHeld.Load() }
+
+// AuthorizedWindow is the window an authorized session advertises now.
+func (s *Server) AuthorizedWindow() uint64 { return s.authorizedWindow() }
+
+// authorizedWindow is the window for authorized sessions: the full window
+// while they hold no more than half of the budget, shrinking in proportion
+// to MinAuthorizedWindow as they hold the rest.
+func (s *Server) authorizedWindow() uint64 {
+	full := s.authWindow
+	if s.authBudget <= 0 {
+		return full
+	}
+	floor := min(uint64(MinAuthorizedWindow), full)
+	held, half := s.authHeld.Load(), s.authBudget/2
+	switch {
+	case held <= half:
+		return full
+	case held >= s.authBudget:
+		return floor
+	}
+	frac := float64(held-half) / float64(s.authBudget-half)
+	return full - uint64(frac*float64(full-floor))
+}
+
+// authorizedBudget is the budget an authorized session's buffers count
+// against.
+func (s *Server) authorizedBudget() wscarrier.Budget { return authAccount{&s.authHeld} }
 
 // Sessions reports the number of sessions held.
 func (s *Server) Sessions() int {
@@ -562,12 +629,14 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		// A verified token: authorized from the start.
 		sess.p.authorized.Store(true)
 		sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+		sess.p.useBudget(s.authorizedBudget(), s.authorizedWindow)
 		ticket.Authorized()
 	} else {
 		sess.holdsUnauth = true
 		sess.p.budget = ticket
 		sess.p.onAuthorize = func() {
 			sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+			sess.p.useBudget(s.authorizedBudget(), s.authorizedWindow)
 			sess.freeUnauthorized()
 			ticket.Authorized()
 		}
@@ -1091,6 +1160,7 @@ func (s *Server) remove(sess *session, err error) {
 	if !clean {
 		sess.p.fail(err)
 	}
+	sess.p.dropBudget()
 	sess.freeUnauthorized()
 	s.cfg.Admission.Release(sess.source)
 	if held := s.cfg.Admission.SessionHeld; held != nil {

@@ -31,6 +31,7 @@ import (
 	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
+	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 )
 
 // Config configures a CCB Server.
@@ -190,6 +191,12 @@ type Config struct {
 	// wscarrier.UnauthorizedLimit(CarrierMaxSessions).
 	CarrierMaxUnauthorized int
 
+	// CarrierHTTPSAuthorizedBytes is what HTTPS carrier sessions whose peers
+	// are authorized may hold together in their buffers before the windows
+	// they advertise shrink (httpcarrier.ServerConfig.AuthorizedBudget). 0
+	// means httpcarrier.DefaultAuthorizedBudget; negative turns it off.
+	CarrierHTTPSAuthorizedBytes int64
+
 	// CarrierMaxPerSource caps concurrent carrier pipes from one peer address.
 	// 0 disables it, the default: where a site intercepts TLS every node
 	// arrives from the proxy's one address, so this limit would fall on the
@@ -316,9 +323,17 @@ type Config struct {
 	Limits Limits
 
 	// LockoutJournal, if set, records each source lockout (app.ccb.lockout.*
-	// application events). A daemon passes its audit journal; a nil
-	// *audit.Journal records nothing.
+	// application events), each address block becoming known or ceasing to
+	// be (app.ccb.trust.*), and summaries of refusals by the admission
+	// priorities (app.ccb.admission.limited). A daemon passes its audit
+	// journal; a nil *audit.Journal records nothing.
 	LockoutJournal audit.AppRecorder
+
+	// TrustFile, if set, is where the address blocks known to authorize are
+	// kept across restarts (trust.go): read at startup, and replaced
+	// atomically as they change. htc-ccb uses $(SPOOL)/htc-ccb-trust.json.
+	// Empty keeps them for the process's lifetime only.
+	TrustFile string
 
 	// AuditJournal, if set, records the registrations and requests
 	// AuditEvents selects (app.ccb.register and app.ccb.request
@@ -461,6 +476,11 @@ type Server struct {
 	limits *limiter // rate limits and caps (see limiter.go)
 	// pipes admits the HTTP carrier listener's pipes (carrier_admission.go).
 	pipes *pipeAdmitter
+	// httpsCarrier is the HTTPS carrier mounted on the carrier listener, once
+	// it is, for its statistics.
+	httpsCarrier atomic.Pointer[httpcarrier.Server]
+	// knownLogged is when the known ASNs were last logged.
+	knownLogged atomic.Int64
 	// afterRegisterReply, if set, runs once a registration has been
 	// answered. For tests.
 	afterRegisterReply func()
@@ -596,10 +616,15 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.LockoutJournal != nil {
-		lim.rep.setJournal(cfg.LockoutJournal)
+		lim.setJournal(cfg.LockoutJournal)
 	}
 	st := newBrokerStats(cfg.StatsWindow, cfg.StatsQuantum, nil)
 	lim.setStats(st)
+	if n, err := lim.blocks.load(cfg.TrustFile); err != nil {
+		cfg.Logger.Warn("could not read the known address blocks; starting with none", "file", cfg.TrustFile, "error", err)
+	} else if cfg.TrustFile != "" {
+		cfg.Logger.Info("known address blocks loaded", "file", cfg.TrustFile, "blocks", n)
+	}
 	s := &Server{
 		asn:              asn,
 		limits:           lim,
@@ -615,7 +640,9 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
 	s.reportASN(asnLoad)
+	s.logKnownASNs(true)
 	s.SetAuditEvents(cfg.AuditEvents)
 	for _, a := range cfg.nextHops() {
 		if err := checkBrokerAddr(a); err != nil {
@@ -1092,6 +1119,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	// anonymous, unmapped or CLAIMTOBE) is never locked out: it is vouched
 	// for while the registration lives and for a while after.
 	if s.vouchesAs(c) {
+		s.limits.noteTrusted(ep, trustCauseRegistration)
 		defer s.limits.rep.registered(ep)()
 	}
 	// The command is answered; the registration it opened lives for days, and
@@ -1315,6 +1343,7 @@ func (s *Server) SetLimits(l Limits) error {
 		s.asn.Reset()
 	}
 	s.reportASN(load)
+	s.logKnownASNs(false)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))
 	for _, t := range s.targets {

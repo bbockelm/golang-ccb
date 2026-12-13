@@ -2,6 +2,7 @@ package ccbserver
 
 import (
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +48,15 @@ import (
 // (twice it, if vouched for); and the last sixteenth of the cap is kept for
 // sources holding no more than pendingBytesFairFloor, so a source that
 // already holds that much may not take the class or the broker past fifteen
-// sixteenths. A source holding nothing is always admitted.
+// sixteenths. A source holding nothing is admitted unless the tiers refuse it.
+//
+// Tiers (tiers.go). While some block is known, a source in a block that is
+// not is refused once the class or the broker would be more than three
+// quarters full and everything unknown would hold more than its slice of the
+// cap; fair share then applies within each tier: an unknown source's share
+// is of the slice, among the unknown sources holding bytes, and a known
+// source's of the whole cap, among the known ones. An unknown source is also
+// refused past its ASN key's budget.
 
 // kindPendingBytes counts the bytes held for what is not yet authorized.
 const kindPendingBytes limitKind = "pending bytes"
@@ -104,6 +113,8 @@ type byteAccount struct {
 	ep     endpoint
 	keys   []countKey
 	detail string // the penalty's detail when it reaches its source's cap
+	// unknown is the account's tier, fixed when it opens.
+	unknown bool
 
 	// conn is the TCP connection the account is for (receiveBudget), so a
 	// refusal for capacity can be found from it; nil for a pipe's account.
@@ -126,19 +137,56 @@ func (l *limiter) newByteAccount(ep endpoint, detail string) *byteAccount {
 	if ep.exempt {
 		return nil
 	}
-	return &byteAccount{l: l, ep: ep, keys: l.pendingBytesKeys(ep), detail: detail}
+	keys, unknown := l.pendingBytesKeys(ep)
+	return &byteAccount{l: l, ep: ep, keys: keys, detail: detail, unknown: unknown}
 }
 
-// pendingBytesKeys are the counters what ep holds is counted in.
-func (l *limiter) pendingBytesKeys(ep endpoint) []countKey {
-	c := l.policy().classify(ep.addr)
-	var keys []countKey
-	if !ep.noSource && ep.addr.IsValid() {
+// pendingBytesKeys are the counters what ep holds is counted in: its
+// source's, its class's and the broker's; for a source in a block that is
+// not known, its tier's in the class and broker-wide; and, with a
+// prefix-to-AS table that lists it, its ASN key's in the class. unknown is
+// whether the source is in the unknown tier.
+func (l *limiter) pendingBytesKeys(ep endpoint) (keys []countKey, unknown bool) {
+	p := l.policy()
+	c := p.classify(ep.addr)
+	hasSrc := !ep.noSource && ep.addr.IsValid()
+	if hasSrc {
 		keys = append(keys, countKey{kind: kindPendingBytes, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)})
 	}
-	return append(keys,
+	keys = append(keys,
 		countKey{kind: kindPendingBytes, scope: scopeClass, class: c.name},
 		countKey{kind: kindPendingBytes, scope: scopeTotal})
+	if !hasSrc {
+		return keys, false
+	}
+	if unknown = l.unknownFor(ep); unknown {
+		keys = append(keys,
+			countKey{kind: kindPendingBytes, scope: scopeTier, class: c.name},
+			countKey{kind: kindPendingBytes, scope: scopeTierTotal})
+	}
+	if k := asnKey(p.asn, ep.addr); k != "" {
+		keys = append(keys, countKey{kind: kindPendingBytes, scope: scopeASN, class: c.name, source: k})
+	}
+	return keys, unknown
+}
+
+// tierKeyOf is the unknown tier's counter for the class's or the broker's
+// counter k.
+func tierKeyOf(k countKey) countKey {
+	if k.scope == scopeTotal {
+		return countKey{kind: k.kind, scope: scopeTierTotal}
+	}
+	return countKey{kind: k.kind, scope: scopeTier, class: k.class}
+}
+
+// asnKeyIn is the ASN key's counter among keys, if there is one.
+func asnKeyIn(keys []countKey) (countKey, bool) {
+	for _, k := range keys {
+		if k.scope == scopeASN {
+			return k, true
+		}
+	}
+	return countKey{}, false
 }
 
 // Reserve counts n more bytes held, or refuses them with a *LimitError if
@@ -157,9 +205,9 @@ func (a *byteAccount) Reserve(n int) error {
 		a.mu.Unlock()
 		return nil
 	}
-	err, fair, excusable := a.l.reserveBytes(a.keys, int64(n), false)
+	err, fair, excusable := a.l.reserveBytes(a.keys, int64(n), false, a.unknown)
 	if fair && a.l.rep.vouchedFor(a.ep) {
-		err, _, excusable = a.l.reserveBytes(a.keys, int64(n), true)
+		err, _, excusable = a.l.reserveBytes(a.keys, int64(n), true, a.unknown)
 	}
 	score := false
 	if err == nil {
@@ -265,45 +313,113 @@ func sourceKeyOf(keys []countKey) (countKey, bool) {
 }
 
 // fairShareLocked is a source's fair share of the cap c on the counter k,
-// for a source holding srcHeld. The caller holds l.mu.
+// for a source holding srcHeld, among every source holding bytes against it.
+// The caller holds l.mu.
 func (l *limiter) fairShareLocked(k countKey, c, srcHeld int64) int64 {
 	holders := l.holdersTotal
 	if k.scope == scopeClass {
 		holders = l.holders[k.class]
 	}
+	return fairShare(c, holders, srcHeld)
+}
+
+// fairShare is a share of c among holders sources holding bytes, for a
+// source holding srcHeld, counting the source itself if it holds nothing
+// yet.
+func fairShare(c int64, holders int, srcHeld int64) int64 {
 	if srcHeld == 0 {
 		holders++ // the source itself, about to hold some
 	}
 	return max(c/int64(holders+1), pendingBytesFairFloor)
 }
 
+// unknownHoldersLocked counts the sources holding bytes against k that were
+// unknown when they began to. The caller holds l.mu.
+func (l *limiter) unknownHoldersLocked(k countKey) int {
+	if k.scope == scopeClass {
+		return l.holdersUnknown[k.class]
+	}
+	return l.holdersUnknownTotal
+}
+
 // fairRefusalLocked is why, from seven eighths of the cap c on k, a source
 // holding srcHeld may not hold n more -- over its fair share (twice it if
-// vouched), or into the room kept for sources holding little -- or "". The
-// caller holds l.mu.
-func (l *limiter) fairRefusalLocked(k countKey, c, srcHeld, n int64, vouched bool) string {
-	if l.bytes[k]+n <= pendingBytesSoftLimit(c) {
+// vouched), or into the room kept for sources holding little -- or "". With
+// the tiers active, an unknown source's share is of the unknown tier's slice
+// once the cap is under pressure, among the unknown holders, and a known
+// source's is of the cap among the known holders. The caller holds l.mu.
+func (l *limiter) fairRefusalLocked(k countKey, c, srcHeld, n int64, vouched, unknown bool) string {
+	used, limit := l.bytes[k], c
+	holders := l.holdersTotal
+	if k.scope == scopeClass {
+		holders = l.holders[k.class]
+	}
+	if l.tiersActive(l.pol) {
+		uh := l.unknownHoldersLocked(k)
+		if unknown {
+			if !overPressure(used+n, c) {
+				return ""
+			}
+			used, limit, holders = l.bytes[tierKeyOf(k)], unknownSlice(c, l.pol.limits.UnknownShare), uh
+		} else {
+			holders -= uh
+		}
+	}
+	if used+n <= pendingBytesSoftLimit(limit) {
 		return ""
 	}
-	share := l.fairShareLocked(k, c, srcHeld)
+	share := fairShare(limit, holders, srcHeld)
 	if vouched {
 		share *= pendingBytesVouchedShares
 	}
 	if srcHeld+n > share {
 		return "fair share of "
 	}
-	if srcHeld+n > pendingBytesFairFloor && l.bytes[k]+n > pendingBytesNewcomerLimit(c) {
+	if srcHeld+n > pendingBytesFairFloor && used+n > pendingBytesNewcomerLimit(limit) {
 		return "room kept for sources holding little in "
 	}
 	return ""
 }
 
+// priorityRefusalLocked refuses an unknown source n more bytes against the
+// class's or the broker's counter k of cap c when the cap is under pressure
+// and the unknown tier would hold more than its slice of it. The caller
+// holds l.mu.
+func (l *limiter) priorityRefusalLocked(k countKey, c, n int64, unknown bool, source string) *LimitError {
+	if !unknown || !l.tiersActive(l.pol) || !overPressure(l.bytes[k]+n, c) {
+		return nil
+	}
+	slice := unknownSlice(c, l.pol.limits.UnknownShare)
+	if l.bytes[tierKeyOf(k)]+n <= slice {
+		return nil
+	}
+	return tierRefusal(string(kindPendingBytes), scopeTier, k.class, source, slice, c, true)
+}
+
+// asnBytesRefusalLocked refuses an unknown source, src, n more bytes past
+// its ASN key's budget. The caller holds l.mu.
+func (l *limiter) asnBytesRefusalLocked(keys []countKey, n int64, unknown bool, src countKey) *LimitError {
+	ak, ok := asnKeyIn(keys)
+	if !unknown || !ok {
+		return nil
+	}
+	c := l.pol.class(ak.class)
+	if c == nil {
+		return nil
+	}
+	budget := l.asnBytesCap(l.pol, c, ak.source, time.Now())
+	if budget <= 0 || l.bytes[ak]+n <= budget {
+		return nil
+	}
+	return asnRefusal(string(kindPendingBytes), ak.class, src.source, ak.source, l.pol.origins(addrOfSource(src)), budget, true)
+}
+
 // reserveBytes adds n to every counter in keys, or to none and returns why.
 // fair reports a refusal for the source's fair share, which a vouched source
 // may pass with vouched set. excusable reports a refusal at a class's or the
-// broker's cap of a source within its fair share: what it cuts off is not
-// the source's doing.
-func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal *LimitError, fair, excusable bool) {
+// broker's cap of a source within its fair share, or by the tiers or an ASN
+// budget: what it cuts off is not the source's doing.
+func (l *limiter) reserveBytes(keys []countKey, n int64, vouched, unknown bool) (refusal *LimitError, fair, excusable bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	src, hasSrc := sourceKeyOf(keys)
@@ -330,22 +446,47 @@ func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal 
 		if k.scope == scopeSource || !hasSrc {
 			continue
 		}
-		if why := l.fairRefusalLocked(k, c, srcHeld, n, vouched); why != "" {
+		if e := l.priorityRefusalLocked(k, c, n, unknown, src.source); e != nil {
+			return e, false, true
+		}
+		if why := l.fairRefusalLocked(k, c, srcHeld, n, vouched, unknown); why != "" {
 			e := refuse(k, c, true)
 			e.Source = src.source
 			e.Limit = why + e.Limit
+			if unknown && l.tiersActive(l.pol) {
+				e.tier = tierName(true)
+			}
 			return e, true, false
+		}
+	}
+	if hasSrc {
+		if e := l.asnBytesRefusalLocked(keys, n, unknown, src); e != nil {
+			return e, false, true
 		}
 	}
 	if hasSrc && srcHeld == 0 {
 		l.holdersTotal++
 		l.holders[src.class]++
+		if unknown {
+			l.holderUnknown[src] = true
+			l.holdersUnknownTotal++
+			l.holdersUnknown[src.class]++
+		}
 	}
 	for _, k := range keys {
 		l.bytes[k] += n
 	}
 	l.publishPendingBytesLocked()
 	return nil, false, false
+}
+
+// addrOfSource is an address in a source key, for looking up its origins.
+func addrOfSource(k countKey) netip.Addr {
+	if p, err := netip.ParsePrefix(k.source); err == nil {
+		return p.Addr()
+	}
+	a, _ := netip.ParseAddr(k.source)
+	return a
 }
 
 func (l *limiter) releaseBytes(keys []countKey, n int64) {
@@ -366,6 +507,15 @@ func (l *limiter) releaseBytes(keys []countKey, n int64) {
 				l.holders[k.class] = h
 			} else {
 				delete(l.holders, k.class)
+			}
+			if l.holderUnknown[k] {
+				delete(l.holderUnknown, k)
+				l.holdersUnknownTotal--
+				if h := l.holdersUnknown[k.class] - 1; h > 0 {
+					l.holdersUnknown[k.class] = h
+				} else {
+					delete(l.holdersUnknown, k.class)
+				}
 			}
 		}
 	}
@@ -397,7 +547,7 @@ func (l *limiter) shareOfTotal(ep endpoint) (held, share int64, ok bool) {
 	if ep.exempt || ep.noSource || !ep.addr.IsValid() {
 		return 0, 0, false
 	}
-	keys := l.pendingBytesKeys(ep)
+	keys, _ := l.pendingBytesKeys(ep)
 	src, _ := sourceKeyOf(keys)
 	total := countKey{kind: kindPendingBytes, scope: scopeTotal}
 	l.mu.Lock()
@@ -430,21 +580,28 @@ func (l *limiter) pendingBytesConstrain(remote string) bool {
 // pendingBytesRefusal refuses a new connection or pipe from ep while its
 // source holds its whole byte cap, or, from seven eighths of its class's or
 // the broker's cap, while the source holds more than its fair share and is
-// not vouched for. A source holding nothing is admitted even at a full cap:
-// its bytes are refused only as it tries to hold them, and other sources'
-// pipes not yet authorized free theirs within the probation. It is a
-// refusal for capacity: it never scores. A stream over a carrier pipe is not
-// refused: its pipe was.
+// not vouched for. With the tiers active it also refuses an unknown source
+// while the class or the broker is under pressure and the unknown tier holds
+// its slice, and an unknown source whose ASN key holds its budget. A source
+// holding nothing is otherwise admitted even at a full cap: its bytes are
+// refused only as it tries to hold them, and other sources' pipes not yet
+// authorized free theirs within the probation. It is a refusal for capacity:
+// it never scores. A stream over a carrier pipe is not refused: its pipe
+// was.
 func (l *limiter) pendingBytesRefusal(ep endpoint) *LimitError {
 	if ep.exempt || ep.noSource {
 		return nil
 	}
-	keys := l.pendingBytesKeys(ep)
+	keys, unknown := l.pendingBytesKeys(ep)
 	src, hasSrc := sourceKeyOf(keys)
 	vouched := l.rep.vouchedFor(ep)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	srcHeld := l.bytes[src]
+	source := src.source
+	if source == "" {
+		source = firstSource([]endpoint{ep})
+	}
 	for _, k := range keys {
 		c := byteCap(l.pol, k)
 		if c <= 0 {
@@ -457,7 +614,10 @@ func (l *limiter) pendingBytesRefusal(ep endpoint) *LimitError {
 				continue
 			}
 		case hasSrc:
-			why := l.fairRefusalLocked(k, c, srcHeld, 1, vouched)
+			if e := l.priorityRefusalLocked(k, c, 1, unknown, source); e != nil {
+				return e
+			}
+			why := l.fairRefusalLocked(k, c, srcHeld, 1, vouched, unknown)
 			if why == "" {
 				continue
 			}
@@ -465,18 +625,23 @@ func (l *limiter) pendingBytesRefusal(ep endpoint) *LimitError {
 		default:
 			continue
 		}
-		e := &LimitError{
+		return &LimitError{
 			What:   string(kindPendingBytes),
 			Scope:  k.scope.String(),
 			Class:  k.class,
-			Source: src.source,
+			Source: source,
 			Limit:  limit,
 			AtCap:  true,
 		}
-		if e.Source == "" {
-			e.Source = firstSource([]endpoint{ep})
+	}
+	if hasSrc {
+		if ak, ok := asnKeyIn(keys); ok && unknown {
+			if c := l.pol.class(ak.class); c != nil {
+				if budget := l.asnBytesCap(l.pol, c, ak.source, time.Now()); budget > 0 && l.bytes[ak] >= budget {
+					return asnRefusal(string(kindPendingBytes), ak.class, source, ak.source, l.pol.origins(ep.addr), budget, true)
+				}
+			}
 		}
-		return e
 	}
 	return nil
 }

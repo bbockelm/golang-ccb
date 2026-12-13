@@ -36,6 +36,18 @@ func (f *fakeJournal) all() []htaudit.AppEvent {
 	return append([]htaudit.AppEvent(nil), f.recs...)
 }
 
+// lockouts is the lockout records, leaving out the others -- a block
+// becoming known, say -- that the same journal receives.
+func (f *fakeJournal) lockouts() []htaudit.AppEvent {
+	var out []htaudit.AppEvent
+	for _, e := range f.all() {
+		if strings.HasPrefix(e.Type, "app.ccb.lockout.") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (f *fakeJournal) of(typ string) []htaudit.AppEvent {
 	var out []htaudit.AppEvent
 	for _, e := range f.all() {

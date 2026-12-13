@@ -120,6 +120,15 @@ type ClassLimits struct {
 	// registration ends or its last authenticated command. A source holding
 	// a registration is always immune. 0 turns vouching off.
 	VouchTime time.Duration
+
+	// HTTPSSessions caps the HTTPS carrier sessions one source may hold at
+	// once. A source in a block that is not known starts with an allowance
+	// of httpsStartAllowance (or this, if less), which doubles each time one
+	// of its HTTPS sessions is authorized, halves for each hour without one,
+	// and starts again when one of them fails to be authorized in time; a
+	// source in a known block may hold this many (carrier_admission.go). 0
+	// is no cap.
+	HTTPSSessions int
 }
 
 // Lockout is one lockout track's settings for a class. The zero value
@@ -243,6 +252,17 @@ type Limits struct {
 	// MaxBannedSources caps the lockouts held at once. Past it a new lockout
 	// is logged and not enforced. 0 means DefaultMaxBannedSources.
 	MaxBannedSources int
+
+	// UnknownShare is the per cent of a resource shared before
+	// authorization that sources in blocks not known to authorize may hold
+	// together once it is three quarters full (tiers.go). 0, or 100, turns
+	// the tiers off.
+	UnknownShare int
+	// ASNShare is the per cent of a class's pending cap, and of its cap on
+	// bytes held before authorization, that the unknown sources of one
+	// origin ASN key may hold (tiers.go). It applies with a prefix-to-AS
+	// table. 0 turns the per-ASN budgets off.
+	ASNShare int
 }
 
 // DefaultMaxTrackedSources is Limits.MaxTrackedSources's default.
@@ -274,6 +294,11 @@ const (
 	DefaultMaxPendingBytesTotal int64 = 256 << 20
 )
 
+// DefaultHTTPSSessions is the default class's ClassLimits.HTTPSSessions: an
+// eighth of the broker's default HTTPS session limit, so one site behind
+// one address cannot hold them all.
+const DefaultHTTPSSessions = 64
+
 // DefaultLimits returns the broker's default policy.
 //
 // The per-source rates are set well above what one well-behaved host does --
@@ -301,10 +326,13 @@ func DefaultLimits() Limits {
 			ProbeLockout:             DefaultProbeLockout,
 			AuthLockout:              DefaultAuthLockout,
 			VouchTime:                DefaultVouchTime,
+			HTTPSSessions:            DefaultHTTPSSessions,
 		},
-		Total:   TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal},
-		MaxWait: 5 * time.Second,
-		BanMode: BanEnforce,
+		Total:        TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal},
+		MaxWait:      5 * time.Second,
+		BanMode:      BanEnforce,
+		UnknownShare: DefaultUnknownShare,
+		ASNShare:     DefaultASNShare,
 	}
 }
 
@@ -359,6 +387,9 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
+	if !percent(l.UnknownShare) || !percent(l.ASNShare) {
+		return fmt.Errorf("ccbserver: the unknown and per-ASN shares are per cent, 0 to 100")
+	}
 	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxPendingBytes < 0 ||
 		l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
 		l.BanMemory < 0 || l.MaxBannedSources < 0 {
@@ -372,6 +403,8 @@ func (l *Limits) validate() error {
 	return nil
 }
 
+func percent(n int) bool { return n >= 0 && n <= 100 }
+
 func (c *ClassLimits) validate(class string) error {
 	for _, r := range c.rates() {
 		if err := r.validate(class); err != nil {
@@ -379,7 +412,7 @@ func (c *ClassLimits) validate(class string) error {
 		}
 	}
 	for _, n := range []int{c.MaxPending, c.MaxPendingClass, c.MaxRegistrations, c.MaxRegistrationsClass,
-		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests} {
+		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests, c.HTTPSSessions} {
 		if n < 0 {
 			return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
 		}
@@ -475,6 +508,7 @@ func (l *Limits) Describe() []string {
 	}
 	lines = append(lines, fmt.Sprintf("lockouts: mode=%s memory=%s max_banned=%d",
 		mode, orDefault(l.BanMemory, DefaultBanMemory), orDefaultInt(l.MaxBannedSources, DefaultMaxBannedSources)))
+	lines = append(lines, fmt.Sprintf("priorities: unknown_share=%d%% asn_share=%d%%", l.UnknownShare, l.ASNShare))
 	return lines
 }
 
@@ -503,6 +537,7 @@ func (c *ClassLimits) describe() string {
 		byteCapText("pending_bytes", c.MaxPendingBytes), byteCapText("pending_bytes/class", c.MaxPendingBytesClass),
 		capText("registrations", c.MaxRegistrations), capText("registrations/class", c.MaxRegistrationsClass),
 		capText("splices", c.MaxSplices), capText("splices/class", c.MaxSplicesClass),
+		capText("https_sessions", c.HTTPSSessions),
 		rateText("bandwidth", c.Bandwidth, true), rateText("bandwidth/class", c.BandwidthClass, true),
 		rateText("bandwidth/splice", c.BandwidthSplice, true),
 		rateText("target_request", c.TargetRequest, false), capText("target_pending", c.TargetMaxPendingRequests),

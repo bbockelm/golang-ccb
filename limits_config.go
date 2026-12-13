@@ -61,6 +61,7 @@ var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_PROBE_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.ProbeLockout.PenaltyBurst }},
 	{"CCB_LIMIT_AUTH_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.AuthLockout.PenaltyBurst }},
 	{"CCB_LIMIT_PROBE_WEIGHT_EMPTY", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.EmptyConnectionWeight }},
+	{"CCB_LIMIT_HTTPS_SESSIONS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.HTTPSSessions }},
 }
 
 // sizeKnob is a byte count, with an optional K, M or G suffix.
@@ -141,6 +142,8 @@ const (
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
+	knobUnknownShare      = "CCB_LIMIT_UNKNOWN_SHARE"
+	knobASNShare          = "CCB_LIMIT_ASN_SHARE"
 )
 
 // MaxSplicesTotalKnob names the knob for Total.MaxSplices, for a daemon that
@@ -222,6 +225,9 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 			*k.dst = n
 		}
 	}
+	if err := applyShareKnobs(lookup, &l); err != nil {
+		return Limits{}, err
+	}
 	if v, ok := lookup(knobMaxPendingBytesT); ok {
 		n, err := parseByteCount(v)
 		if err != nil {
@@ -269,6 +275,26 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		return Limits{}, err
 	}
 	return l, nil
+}
+
+// applyShareKnobs reads the per-cent knobs of the admission priorities.
+func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
+	for _, k := range []struct {
+		name string
+		dst  *int
+	}{
+		{knobUnknownShare, &l.UnknownShare},
+		{knobASNShare, &l.ASNShare},
+	} {
+		if v, ok := lookup(k.name); ok {
+			n, err := parseCount(v, 0, 100)
+			if err != nil {
+				return fmt.Errorf("%s: %w", k.name, err)
+			}
+			*k.dst = n
+		}
+	}
+	return nil
 }
 
 // classFromConfig reads one network class: its networks, its ASNs, and the
@@ -409,7 +435,8 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles}
+		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
+		knobUnknownShare, knobASNShare}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")
@@ -544,6 +571,10 @@ func parseSize(v string) (float64, error) {
 	}
 	return n * mult, nil
 }
+
+// ParseByteCount reads a whole number of bytes, with an optional K, M or G
+// suffix (powers of 1024), as the CCB_LIMIT_*_BYTES knobs take.
+func ParseByteCount(v string) (int64, error) { return parseByteCount(v) }
 
 // parseByteCount reads a whole number of bytes, with an optional K, M or G
 // suffix as parseSize takes.

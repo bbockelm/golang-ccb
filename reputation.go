@@ -114,6 +114,11 @@ type ban struct {
 	// log lines and records; a reload of the prefix-to-AS table does not
 	// change them.
 	asns []uint32
+	// tier is the tier addr's block was in when the lockout started, and
+	// asnShrink the level the lockout shrank its ASN budget to, 0 for none
+	// (tiers.go).
+	tier      string
+	asnShrink int
 }
 
 // Journal record types for lockouts.
@@ -153,6 +158,10 @@ type reputation struct {
 	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
 	// classHits is when each class last hit its class-wide pending cap.
 	classHits map[string]time.Time
+
+	// lockedOut, if set, is told of each lockout as it starts, under the
+	// lock: see limiter.lockedOut.
+	lockedOut func(p *policy, a netip.Addr, source string, observed bool) (tier string, shrink int, fx func())
 
 	// Since the last sweep, for its summary.
 	untracked   int
@@ -435,6 +444,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		asns:     slices.Clone(r.pol.origins(ep.addr)),
 	}
 	var fx effects
+	demoted := r.noteLockedOut(b, key.source)
 	if old, ok := r.bans[bk]; ok {
 		// An expired lockout not yet swept: end it before the new one starts,
 		// so its record is not lost.
@@ -447,7 +457,23 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	} else {
 		r.stats.inc(statLockouts)
 	}
-	return append(fx, r.startEffect(b, reasons, details))
+	fx = append(fx, r.startEffect(b, reasons, details))
+	if demoted != nil {
+		fx = append(fx, demoted)
+	}
+	return fx
+}
+
+// noteLockedOut tells the lockedOut hook of b starting, and fills in the
+// tier and ASN budget it reports. It returns the demotion's log line and
+// record, if any.
+func (r *reputation) noteLockedOut(b *ban, source string) func() {
+	if r.lockedOut == nil {
+		return nil
+	}
+	var demoted func()
+	b.tier, b.asnShrink, demoted = r.lockedOut(r.pol, b.addr, source, b.observed)
+	return demoted
 }
 
 // crowdedLocked reports whether key's source, or its class, hit its pending
@@ -814,6 +840,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
 	asns := b.asns
+	tier, shrink := b.tier, b.asnShrink
 	return func() {
 		summary := scoreSummary(t, reasons, details)
 		if log != nil {
@@ -821,8 +848,15 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 			if observed {
 				msg = "source would be locked out (observe mode)"
 			}
-			log.Warn(msg, withASN([]any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
-				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}, asns)...)
+			attrs := []any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
+				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}
+			if tier != "" {
+				attrs = append(attrs, "tier", tier)
+			}
+			if shrink > 0 {
+				attrs = append(attrs, "asn_budget_halvings", shrink)
+			}
+			log.Warn(msg, withASN(attrs, asns)...)
 		}
 		if j == nil {
 			return
@@ -843,6 +877,12 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 		}
 		if len(details) > 0 {
 			e.Details[detailName(t)] = countsAd(details)
+		}
+		if tier != "" {
+			e.Details["Tier"] = tier
+		}
+		if shrink > 0 {
+			e.Details["ASNBudgetShrink"] = shrink
 		}
 		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)

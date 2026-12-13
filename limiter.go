@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/htcondor/golang-htcondor/audit"
 	"golang.org/x/time/rate"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
@@ -45,6 +46,12 @@ const (
 	scopeSource limitScope = iota
 	scopeClass
 	scopeTotal
+	// scopeTier and scopeTierTotal count what the unknown tier holds in a
+	// class and broker-wide; scopeASN what an ASN key holds in a class
+	// (tiers.go).
+	scopeTier
+	scopeTierTotal
+	scopeASN
 )
 
 func (s limitScope) String() string {
@@ -53,6 +60,10 @@ func (s limitScope) String() string {
 		return "per-source"
 	case scopeClass:
 		return "per-class"
+	case scopeTier, scopeTierTotal:
+		return "unknown-share"
+	case scopeASN:
+		return "per-asn"
 	default:
 		return "broker-wide"
 	}
@@ -79,6 +90,13 @@ type LimitError struct {
 	Wait time.Duration
 	// AtCap marks a refusal by a cap on what is held at once.
 	AtCap bool
+
+	// tier is the tier the refused source was in, and asn and asns the ASN
+	// key and origins whose budget refused it, for a refusal by the tiers or
+	// an ASN budget (tiers.go).
+	tier string
+	asn  string
+	asns []uint32
 
 	// spreadOn and refusedAt are the bucket shared by many sources that
 	// refused a rate, and when: spreadWait gives the refusal a place on its
@@ -317,6 +335,12 @@ type limiter struct {
 	// holdersTotal all of them, for their fair share (pending_bytes.go).
 	holders      map[string]int
 	holdersTotal int
+	// holderUnknown marks the sources holding bytes that were unknown when
+	// they began to, and holdersUnknown and holdersUnknownTotal count them,
+	// for fair share within a tier.
+	holderUnknown       map[countKey]bool
+	holdersUnknown      map[string]int
+	holdersUnknownTotal int
 	// overReleases counts releases of more pending bytes than an account
 	// held: each is a bug, logged by the sweep.
 	overReleases atomic.Int64
@@ -333,6 +357,11 @@ type limiter struct {
 
 	// rep scores sources by outcome and locks out the ones that keep failing.
 	rep *reputation
+
+	// blocks is the blocks known to authorize (trust.go), and asn the per-ASN
+	// budgets lockouts have shrunk (tiers.go).
+	blocks *trustStore
+	asn    asnShrinks
 }
 
 func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
@@ -348,9 +377,16 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		counts:  map[countKey]int{},
 		bytes:   map[countKey]int64{},
 		holders: map[string]int{},
+
+		holderUnknown:  map[countKey]bool{},
+		holdersUnknown: map[string]int{},
+		blocks:         newTrustStore(log),
 	}
 	lm.refusals.log = log
 	lm.rep = newReputation(p, log, &lm.refusals)
+	lm.rep.lockedOut = lm.lockedOut
+	lm.blocks.describe = lm.describeAddr
+	lm.blocks.setTable(p.asn)
 	return lm, nil
 }
 
@@ -359,6 +395,18 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 func (l *limiter) setStats(st *brokerStats) {
 	l.refusals.stats = st
 	l.rep.stats = st
+}
+
+// setJournal sets where lockout, trust and admission records go. A nil one
+// records nothing.
+func (l *limiter) setJournal(j audit.AppRecorder) {
+	l.rep.setJournal(j)
+	l.blocks.mu.Lock()
+	l.blocks.journal = j
+	l.blocks.mu.Unlock()
+	l.refusals.mu.Lock()
+	l.refusals.journal = j
+	l.refusals.mu.Unlock()
 }
 
 // setPolicy installs a new policy. Buckets restart full; counts of what is
@@ -373,6 +421,7 @@ func (l *limiter) setPolicy(p *policy) {
 	l.tracked = map[limitKind]int{}
 	l.mu.Unlock()
 	l.rep.setPolicy(p)
+	l.blocks.setTable(p.asn)
 }
 
 func (l *limiter) policy() *policy {
@@ -650,7 +699,11 @@ func totalCap(t *TotalLimits, kind limitKind) int {
 // refuses with a *LimitError. Everything held is counted whether or not a
 // cap is set, so a cap added by a reconfig sees what already exists. The
 // returned release is safe to call more than once.
+//
+// A pending connection or pipe also counts toward its class's unknown tier,
+// if its block is not known, and toward its ASN key's budget (tiers.go).
 func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
+	now := time.Now()
 	l.mu.Lock()
 	p := l.pol
 	type held struct {
@@ -666,6 +719,9 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 		seen[k] = true
 		keys = append(keys, held{k, c})
 	}
+	// The checks for the unknown tier's slice of a class's pending cap, and
+	// for an unknown source's ASN budget.
+	var prio []pendingPriority
 	anyCounted := false
 	for _, ep := range eps {
 		if ep.exempt {
@@ -683,7 +739,15 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			// stream is authorized traffic, bounded by cedar's own limit.
 			continue
 		}
-		add(countKey{kind: kind, scope: scopeClass, class: c.name}, capFor(&c.lim, kind, scopeClass))
+		classKey := countKey{kind: kind, scope: scopeClass, class: c.name}
+		add(classKey, capFor(&c.lim, kind, scopeClass))
+		if kind == kindPending && ep.addr.IsValid() {
+			pr := l.pendingPriorityFor(p, c, ep, classKey, now)
+			for _, k := range pr.counted() {
+				add(k, 0)
+			}
+			prio = append(prio, pr)
+		}
 	}
 	if anyCounted && kind != kindPending {
 		add(countKey{kind: kind, scope: scopeTotal}, totalCap(&p.limits.Total, kind))
@@ -705,6 +769,11 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			l.refusals.note(e)
 			return func() {}, e
 		}
+	}
+	if e := l.pendingPriorityRefusalLocked(p, prio); e != nil {
+		l.mu.Unlock()
+		l.refusals.note(e)
+		return func() {}, e
 	}
 	for _, h := range keys {
 		l.counts[h.key]++
@@ -921,13 +990,17 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
+			// Keep what was learned since the last save.
+			l.blocks.saveIfDue(l.blocks.now(), true)
 			return
 		case now := <-t.C:
 			l.sweep(now)
 			l.rep.sweep(now)
+			l.blocks.sweep().run()
 			l.noteOverReleases()
 			l.sweepCapacityClosed(now)
 			l.refusals.flush()
+			l.refusals.flushPriority(now)
 		}
 	}
 }
@@ -940,6 +1013,10 @@ type refusalLog struct {
 	stats *brokerStats // counts the refusals that are not lockouts
 	mu    sync.Mutex
 	agg   map[string]*refusalAgg
+	// prio summarises the refusals by the tiers and the ASN budgets for the
+	// journal (tiers.go).
+	prio    map[string]*priorityAgg
+	journal audit.AppRecorder
 }
 
 type refusalAgg struct {
@@ -955,6 +1032,7 @@ func (r *refusalLog) note(e *LimitError) {
 	if e.Scope != scopeLockedOut {
 		r.stats.inc(statLimitRefusals)
 	}
+	r.notePriority(e)
 	if r.log == nil {
 		return
 	}

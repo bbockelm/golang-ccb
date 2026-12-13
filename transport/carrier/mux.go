@@ -113,6 +113,10 @@ type PipeHooks struct {
 	// (WithUnauthorizedStreams) well past what a CEDAR client sends before
 	// it reads the refusal, before the pipe is closed.
 	Overrun func(pipe net.Conn)
+	// Expired, if set, is called for a pipe whose peer must be authorized
+	// and was not by the end of its probation (WithFirstStreamTimeout),
+	// before it is closed.
+	Expired func(pipe net.Conn)
 }
 
 // pipeConn is a stream tagged with the pipe it arrived on.
@@ -405,7 +409,12 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 	refused := &refusedStreams{l: l, sess: sess, pipe: pipe, state: state, room: make(chan struct{}, 1)}
 	var probation *time.Timer
 	if l.firstStream > 0 {
-		probation = time.AfterFunc(l.firstStream, func() { _ = sess.Close() })
+		probation = time.AfterFunc(l.firstStream, func() {
+			if mustAuthorize && !state.authorized.Load() && l.hooks.Expired != nil {
+				l.hooks.Expired(pipe)
+			}
+			_ = sess.Close()
+		})
 		defer probation.Stop()
 		state.onAuth = func() { probation.Stop() }
 	}

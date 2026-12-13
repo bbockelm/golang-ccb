@@ -99,6 +99,26 @@ while there is no table.
 | `CCBASNTableLoadTime` | Unix time the table was loaded. |
 | `CCBASNTableLoadFailures` | Loads of the files that failed since the broker started, at startup or reconfig: each kept the table in force, or ran without one. A reconfig refused for another reason is not counted. |
 
+The admission priorities ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-priorities)):
+
+| Attribute | Kind | Meaning |
+|---|---|---|
+| `CCBKnownBlocks` | | Address blocks (IPv4 /24, IPv6 /48) known to authorize. |
+| `CCBKnownASNs` | | Origin ASN keys with a known block; 0 without a prefix-to-AS table. |
+| `CCBUnknownPending` | | Connections and carrier pipes in their handshake from blocks not known, all classes together. |
+| `CCBUnknownPendingBytes` | | Bytes held before authorization for sources in blocks not known. |
+| `CCBUnknownCarrierPipes` | | Carrier pipes not yet authorized from blocks not known. |
+| `CCBUnknownHTTPSSessions` | | HTTPS carrier sessions from blocks not known. |
+| `CCBUnknownShareRefusals` | counter | Refusals because the blocks not known held their share of a resource under pressure. Also counted in `CCBLimitRefusals`. |
+| `CCBASNBudgetRefusals` | counter | Refusals at a per-ASN budget. Also counted in `CCBLimitRefusals`. |
+| `CCBASNBudgetShrinks` | counter | Per-ASN budgets halved by a lockout. |
+| `CCBASNBudgetsShrunk` | | Per-ASN budgets halved now. |
+| `CCBHTTPSAllowanceRefusals` | counter | HTTPS carrier sessions refused over their source's allowance. Also counted in `CCBLimitRefusals`. |
+| `CCBHTTPSAllowanceResets` | counter | HTTPS allowances started again because a session was closed before it was authorized. |
+| `CCBHTTPSAllowancesRaised` | | Sources whose HTTPS allowance is above where it starts. |
+| `CCBHTTPSAuthorizedBytes` | | What authorized HTTPS carrier sessions hold in their buffers, against `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES`. Published once an HTTPS carrier is served. |
+| `CCBHTTPSAuthorizedWindow` | | The window authorized HTTPS carrier sessions are given now, in bytes. |
+
 ### Inside broker
 
 Published only by a broker with an upstream. No address in the ad carries
