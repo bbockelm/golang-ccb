@@ -369,13 +369,15 @@ whose codec lives in `transport/frame`, plus two frame types:
 |---|---|---|
 | `POLL` | hold time (ms), the client's received offset and receive limit, the `HEARTBEAT` interval it wants (ms); flag: buffered mode | asks for downstream data |
 | `KEY` | the session's key | leads the body of every request after the `SYN` |
-| `SYN` | version, window, the broker's largest request body, the session ID and key | opens a session |
+| `SYN` | version, window, the broker's largest request body, the session ID (with its expiry) and key | opens a session |
 | `ACK` | the sender's received offset and receive limit | flow control and retransmit |
 
 `DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
-Control data is in frames, not query strings. The session ID is 128 random bits
-in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Each
-session also has a key, 256 random bits from the `SYN`'s answer, sent with every
+Control data is in frames, not query strings. The session ID is in the path,
+`/ccb/tunnel/<id>`, which is what a load balancer can route on: 128 random bits,
+then the ID's expiry, the latest its first request may arrive. Each session also
+has a key, 256 bits from the `SYN`'s answer that the broker derives from the ID
+with a secret of its own, sent with every
 later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
 body (for a proxy that passes only the headers it knows); a request with neither
 is answered `404`, as for a session that does not exist. Without the key in the
@@ -448,17 +450,20 @@ that stops reading does not hold its session. A quiet tunnel costs one request
 per H, plus one sender request per yamux keepalive.
 
 **Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
-session ID stands for it. A session reaches `Accept` with its first request after
-the `SYN`. One never used (its `SYN` answer lost) is reclaimed after 10 s.
-Sessions opened with a verified token are bounded only by
-`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have a limit of their
-own while not yet in use, a quarter of `CCB_CARRIER_MAX_SESSIONS` (at least 64),
-each still holding a shared slot. There is no built-in limit per address, since
-behind a site proxy or an ingress every node arrives from one;
-`CCB_CARRIER_MAX_PER_SOURCE`, when set, counts sessions not yet in use like any
-other. A `SYN` past a limit is answered `503` with `Retry-After`, and the client
-retries it after that long, with jitter, for up to 10 s before the dial fails, so
-a burst of nodes redialling after a broker restart gets in within seconds. A
+session ID stands for it.
+
+The broker keeps no state for a session until its first request. The `SYN` is
+answered with an ID and key and nothing more; a `SYN` that is never followed
+costs nothing after its answer. The first request presenting a valid ID and key
+before the ID's expiry (60 s) takes a slot -- `CCB_CARRIER_MAX_SESSIONS`, and
+`CCB_CARRIER_MAX_PER_SOURCE` when set -- makes the session and hands it to
+`Accept`. An ID starts one session: once used it is remembered until its expiry.
+A first request that finds no slot free is answered `503` with `Retry-After`;
+nothing has been made, so the client simply retries it. A `SYN` that finds the
+broker full is answered the same way, and the client retries the `SYN` after
+that long, with jitter, for up to 10 s before the dial fails. A broker that
+restarts no longer recognises the IDs it handed out: their requests are answered
+`404`, and the client dials again. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
 capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
