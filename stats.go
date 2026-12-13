@@ -1,7 +1,6 @@
 package ccbserver
 
 import (
-	"context"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -421,7 +420,8 @@ func (b *brokerStats) snapshot() statsSnapshot {
 }
 
 // addUpstream starts tracking an upstream registration to addr and returns
-// its index for observeUpstream.
+// its index for observeUpstream, which the upstream's watcher calls as it
+// samples the registration.
 func (b *brokerStats) addUpstream(addr string) int {
 	if b == nil {
 		return -1
@@ -459,26 +459,6 @@ func (b *brokerStats) observeUpstream(i int, contact string) {
 	case contact != "":
 	case u.state == UpstreamConnected:
 		u.state, u.since, u.contact = UpstreamDisconnected, time.Time{}, ""
-	}
-}
-
-// upstreamWatchInterval is how often an inside broker looks at its upstream
-// registrations for the statistics.
-const upstreamWatchInterval = time.Second
-
-// watchUpstream records upstream i's registration state, read from contact
-// (the contact it was assigned, "" while it is not registered), until ctx
-// ends.
-func (s *Server) watchUpstream(ctx context.Context, i int, contact func() string) {
-	t := time.NewTicker(upstreamWatchInterval)
-	defer t.Stop()
-	for {
-		s.stats.observeUpstream(i, contact())
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
 	}
 }
 
