@@ -780,17 +780,19 @@ until the broker is authorized, with a 1 MiB window, §8). Redirects are
 not followed: if your broker's URL moved, update the next hop. While jobs run the node holds two
 connections to the proxy rather than one (one, if the path speaks HTTP/2).
 
-**How many.** Each address may hold `CCB_LIMIT_HTTPS_SESSIONS` (64) HTTPS
-sessions at once. An address in a block the broker has not yet seen
-authorize starts at 4 and doubles with each session authorized: a site's
-first few nodes get in at once, and the rest as those authorize. A site
-that runs more nodes than that over HTTPS behind one proxy address needs a
-class of its own with a higher cap:
+**How many.** An address in a block the broker has not yet seen authorize
+starts at 4 HTTPS sessions, and its allowance doubles with each session
+authorized, up to `CCB_LIMIT_HTTPS_SESSIONS` (64). Once the first glidein's
+broker registers, the block is known, and its address may hold as many as
+`CCB_CARRIER_HTTPS_MAX_SESSIONS` (512) allows until that is three quarters
+full; then each known address may hold a fair share of it, and at least 64.
+A site that needs more than that over HTTPS behind one proxy address,
+while others use the HTTPS carrier too, needs a class with a higher cap:
 
 ```condor
 CCB_LIMIT_CLASSES = HTTPS_SITE
 CCB_LIMIT_HTTPS_SITE_NETWORKS = 198.51.100.7
-CCB_LIMIT_HTTPS_SITE_HTTPS_SESSIONS = 512
+CCB_LIMIT_HTTPS_SITE_HTTPS_SESSIONS = 256
 ```
 
 See [RATE_LIMITS.md](RATE_LIMITS.md#https-carrier-sessions-per-source).
@@ -995,9 +997,9 @@ holds one tunnel.
   the HTTPS share: an HTTPS session costs the broker more than a WebSocket one
   -- an HTTP request for every exchange, usually two TCP connections, and an
   entry in the set of session IDs the broker remembers -- so raise it only for
-  a site whose proxy will not carry WebSocket upgrades. One address may hold
-  `CCB_LIMIT_HTTPS_SESSIONS` (64) of them; give such a site's proxy address a
-  class with a higher cap (§4.7). Authorized HTTPS sessions together hold up
+  a site whose proxy will not carry WebSocket upgrades. A known address may
+  use the HTTPS limit freely until it is three quarters full, and then a
+  fair share of it, at least `CCB_LIMIT_HTTPS_SESSIONS` (64) (§4.7). Authorized HTTPS sessions together hold up
   to `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES` (1 GiB) in buffers before their
   windows shrink: 512 sessions with full 8 MiB windows both ways would hold 8
   GiB. A WebSocket tunnel's buffers are yamux's, a few hundred KiB at most.
@@ -1178,7 +1180,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (32768) |
 | `CCB_CARRIER_HTTPS_MAX_SESSIONS` | concurrent tunnels over HTTPS requests, within `CCB_CARRIER_MAX_SESSIONS` (512) |
-| `CCB_LIMIT_HTTPS_SESSIONS` | concurrent tunnels over HTTPS requests from one address (64; 4 at first from a block not yet seen to authorize); per class as `CCB_LIMIT_<CLASS>_HTTPS_SESSIONS` |
+| `CCB_LIMIT_HTTPS_SESSIONS` | concurrent tunnels over HTTPS requests from one address not yet seen to authorize (4 at first, up to 64), and the least a known one may hold once `CCB_CARRIER_HTTPS_MAX_SESSIONS` is three quarters full; per class as `CCB_LIMIT_<CLASS>_HTTPS_SESSIONS` |
 | `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES` | buffers authorized HTTPS tunnels may hold together before their windows shrink (1G; `0` turns this off) |
 | `CCB_TRUST_FILE` | where the address blocks seen to authorize are kept across restarts (`$(SPOOL)/htc-ccb-trust.json`; name it in `VALID_SPOOL_FILES`) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED` | without a token, concurrent tunnels whose brokers are not yet authorized (1024) |

@@ -170,6 +170,19 @@ func vouches(e audit.Event) bool {
 	return false
 }
 
+// teaches reports whether e, a command that vouches, also makes its source's
+// block known (trust.go): it was authorized at DAEMON or an ADVERTISE_*
+// level, as a registration, a proxy connect or a daemon's update is. A
+// command at WRITE alone vouches but does not teach.
+func teaches(e audit.Event) bool {
+	for _, l := range e.Levels {
+		if u := strings.ToUpper(l); u == "DAEMON" || strings.HasPrefix(u, "ADVERTISE_") {
+			return true
+		}
+	}
+	return false
+}
+
 // realIdentity reports whether user, authenticated by method, names someone:
 // not anonymous, not unmapped, not merely claimed.
 func realIdentity(user, method string) bool {
@@ -212,7 +225,9 @@ func (r *reputation) observeConn(l *limiter, conn net.Conn, e audit.Event) {
 	if vouches(e) {
 		ep := l.eventEndpoint(conn, e)
 		r.vouch(ep)
-		l.noteTrusted(ep, trustCauseCommand)
+		if teaches(e) {
+			l.noteTrusted(ep, trustCauseCommand)
+		}
 		return
 	}
 	p, ok := penaltyFor(e)

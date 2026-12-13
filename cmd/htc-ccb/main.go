@@ -559,7 +559,13 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	defer adv.stop()
 
 	awaitCarrierReady(ctx, d, srv)
-	return d.ServeListeners(ctx, serve, lns...)
+	err := d.ServeListeners(ctx, serve, lns...)
+	// Let the broker save what it learned before the process exits.
+	cancel()
+	if !srv.WaitBackground(10 * time.Second) {
+		d.Logger().Warn(logging.DestinationGeneral, "the broker's background work did not finish within 10 s of shutdown; the known address blocks may not have been saved")
+	}
+	return err
 }
 
 // awaitCarrierReady waits for the tunnel before the daemon reports itself

@@ -32,11 +32,15 @@ import (
 // A known block is demoted when its sources pile up lockouts while producing
 // few successes: within trustDemoteWindow, at least trustDemoteSources
 // distinct sources in it were locked out and it had more lockouts than
-// successful authorizations. A demoted block is not learned again until
-// trustCooldown has passed since its last lockout.
+// successful authorizations. A demoted block is not learned again for
+// trustCooldown, extended by each later lockout while that still holds, or
+// until its successes in the window outnumber its lockouts there.
 //
 // Only blocks that have authorized are remembered, so a flood of new
-// addresses adds nothing here. Known blocks are saved to a small file so they
+// addresses adds nothing here. The table is bounded: when it is full the
+// block whose last success is oldest makes room, and an IPv6 /32 holds at
+// most maxTrustBlocksPer32 blocks, its own oldest making room, so one
+// allocation cannot fill the table or pin it. Known blocks are saved to a small file so they
 // survive a restart (see trustStore.save).
 //
 // Under pressure on a resource shared before authorization, the sources in
@@ -59,9 +63,12 @@ const (
 	// not learned again.
 	trustCooldown = 24 * time.Hour
 
-	// maxTrustBlocks bounds the blocks remembered. A block beyond it is not
-	// learned; it is counted in the log.
-	maxTrustBlocks = 65536
+	// maxTrustBlocks bounds the blocks remembered; maxTrustBlocksPer32 the
+	// IPv6 /48s remembered in one /32. Past either, the block whose last
+	// success is oldest (in the table, or in the /32) is dropped to make
+	// room; drops are counted in the log.
+	maxTrustBlocks      = 65536
+	maxTrustBlocksPer32 = 256
 	// maxLockoutNotes bounds the lockouts remembered per block, for
 	// demotion; past it the oldest are dropped.
 	maxLockoutNotes = 64
@@ -163,6 +170,20 @@ func (st *blockState) pruneLockouts(now time.Time) {
 	}
 }
 
+// demotable reports whether the block's last trustDemoteWindow demotes it:
+// at least trustDemoteSources distinct sources locked out, and more
+// lockouts than successes. It returns the counts for the record.
+func (st *blockState) demotable(now time.Time) (lockouts, sources, succ int, ok bool) {
+	st.pruneLockouts(now)
+	distinct := map[string]bool{}
+	for _, n := range st.lockouts {
+		distinct[n.source] = true
+	}
+	succ = st.successes(now)
+	lockouts, sources = len(st.lockouts), len(distinct)
+	return lockouts, sources, succ, sources >= trustDemoteSources && lockouts > succ
+}
+
 // trustStore is the broker's knowledge of which blocks its pool uses.
 type trustStore struct {
 	now func() time.Time
@@ -172,8 +193,10 @@ type trustStore struct {
 	// every admission.
 	knownCount atomic.Int64
 
-	mu       sync.RWMutex
-	blocks   map[netip.Prefix]*blockState
+	mu     sync.RWMutex
+	blocks map[netip.Prefix]*blockState
+	// per32 counts the IPv6 blocks remembered in each /32.
+	per32    map[netip.Prefix]int
 	table    *ASNTable
 	knownASN map[string]int // known blocks per origin key
 	journal  audit.AppRecorder
@@ -185,12 +208,13 @@ type trustStore struct {
 	dirty     bool // learned, demoted or forgotten since the last save
 	touched   bool // a success's time changed since the last save
 	savedAt   time.Time
-	unlearned int // blocks not learned for want of room, since the last sweep
+	evicted   int // blocks dropped for room, since the last sweep
 	saveErrAt time.Time
 }
 
 func newTrustStore(log *slog.Logger) *trustStore {
-	return &trustStore{now: time.Now, log: log, blocks: map[netip.Prefix]*blockState{}, knownASN: map[string]int{}}
+	return &trustStore{now: time.Now, log: log, blocks: map[netip.Prefix]*blockState{},
+		per32: map[netip.Prefix]int{}, knownASN: map[string]int{}}
 }
 
 // anyKnown reports whether any block is known: until one is, every source is
@@ -207,16 +231,6 @@ func (t *trustStore) known(a netip.Addr) bool {
 	defer t.mu.RUnlock()
 	st := t.blocks[b]
 	return st != nil && st.known
-}
-
-// asnKnown reports whether the origin key k has a known block.
-func (t *trustStore) asnKnown(k string) bool {
-	if t == nil || k == "" {
-		return false
-	}
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.knownASN[k] > 0
 }
 
 // setTable sets the prefix-to-AS table known blocks' origins are looked up
@@ -267,26 +281,96 @@ func (t *trustStore) success(a netip.Addr) (learned bool) {
 	defer t.mu.Unlock()
 	st := t.blocks[b]
 	if st == nil {
-		if len(t.blocks) >= maxTrustBlocks {
-			t.unlearned++
-			return false
-		}
 		st = &blockState{}
-		t.blocks[b] = st
+		t.addBlockLocked(b, st)
 	}
 	if st.lastSuccess.IsZero() || now.Sub(st.lastSuccess) >= time.Minute {
 		t.touched = true
 	}
 	st.lastSuccess = now
 	st.addSuccess(now)
-	if st.known || now.Before(st.cooledUntil) {
+	if st.known {
 		return false
+	}
+	if now.Before(st.cooledUntil) {
+		// Demoted: learned again early only once its successes in the
+		// window outnumber its lockouts there.
+		st.pruneLockouts(now)
+		if st.successes(now) <= len(st.lockouts) {
+			return false
+		}
 	}
 	st.known, st.since, st.cooledUntil, st.lockouts = true, now, time.Time{}, nil
 	t.knownCount.Add(1)
 	t.addASNLocked(b, 1)
 	t.dirty = true
 	return true
+}
+
+// addBlockLocked remembers st for b, first dropping the block whose last
+// success is oldest if the table, or b's IPv6 /32, is full. The caller
+// holds t.mu.
+func (t *trustStore) addBlockLocked(b netip.Prefix, st *blockState) {
+	if p32, ok := v6slash32(b); ok && t.per32[p32] >= maxTrustBlocksPer32 {
+		t.evictOldestLocked(func(o netip.Prefix) bool { q, ok := v6slash32(o); return ok && q == p32 })
+	}
+	if len(t.blocks) >= maxTrustBlocks {
+		t.evictOldestLocked(func(netip.Prefix) bool { return true })
+	}
+	t.blocks[b] = st
+	if p32, ok := v6slash32(b); ok {
+		t.per32[p32]++
+	}
+	if st.known {
+		t.knownCount.Add(1)
+		t.addASNLocked(b, 1)
+	}
+}
+
+// removeBlockLocked forgets b. The caller holds t.mu.
+func (t *trustStore) removeBlockLocked(b netip.Prefix) {
+	st := t.blocks[b]
+	if st == nil {
+		return
+	}
+	delete(t.blocks, b)
+	if p32, ok := v6slash32(b); ok {
+		if n := t.per32[p32] - 1; n > 0 {
+			t.per32[p32] = n
+		} else {
+			delete(t.per32, p32)
+		}
+	}
+	if st.known {
+		t.knownCount.Add(-1)
+		t.addASNLocked(b, -1)
+	}
+	t.dirty = true
+}
+
+// evictOldestLocked drops, of the blocks in, the one whose last success is
+// oldest. The caller holds t.mu.
+func (t *trustStore) evictOldestLocked(in func(netip.Prefix) bool) {
+	var victim netip.Prefix
+	var oldest time.Time
+	found := false
+	for b, st := range t.blocks {
+		if in(b) && (!found || st.lastSuccess.Before(oldest)) {
+			victim, oldest, found = b, st.lastSuccess, true
+		}
+	}
+	if found {
+		t.removeBlockLocked(victim)
+		t.evicted++
+	}
+}
+
+// v6slash32 is the IPv6 /32 an IPv6 block is in.
+func v6slash32(b netip.Prefix) (netip.Prefix, bool) {
+	if !b.Addr().Is6() {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(b.Addr(), 32).Masked(), true
 }
 
 // knownEffect is the log line and record for a block a made known.
@@ -348,19 +432,17 @@ func (t *trustStore) lockout(a netip.Addr, source string) func() {
 		st.lockouts = append(st.lockouts[:0:0], st.lockouts[1:]...)
 	}
 	st.lockouts = append(st.lockouts, lockoutNote{at: now, source: source})
+	nLock, nSrc, succ, demote := st.demotable(now)
 	if !st.known {
-		if c := now.Add(trustCooldown); c.After(st.cooledUntil) && !st.cooledUntil.IsZero() {
+		// Demoted already: the cool-down runs on only while the block
+		// still would be.
+		if c := now.Add(trustCooldown); demote && c.After(st.cooledUntil) {
 			st.cooledUntil = c
 			t.dirty = true
 		}
 		return nil
 	}
-	sources := map[string]bool{}
-	for _, n := range st.lockouts {
-		sources[n.source] = true
-	}
-	succ := st.successes(now)
-	if len(sources) < trustDemoteSources || len(st.lockouts) <= succ {
+	if !demote {
 		return nil
 	}
 	st.known = false
@@ -368,7 +450,6 @@ func (t *trustStore) lockout(a netip.Addr, source string) func() {
 	t.knownCount.Add(-1)
 	t.addASNLocked(b, -1)
 	t.dirty = true
-	nLock, nSrc := len(st.lockouts), len(sources)
 	j, log, describe := t.journal, t.log, t.describe
 	until := st.cooledUntil
 	return func() {
@@ -419,17 +500,13 @@ func (t *trustStore) sweep() effects {
 		switch {
 		case st.known && now.Sub(st.lastSuccess) > trustForgetAfter:
 			forgotten = append(forgotten, gone{b, st.since, st.lastSuccess})
-			delete(t.blocks, b)
-			t.knownCount.Add(-1)
-			t.addASNLocked(b, -1)
-			t.dirty = true
+			t.removeBlockLocked(b)
 		case !st.known && !now.Before(st.cooledUntil):
-			delete(t.blocks, b)
-			t.dirty = true
+			t.removeBlockLocked(b)
 		}
 	}
-	unlearned := t.unlearned
-	t.unlearned = 0
+	evicted := t.evicted
+	t.evicted = 0
 	j, log, describe := t.journal, t.log, t.describe
 	t.mu.Unlock()
 
@@ -459,10 +536,10 @@ func (t *trustStore) sweep() effects {
 			j.RecordApp(context.Background(), e)
 		})
 	}
-	if unlearned > 0 && log != nil {
+	if evicted > 0 && log != nil {
 		fx = append(fx, func() {
-			log.Warn("address blocks not learned: the table of known blocks is full",
-				"authorizations", unlearned, "limit", maxTrustBlocks)
+			log.Warn("address blocks dropped to make room: the table of known blocks, or an IPv6 /32's share of it, is full",
+				"dropped", evicted, "limit", maxTrustBlocks, "per_ipv6_32", maxTrustBlocksPer32)
 		})
 	}
 	t.saveIfDue(now, false)
@@ -504,7 +581,6 @@ func (t *trustStore) knownASNs() []string {
 
 type trustFile struct {
 	Version int              `json:"version"`
-	Saved   int64            `json:"saved"`
 	Blocks  []trustFileBlock `json:"blocks"`
 }
 
@@ -518,14 +594,22 @@ type trustFileBlock struct {
 
 // load reads the blocks saved at path, if it exists, and saves to it from
 // then on. A block that has since gone quiet for trustForgetAfter is not
-// restored. A file that does not parse is reported, and the broker starts
-// with no known blocks and replaces it at the next save.
+// restored. Times in the file's future -- saved while the clock was wrong,
+// say -- are taken as now (a cool-down as trustCooldown from now). A file
+// that does not parse is reported, and the broker starts with no known
+// blocks and replaces it at the next save. Temporary files a save left
+// behind are removed.
 func (t *trustStore) load(path string) (int, error) {
 	t.mu.Lock()
 	t.path = path
 	t.mu.Unlock()
 	if path == "" {
 		return 0, nil
+	}
+	if left, err := filepath.Glob(path + ".tmp*"); err == nil {
+		for _, f := range left {
+			_ = os.Remove(f)
+		}
 	}
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -552,18 +636,17 @@ func (t *trustStore) load(path string) (int, error) {
 	now := t.now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	n := 0
 	for _, fb := range tf.Blocks {
 		b, err := netip.ParsePrefix(fb.Block)
-		if err != nil || b != b.Masked() || b != blockOf(b.Addr()) || len(t.blocks) >= maxTrustBlocks {
+		if err != nil || b != b.Masked() || b != blockOf(b.Addr()) {
 			continue
 		}
-		st := &blockState{known: fb.Known, lastSuccess: time.Unix(fb.LastSuccess, 0)}
+		st := &blockState{known: fb.Known, lastSuccess: notAfter(time.Unix(fb.LastSuccess, 0), now)}
 		if fb.KnownSince != 0 {
-			st.since = time.Unix(fb.KnownSince, 0)
+			st.since = notAfter(time.Unix(fb.KnownSince, 0), now)
 		}
 		if fb.CooledUntil != 0 {
-			st.cooledUntil = time.Unix(fb.CooledUntil, 0)
+			st.cooledUntil = notAfter(time.Unix(fb.CooledUntil, 0), now.Add(trustCooldown))
 		}
 		if st.known && now.Sub(st.lastSuccess) > trustForgetAfter {
 			continue
@@ -571,18 +654,22 @@ func (t *trustStore) load(path string) (int, error) {
 		if !st.known && !now.Before(st.cooledUntil) {
 			continue
 		}
-		if old := t.blocks[b]; old != nil && old.known {
+		if t.blocks[b] != nil {
 			continue
 		}
-		t.blocks[b] = st
-		if st.known {
-			t.knownCount.Add(1)
-			t.addASNLocked(b, 1)
-			n++
-		}
+		t.addBlockLocked(b, st)
 	}
+	t.evicted = 0
 	t.savedAt = now
-	return n, nil
+	return int(t.knownCount.Load()), nil
+}
+
+// notAfter is t, or limit if t is later.
+func notAfter(t, limit time.Time) time.Time {
+	if t.After(limit) {
+		return limit
+	}
+	return t
 }
 
 // saveIfDue writes the file when a block was learned, demoted or forgotten
@@ -595,7 +682,7 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 		t.mu.Unlock()
 		return
 	}
-	tf := trustFile{Version: trustFileVersion, Saved: now.Unix(), Blocks: make([]trustFileBlock, 0, len(t.blocks))}
+	tf := trustFile{Version: trustFileVersion, Blocks: make([]trustFileBlock, 0, len(t.blocks))}
 	for b, st := range t.blocks {
 		fb := trustFileBlock{Block: b.String(), Known: st.known, LastSuccess: st.lastSuccess.Unix()}
 		if !st.since.IsZero() {

@@ -66,6 +66,9 @@ type pipe struct {
 	// authorized session, which shrinks as authorized sessions together
 	// hold more (Server.authorizedWindow). It is called with mu held.
 	windowCap func() uint64
+	// budgetDone is set once the session has ended (dropBudget): nothing
+	// is counted for the pipe after that, even if it is authorized later.
+	budgetDone bool
 	// advertised is the highest receive limit this side has announced; the
 	// limit never goes below it, so a window that shrinks never takes back
 	// room the peer was given.
@@ -81,10 +84,14 @@ func (p *pipe) windowLocked() uint64 {
 }
 
 // useBudget moves what the pipe holds to b, and bounds its window by
-// windowCap from now on.
+// windowCap from now on. After dropBudget it does nothing: a session
+// authorized after it ended must not count again.
 func (p *pipe) useBudget(b wscarrier.Budget, windowCap func() uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.budgetDone {
+		return
+	}
 	n := len(p.sbuf) + len(p.rbuf)
 	p.unhold(n)
 	p.budget = b
@@ -100,6 +107,7 @@ func (p *pipe) dropBudget() {
 	defer p.mu.Unlock()
 	p.unhold(len(p.sbuf) + len(p.rbuf))
 	p.budget = nil
+	p.budgetDone = true
 }
 
 // hold reserves n bytes from the budget. The caller holds p.mu.

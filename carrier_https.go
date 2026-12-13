@@ -8,17 +8,23 @@ import (
 // HTTPS carrier allowances.
 //
 // An HTTPS carrier session costs the broker more than a WebSocket pipe, so
-// each source may hold only so many at once: its class's
-// ClassLimits.HTTPSSessions. A source in a block not known to authorize
-// (trust.go) starts lower, at httpsStartAllowance, and earns the rest: its
-// allowance doubles each time one of its HTTPS sessions is authorized, up to
-// the class's cap; halves for each hour without such an authorization, down
-// to the start; and goes back to the start when one of its sessions is
+// a source not known to authorize (trust.go) may hold only so many at once.
+// It starts at httpsStartAllowance, and earns more: its allowance doubles
+// each time one of its HTTPS sessions is authorized as a real identity, up
+// to its class's ClassLimits.HTTPSSessions; halves for each hour without
+// such an authorization, down to the start; and, when one of its sessions is
 // closed for not being authorized in time (the probation or the first-bytes
-// deadline). A source in a known block may hold the class's cap from the
-// start.
+// deadline), goes back to the start more than the sessions it holds
+// authorized, so one expiry does not shut out a source that is mostly
+// working.
 //
-// A session over the allowance is refused 503 with a Retry-After from the
+// A source in a known block is held to nothing of its own until the HTTPS
+// session limit is three quarters full: a site behind one TLS-intercepting
+// proxy may use capacity nobody else needs. Past that it may hold a fair
+// share of the limit among the known sources holding sessions, and never
+// less than its class's cap.
+//
+// A session over an allowance is refused 503 with a Retry-After from the
 // source's own schedule. It is a refusal for capacity and is never scored.
 
 // httpsStartAllowance is the HTTPS sessions a source in a block not known may
@@ -29,11 +35,18 @@ const httpsStartAllowance = 4
 // allowance.
 const httpsAllowanceDecay = time.Hour
 
+// knownRefusalLogEvery bounds the warning that a known source was refused
+// an HTTPS session.
+const knownRefusalLogEvery = time.Minute
+
 // httpsAllowance is one source's HTTPS sessions and allowance.
 type httpsAllowance struct {
-	held  int
-	limit int       // the allowance, at least the start once set
-	since time.Time // the last authorization, or the last halving since
+	held int
+	// heldKnown counts the sessions admitted while the source was known,
+	// and authHeld those authorized as a real identity.
+	heldKnown, authHeld int
+	limit               int       // the allowance, at least the start once set
+	since               time.Time // the last authorization, or the last halving since
 }
 
 // current is the allowance at now, halved for each httpsAllowanceDecay since
@@ -61,31 +74,23 @@ func (a *pipeAdmitter) holdHTTPSLocked(c *compiledClass, key srcKey, unknown, ac
 	now := a.clock()
 	a.sweepHTTPSLocked(now)
 	h := a.https[key]
-	if c.lim.HTTPSSessions > 0 {
-		classCap := c.lim.HTTPSSessions
-		allow := classCap
-		if unknown {
-			start := startAllowance(classCap)
-			allow = start
-			if h != nil {
-				allow = min(h.current(now, start), classCap)
-			}
+	held := 0
+	if h != nil {
+		held = h.held
+	}
+	if allow, limited := a.httpsAllowanceLocked(c, h, unknown, now); limited && held >= allow {
+		a.lim.refusals.stats.inc(statHTTPSAllowanceRefusals)
+		if !unknown {
+			a.warnKnownRefusalLocked(key, held, allow, now)
 		}
-		held := 0
-		if h != nil {
-			held = h.held
-		}
-		if held >= allow {
-			a.lim.refusals.stats.inc(statHTTPSAllowanceRefusals)
-			return &LimitError{
-				What:   "HTTPS carrier sessions",
-				Scope:  scopeSource.String(),
-				Class:  key.class,
-				Source: key.source,
-				Limit:  fmt.Sprintf("%d at once, an allowance of up to %d", allow, classCap),
-				Wait:   a.httpsScheds.Refuse(key.class+"\x00"+key.source, allow),
-				tier:   tierName(unknown),
-			}
+		return &LimitError{
+			What:   "HTTPS carrier sessions",
+			Scope:  scopeSource.String(),
+			Class:  key.class,
+			Source: key.source,
+			Limit:  fmt.Sprintf("%d at once, an allowance of up to %d", allow, max(allow, c.lim.HTTPSSessions)),
+			Wait:   a.httpsScheds.Refuse(key.class+"\x00"+key.source, allow),
+			tier:   tierName(unknown),
 		}
 	}
 	if active && unknown && a.maxHTTPS > 0 && overPressure(int64(a.httpsTotal+1), int64(a.maxHTTPS)) {
@@ -106,19 +111,74 @@ func (a *pipeAdmitter) holdHTTPSLocked(c *compiledClass, key srcKey, unknown, ac
 	a.httpsTotal++
 	if unknown {
 		a.httpsUnknown++
+	} else {
+		if h.heldKnown == 0 {
+			a.httpsKnownHolders++
+		}
+		h.heldKnown++
 	}
 	return nil
 }
 
-// releaseHTTPS gives back an HTTPS session's place, held for d (0 for one
-// refused before it was used).
-func (a *pipeAdmitter) releaseHTTPS(key srcKey, unknown bool, d time.Duration) {
-	a.mu.Lock()
-	if h := a.https[key]; h != nil && h.held > 0 {
-		h.held--
+// httpsAllowanceLocked is how many HTTPS sessions the source with allowance
+// h (nil for none yet) may hold, and whether it is held to any. The caller
+// holds a.mu.
+func (a *pipeAdmitter) httpsAllowanceLocked(c *compiledClass, h *httpsAllowance, unknown bool, now time.Time) (int, bool) {
+	classCap := c.lim.HTTPSSessions
+	if classCap <= 0 {
+		return 0, false
 	}
-	a.httpsTotal--
 	if unknown {
+		start := startAllowance(classCap)
+		if h == nil {
+			return start, true
+		}
+		return min(h.current(now, start), classCap), true
+	}
+	if a.maxHTTPS <= 0 || !overPressure(int64(a.httpsTotal+1), int64(a.maxHTTPS)) {
+		return 0, false
+	}
+	holders := a.httpsKnownHolders
+	if h == nil || h.heldKnown == 0 {
+		holders++ // the source itself, about to hold one
+	}
+	return max(classCap, a.maxHTTPS/max(holders, 1)), true
+}
+
+// warnKnownRefusalLocked logs, at most every knownRefusalLogEvery, that a
+// source in a known block was refused an HTTPS session. The caller holds
+// a.mu.
+func (a *pipeAdmitter) warnKnownRefusalLocked(key srcKey, held, allow int, now time.Time) {
+	if a.lim.log == nil || (!a.knownWarned.IsZero() && now.Sub(a.knownWarned) < knownRefusalLogEvery) {
+		return
+	}
+	a.knownWarned = now
+	a.lim.log.Warn("HTTPS carrier session refused to a source in a known block: the HTTPS session limit is three quarters full and the source holds its fair share",
+		"source", key.source, "class", key.class, "held", held, "share", allow,
+		"limit_knob", "CCB_CARRIER_HTTPS_MAX_SESSIONS")
+}
+
+// releaseHTTPS gives back the place of t, an HTTPS session, held for d (0
+// for one refused before it was used).
+func (a *pipeAdmitter) releaseHTTPS(t *pipeTicket, d time.Duration) {
+	key := t.unauthKey
+	a.mu.Lock()
+	if h := a.https[key]; h != nil {
+		if h.held > 0 {
+			h.held--
+		}
+		if !t.unknown && h.heldKnown > 0 {
+			if h.heldKnown--; h.heldKnown == 0 {
+				a.httpsKnownHolders--
+			}
+		}
+		if t.httpsAuthed && h.authHeld > 0 {
+			h.authHeld--
+		}
+	}
+	t.httpsReleased = true
+	a.httpsTotal--
+	if t.unknown {
 		a.httpsUnknown--
 	}
 	a.mu.Unlock()
@@ -129,17 +189,20 @@ func (a *pipeAdmitter) releaseHTTPS(key srcKey, unknown bool, d time.Duration) {
 }
 
 // authorizedHTTPS doubles the allowance of the source of t, an HTTPS session
-// just authorized, up to its class's cap.
+// just authorized as a real identity, up to its class's cap, and counts the
+// session among those the source holds authorized.
 func (a *pipeAdmitter) authorizedHTTPS(t *pipeTicket) {
 	classCap := a.lim.policy().classify(t.ep.addr).lim.HTTPSSessions
-	if classCap <= 0 {
-		return
-	}
 	now := a.clock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	h := a.https[t.unauthKey]
-	if h == nil {
+	if h == nil || t.httpsReleased {
+		return // the session has already ended
+	}
+	t.httpsAuthed = true
+	h.authHeld++
+	if classCap <= 0 {
 		return
 	}
 	start := startAllowance(classCap)
@@ -148,7 +211,8 @@ func (a *pipeAdmitter) authorizedHTTPS(t *pipeTicket) {
 }
 
 // failedHTTPS starts the allowance of the source of t again, if t is an HTTPS
-// session that was closed for not being authorized in time.
+// session closed for not being authorized in time: at the start, more than
+// the sessions the source holds authorized.
 func (a *pipeAdmitter) failedHTTPS(t *pipeTicket) {
 	t.mu.Lock()
 	https := t.https
@@ -160,7 +224,7 @@ func (a *pipeAdmitter) failedHTTPS(t *pipeTicket) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if h := a.https[t.unauthKey]; h != nil {
-		h.limit, h.since = 0, now
+		h.limit, h.since = h.authHeld+httpsStartAllowance, now
 	}
 	a.lim.refusals.stats.inc(statHTTPSAllowanceResets)
 }

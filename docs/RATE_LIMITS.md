@@ -75,7 +75,7 @@ replaced. 0 means no limit, for rates and caps alike.
 | Control messages from one daemon | 50/s, burst 500 | Heartbeats come every 20 minutes and results one per request, so only a broken daemon reaches it. |
 | Relayed connections, broker-wide | descriptor limit ÷ 4 | A relay holds two descriptors. This leaves half the descriptors for registrations and new connections, so a relay flood cannot stop the broker accepting. |
 | Queue wait | 5 s | Smooths a burst into the configured rate instead of refusing most of it. |
-| HTTPS carrier sessions per source | 64; 4 at first for a block not known | An HTTPS session costs more than a WebSocket one, and is the fallback for the few nodes that cannot upgrade. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
+| HTTPS carrier sessions per source | For a block not known, 4 at first and at most 64; for a known one, a fair share once the HTTPS limit is three quarters full | An HTTPS session costs more than a WebSocket one, and is the fallback for the few nodes that cannot upgrade. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | Share of blocks not known, past three quarters of a shared limit | 15% | Leaves the pool's own blocks most of a limit a flood fills. See [Automatic admission priorities](#automatic-admission-priorities). |
 | Per-ASN budget | 25% of the class's pending and byte caps | Bounds how much of a class's allowance one network takes, however many addresses it uses. See [Per-ASN budgets](#per-asn-budgets). |
 | Everything else | unlimited | Class-wide and broker-wide rates, registration and relay caps, and bandwidth all depend on your pool. Thousands of daemons behind one NAT, or a private schedd whose every shadow is relayed, are both legitimate. |
@@ -748,24 +748,29 @@ class and its limits; the priorities act within them.
 
 A block is an IPv4 /24 or an IPv6 /48, whatever `CCB_LIMIT_SOURCE_PREFIX_V4`
 and `_V6` are set to. A block becomes **known** when a connection or carrier
-pipe from it is authorized as a real identity, by the rule that
-[vouches](#vouching) for a source: a command at a level above `READ`, a CCB
-registration, or a carrier pipe authorized by a verified token or by such a
+pipe from it is authorized as a real identity at `DAEMON` or an
+`ADVERTISE_*` level: a CCB registration, a `CCB_PROXY_CONNECT`, a daemon's
+update, or a carrier pipe authorized by a verified token or by such a
 command. Anonymous, unmapped and `CLAIMTOBE` identities never make a block
-known.
+known, and neither does a command at `WRITE` alone, though it
+[vouches](#vouching) for its source.
 
 | Change | Rule |
 |---|---|
 | Forgotten | 30 days pass with no such authorization from the block. |
-| Demoted | Within 24 hours, at least three distinct sources in the block were locked out, and the block had more lockouts than authorizations. A demoted block is not learned again until 24 hours after its last lockout. A lockout in observe mode does not count. |
+| Demoted | Within 24 hours, at least three distinct sources in the block were locked out, and the block had more lockouts than authorizations. The last 64 lockouts of a block are remembered. A lockout in observe mode does not count. |
+| Learned again | A demoted block is learned again on an authorization once its authorizations in the last 24 hours outnumber its lockouts there, or 24 hours after the last lockout that came while it still met the rule for demotion. |
 
 Only blocks that have authorized are remembered, so a flood from new
-addresses adds nothing to the table. It holds at most 65536 blocks; past
-that a new block is not learned, and the log says so once a minute.
+addresses adds nothing to the table. It holds at most 65536 blocks, and at
+most 256 in one IPv6 /32. When either is full, the block whose last
+authorization is oldest -- in the table, or in the /32 -- is dropped to make
+room, and the log says how many were dropped once a minute.
 
 At startup, and at most every ten minutes on reconfig, the log names the
 known origin ASNs, those with the most known blocks first, up to 50:
-`known address blocks: the pool is these 12 ASNs`.
+`known address blocks: the pool is these 12 ASNs`. Without a prefix-to-AS
+table it gives the number of known blocks alone.
 
 ### Where known blocks are kept
 
@@ -773,8 +778,11 @@ Known blocks are kept in `$(SPOOL)/htc-ccb-trust.json`, or the file
 `CCB_TRUST_FILE` names. The broker reads it at startup and replaces it whole,
 by renaming a new file into place: at the next minute after a block is
 learned, demoted or forgotten, hourly when only the times of the last
-authorizations have changed, and at shutdown. A file that cannot be read is
-logged, and the broker starts with no known blocks.
+authorizations have changed, and at shutdown, which waits up to ten seconds
+for it. A file that cannot be read is logged, and the broker starts with no
+known blocks. Times in the file that lie in the future, from a clock that
+was wrong, are read as now. Temporary files an interrupted save left beside
+it are removed at startup.
 
 `condor_preen` deletes what it does not recognise in `SPOOL`. The packaged
 configuration adds the file to `VALID_SPOOL_FILES`; if you replace that
@@ -825,16 +833,17 @@ With a prefix-to-AS table loaded (`CCB_LIMIT_ASN_FILES`), every source also
 counts against budgets for its origin ASNs: `CCB_LIMIT_ASN_SHARE` (25%) of
 its class's `CCB_LIMIT_MAX_PENDING_CLASS` for TCP connections in their
 handshake, and of its class's `CCB_LIMIT_MAX_PENDING_BYTES_CLASS`; and, for
-carrier pipes not yet authorized, of `CCB_CARRIER_MAX_UNAUTHORIZED`. Only sources in the unknown tier
-are refused at it; known blocks count toward it and are always admitted. A
-source the table does not list has no ASN budget.
+carrier pipes not yet authorized, of `CCB_CARRIER_MAX_UNAUTHORIZED`. Only
+sources in the unknown tier are refused at it; known blocks count toward it
+and are always admitted. A source the table does not list has no ASN
+budget.
 
 The budget's key is the address's origins, as the table gives them: one AS,
 `AS64496`, or, for a prefix that more than one AS announces, all of them in
 ascending order, `AS64497,AS64498`, which is a key of its own.
 
-When a source is locked out and no block of its key is known, the key's
-budget halves, down to a sixteenth (but not below 4 places or 1 MiB, or the
+When a source is locked out, its key's budget halves -- whether or not the
+key has known blocks, which the budget never refuses -- down to a sixteenth (but not below 4 places or 1 MiB, or the
 whole budget if that is less). It doubles back for each hour after the last
 halving. A lockout in observe mode halves nothing. A budget bounds what an
 ASN may hold at once: nobody is locked out by ASN, and a lockout still
@@ -842,19 +851,24 @@ applies to one source only.
 
 ### HTTPS carrier sessions per source
 
-A source may hold at most `CCB_LIMIT_HTTPS_SESSIONS` (64) HTTPS carrier
-sessions at once. `CCB_CARRIER_HTTPS_MAX_SESSIONS` still bounds them all
-together. A source in a known block may hold its class's cap from the start.
-A source in the unknown tier starts at 4, and:
+`CCB_CARRIER_HTTPS_MAX_SESSIONS` bounds the HTTPS carrier sessions of all
+sources together. Within it:
 
-- each time one of its HTTPS sessions is authorized, by any authentication
-  method, its allowance doubles, up to the cap;
-- for each hour with none authorized, it halves, down to 4;
-- when one of its sessions is closed for not being authorized in time
+- A source in a known block is held to nothing of its own until the HTTPS
+  session limit is three quarters full, so a site behind one
+  TLS-intercepting proxy may use what nobody else needs. Past that, it may
+  hold its fair share of the limit among the known sources holding
+  sessions, and never less than `CCB_LIMIT_HTTPS_SESSIONS` (64). A refusal
+  is logged as a warning, at most once a minute.
+- A source in the unknown tier may hold at first 4, at most
+  `CCB_LIMIT_HTTPS_SESSIONS`. Each time one of its HTTPS sessions is
+  authorized as a real identity (not `CLAIMTOBE`), its allowance doubles,
+  up to that cap; for each hour with none, it halves, down to 4; when one of
+  its sessions is closed for not being authorized in time
   (`CCB_CARRIER_PIPE_PROBATION` or `CCB_CARRIER_PIPE_FIRST_BYTES`), it goes
-  back to 4.
+  back to 4 more than the sessions it holds authorized.
 
-A session over the allowance is refused `503` with a `Retry-After` from the
+A session over an allowance is refused `503` with a `Retry-After` from the
 source's own schedule. WebSocket pipes are not counted.
 
 ### Records
@@ -866,7 +880,7 @@ With `CCB_AUDIT_LOG` set:
 | `app.ccb.trust.known` | A block becomes known. | `Subject`: the block. `Peer`: the address that authorized. `Reason`: `command`, `registration` or `pipe`. `Details`: `Class`, `ASNs`. |
 | `app.ccb.trust.demoted` | A known block is demoted. | `Subject`, `Peer` (the source whose lockout demoted it). `Details`: `Class`, `ASNs`, `Lockouts`, `Sources` and `Successes` in the last 24 hours, `Until` (when it may be learned again). |
 | `app.ccb.trust.forgotten` | A known block is forgotten. | `Subject`. `Details`: `Class`, `ASNs`, `KnownSince`, `LastSuccess`. |
-| `app.ccb.admission.limited` | Once a minute for each resource, class and ASN key at which the unknown tier's share or an ASN budget refused anything. | `Subject`: what was refused (`pending connections`, `pending bytes`, `unauthorized carrier pipes`, `HTTPS carrier sessions`). `Reason`: `unknown_share` or `asn_budget`. `Details`: `Class`, `Tier`, `Limit`, `Refused` (how many), `Sources` (how many distinct), `Top` (the busiest, `source=count`), and for `asn_budget` `ASNKey` and `ASNs`. |
+| `app.ccb.admission.limited` | Once a minute for each resource and class at which the unknown tier's share refused anything, and for each of the ten ASN keys whose budgets refused the most there; the other keys' refusals are folded into one record with `ASNKey` `others`. | `Subject`: what was refused (`pending connections`, `pending bytes`, `unauthorized carrier pipes`, `HTTPS carrier sessions`). `Reason`: `unknown_share` or `asn_budget`. `Details`: `Class`, `Tier`, `Limit`, `Refused` (how many), `Sources` (how many distinct), `Top` (the busiest, `source=count`); for `asn_budget` `ASNKey` and `ASNs`, or for `others` `ASNKeys`, how many keys were folded in. |
 
 Records give AS numbers only. The lockout records say which tier the source
 was in ([The audit journal](#the-audit-journal)).
@@ -877,7 +891,7 @@ was in ([The audit journal](#the-audit-journal)).
 |---|---|---|---|
 | `CCB_LIMIT_UNKNOWN_SHARE` | | 15 | Per cent of a resource the unknown tier may hold past three quarters full. 0 or 100 turns the priorities off. |
 | `CCB_LIMIT_ASN_SHARE` | | 25 | Per cent of a class's pending cap and byte cap one ASN key's unknown sources may hold. 0 turns the per-ASN budgets off. |
-| `CCB_LIMIT_HTTPS_SESSIONS` | class | 64 | HTTPS carrier sessions one source may hold. 0 is no cap and no slow start. |
+| `CCB_LIMIT_HTTPS_SESSIONS` | class | 64 | HTTPS carrier sessions a source in the unknown tier may hold at most, and a known one at least under pressure. 0 turns the per-source HTTPS allowances off. |
 | `CCB_TRUST_FILE` | | `$(SPOOL)/htc-ccb-trust.json` | Where known blocks are kept. |
 
 ## Registrations and requests in the audit journal
@@ -939,7 +953,7 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_MAX_PENDING_BYTES` | class | Bytes held for one source's pending connections and pipes. Takes `K`, `M`, `G`. Default 128M. |
 | `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` | class | The same, whole class. Default 384M. |
 | `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` | | The same, broker-wide. Default 512M. |
-| `CCB_LIMIT_HTTPS_SESSIONS` | class | HTTPS carrier sessions per source. Default 64. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
+| `CCB_LIMIT_HTTPS_SESSIONS` | class | HTTPS carrier sessions per source, as an allowance. Default 64. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | `CCB_LIMIT_UNKNOWN_SHARE`, `CCB_LIMIT_ASN_SHARE` | | See [Automatic admission priorities](#knobs). |
 | `CCB_LIMIT_REGISTER_RATE`, `_BURST` | class | CCB_REGISTER per source. |
 | `CCB_LIMIT_REGISTER_CLASS_RATE`, `_BURST` | class | CCB_REGISTER, whole class. |

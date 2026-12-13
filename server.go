@@ -536,7 +536,8 @@ type Server struct {
 	carrierExhausted     chan struct{}
 	carrierExhaustedOnce sync.Once
 
-	bgOnce sync.Once // StartBackground
+	bgOnce    sync.Once // StartBackground
+	bgStarted atomic.Bool
 }
 
 // target is a registered daemon holding a persistent connection.
@@ -774,7 +775,28 @@ func (s *Server) CommandServer() *cedarserver.Server {
 // must call it explicitly. Only the first call has an effect, so Serve may run on
 // several listeners.
 func (s *Server) StartBackground(ctx context.Context) {
-	s.bgOnce.Do(func() { s.startBackground(ctx) })
+	s.bgOnce.Do(func() {
+		s.bgStarted.Store(true)
+		s.startBackground(ctx)
+	})
+}
+
+// WaitBackground waits, up to d, for the background work started by
+// StartBackground to finish its last chores once its context has ended --
+// saving the known address blocks (TrustFile) -- and reports whether it did.
+// It returns true at once if the background work was never started.
+func (s *Server) WaitBackground(d time.Duration) bool {
+	if !s.bgStarted.Load() {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.limits.runDone:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func (s *Server) startBackground(ctx context.Context) {

@@ -407,7 +407,7 @@ func (l *limiter) asnBytesRefusalLocked(keys []countKey, n int64, unknown bool, 
 	if c == nil {
 		return nil
 	}
-	budget := l.asnBytesCap(l.pol, c, ak.source, time.Now())
+	budget := l.asnBytesCap(l.pol, c, ak.source, l.now())
 	if budget <= 0 || l.bytes[ak]+n <= budget {
 		return nil
 	}
@@ -637,7 +637,7 @@ func (l *limiter) pendingBytesRefusal(ep endpoint) *LimitError {
 	if hasSrc {
 		if ak, ok := asnKeyIn(keys); ok && unknown {
 			if c := l.pol.class(ak.class); c != nil {
-				if budget := l.asnBytesCap(l.pol, c, ak.source, time.Now()); budget > 0 && l.bytes[ak] >= budget {
+				if budget := l.asnBytesCap(l.pol, c, ak.source, l.now()); budget > 0 && l.bytes[ak] >= budget {
 					return asnRefusal(string(kindPendingBytes), ak.class, source, ak.source, l.pol.origins(ep.addr), budget, true)
 				}
 			}

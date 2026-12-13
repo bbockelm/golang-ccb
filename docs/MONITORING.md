@@ -105,7 +105,7 @@ The admission priorities ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-pr
 |---|---|---|
 | `CCBKnownBlocks` | | Address blocks (IPv4 /24, IPv6 /48) known to authorize. |
 | `CCBKnownASNs` | | Origin ASN keys with a known block; 0 without a prefix-to-AS table. |
-| `CCBUnknownPending` | | Connections and carrier pipes in their handshake from blocks not known, all classes together. |
+| `CCBUnknownPending` | | TCP connections in their handshake from blocks not known, all classes together. Carrier pipes are `CCBUnknownCarrierPipes`. |
 | `CCBUnknownPendingBytes` | | Bytes held before authorization for sources in blocks not known. |
 | `CCBUnknownCarrierPipes` | | Carrier pipes not yet authorized from blocks not known. |
 | `CCBUnknownHTTPSSessions` | | HTTPS carrier sessions from blocks not known. |

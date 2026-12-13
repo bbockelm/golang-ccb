@@ -34,9 +34,10 @@ import (
 // budgets for its origin ASNs (asnKey): Limits.ASNShare per cent of its
 // class's pending cap (TCP connections), of its class's cap on bytes held
 // before authorization, and of the carrier listener's limit on pipes not yet
-// authorized. Only unknown sources are refused at it. A lockout of a
-// source whose ASNs have no known block halves the budget, down to a
-// sixteenth; it doubles back for each hour without one.
+// authorized. Only unknown sources are refused at it, so a lockout of any
+// source halves its key's budget, down to a sixteenth, whether or not the
+// key has known blocks: they are admitted whatever the budget. It doubles
+// back for each hour without one.
 //
 // These refusals are for capacity: they never score.
 
@@ -156,6 +157,14 @@ func (s *asnShrinks) shrunk(now time.Time) int {
 	return n
 }
 
+// now is the clock of the trust store and the per-ASN budgets.
+func (l *limiter) now() time.Time {
+	if l == nil || l.blocks == nil {
+		return time.Now()
+	}
+	return l.blocks.now()
+}
+
 // tiersActive reports whether the tiers apply under p: Limits.UnknownShare
 // is set and some block is known.
 func (l *limiter) tiersActive(p *policy) bool {
@@ -250,7 +259,7 @@ func (l *limiter) pendingPriorityRefusalLocked(p *policy, prio []pendingPriority
 
 // lockedOut is reputation's hook for a lockout starting: it notes the lockout
 // against the source's block, which may demote it, and halves the source's
-// ASN budget if no block of its ASNs is known. It returns the tier the
+// ASN budget, which only ever refuses unknown sources. It returns the tier the
 // source was in, the ASN budget's new shrink level (0 if unchanged), and the
 // demotion's log line and record, if any. A lockout observe mode only
 // records does neither: observe mode refuses nothing. It is called with the
@@ -261,8 +270,8 @@ func (l *limiter) lockedOut(p *policy, a netip.Addr, source string, observed boo
 		return tier, 0, nil
 	}
 	fx = l.blocks.lockout(a, source)
-	if k := asnKey(p.asn, a); k != "" && p.limits.ASNShare > 0 && !l.blocks.asnKnown(k) {
-		shrink = l.asn.shrink(k, time.Now())
+	if k := asnKey(p.asn, a); k != "" && p.limits.ASNShare > 0 {
+		shrink = l.asn.shrink(k, l.now())
 		l.refusals.stats.inc(statASNBudgetShrinks)
 	}
 	return tier, shrink, fx
@@ -319,6 +328,19 @@ type priorityAgg struct {
 	first   *LimitError
 	count   int
 	sources map[string]int
+	// folded holds the ASN keys folded into an "others" summary, up to
+	// maxPriorityKeys of them.
+	folded map[string]bool
+}
+
+// fold adds the ASN key k to an "others" summary's keys.
+func (a *priorityAgg) fold(k string) {
+	if a.folded == nil {
+		a.folded = map[string]bool{}
+	}
+	if len(a.folded) < maxPriorityKeys {
+		a.folded[k] = true
+	}
 }
 
 // notePriority adds a refusal by the tiers or an ASN budget to the minute's
@@ -339,6 +361,17 @@ func (r *refusalLog) notePriority(e *LimitError) {
 		r.prio = map[string]*priorityAgg{}
 	}
 	a := r.prio[key]
+	if a == nil && len(r.prio) >= maxPriorityKeys && e.asn != "" {
+		// Too many keys this minute: into the resource's "others".
+		key = e.What + "|" + e.Scope + "|" + e.Class + "|" + othersASNKey
+		if a = r.prio[key]; a == nil {
+			first := *e
+			first.asn, first.asns, first.Limit = othersASNKey, nil, ""
+			a = &priorityAgg{first: &first, sources: map[string]int{}}
+			r.prio[key] = a
+		}
+		a.fold(e.asn)
+	}
 	if a == nil {
 		a = &priorityAgg{first: e, sources: map[string]int{}}
 		r.prio[key] = a
@@ -349,6 +382,17 @@ func (r *refusalLog) notePriority(e *LimitError) {
 	}
 }
 
+// Bounds on the summary records: at most maxPriorityKeys resource, class
+// and ASN keys are tracked in a minute (more fold into the "others" of their
+// resource and class at once), and each minute records at most
+// maxRecordedASNKeys ASN keys per resource and class, the busiest, with the
+// rest folded into one "others" record.
+const (
+	maxPriorityKeys    = 4096
+	maxRecordedASNKeys = 10
+	othersASNKey       = "others"
+)
+
 // flushPriority writes the minute's summary records.
 func (r *refusalLog) flushPriority(now time.Time) {
 	r.mu.Lock()
@@ -358,35 +402,101 @@ func (r *refusalLog) flushPriority(now time.Time) {
 	if j == nil || len(agg) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(agg))
-	for k := range agg {
-		keys = append(keys, k)
+	// Group the ASN budgets' refusals by resource and class, busiest first.
+	groups := map[string][]*priorityAgg{}
+	var tier []*priorityAgg
+	for _, a := range agg {
+		if a.first.Scope != scopeASN.String() {
+			tier = append(tier, a)
+			continue
+		}
+		g := a.first.What + "|" + a.first.Class
+		groups[g] = append(groups[g], a)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		a := agg[k]
-		e := audit.NewAppEvent(recordAdmissionLimited, "")
-		e.Time = now
-		e.Outcome = "refused"
-		e.Reason = "unknown_share"
-		if a.first.Scope == scopeASN.String() {
-			e.Reason = "asn_budget"
-		}
-		e.Subject = a.first.What
-		e.Details = map[string]any{
-			"Class":   a.first.Class,
-			"Tier":    a.first.tier,
-			"Limit":   a.first.Limit,
-			"Refused": a.count,
-			"Sources": len(a.sources),
-			"Top":     topSources(a.sources, 5),
-		}
-		if a.first.asn != "" {
-			e.Details["ASNKey"] = a.first.asn
-			addASNDetail(e.Details, a.first.asns)
-		}
-		j.RecordApp(context.Background(), e)
+	var out []*priorityAgg
+	sort.Slice(tier, func(i, k int) bool {
+		return tier[i].first.What+tier[i].first.Class < tier[k].first.What+tier[k].first.Class
+	})
+	out = append(out, tier...)
+	names := make([]string, 0, len(groups))
+	for g := range groups {
+		names = append(names, g)
 	}
+	sort.Strings(names)
+	for _, g := range names {
+		as := groups[g]
+		sort.Slice(as, func(i, k int) bool {
+			if (as[i].first.asn == othersASNKey) != (as[k].first.asn == othersASNKey) {
+				return as[k].first.asn == othersASNKey
+			}
+			return as[i].count > as[k].count || (as[i].count == as[k].count && as[i].first.asn < as[k].first.asn)
+		})
+		n := min(len(as), maxRecordedASNKeys)
+		if as[n-1].first.asn == othersASNKey {
+			n--
+		}
+		out = append(out, as[:n]...)
+		if rest := as[n:]; len(rest) > 0 {
+			out = append(out, foldOthers(rest))
+		}
+	}
+	for _, a := range out {
+		j.RecordApp(context.Background(), a.record(now))
+	}
+}
+
+// foldOthers folds the summaries as of one resource and class into one, for
+// the ASN key "others".
+func foldOthers(as []*priorityAgg) *priorityAgg {
+	first := *as[0].first
+	first.asn, first.asns, first.Limit = othersASNKey, nil, ""
+	o := &priorityAgg{first: &first, sources: map[string]int{}}
+	for _, a := range as {
+		o.count += a.count
+		if a.first.asn == othersASNKey {
+			for k := range a.folded {
+				o.fold(k)
+			}
+		} else {
+			o.fold(a.first.asn)
+		}
+		for src, n := range a.sources {
+			if _, ok := o.sources[src]; ok || len(o.sources) < maxSummarisedSources {
+				o.sources[src] += n
+			}
+		}
+	}
+	return o
+}
+
+// record is the summary record for a.
+func (a *priorityAgg) record(now time.Time) audit.AppEvent {
+	e := audit.NewAppEvent(recordAdmissionLimited, "")
+	e.Time = now
+	e.Outcome = "refused"
+	e.Reason = "unknown_share"
+	if a.first.Scope == scopeASN.String() {
+		e.Reason = "asn_budget"
+	}
+	e.Subject = a.first.What
+	e.Details = map[string]any{
+		"Class":   a.first.Class,
+		"Tier":    a.first.tier,
+		"Refused": a.count,
+		"Sources": len(a.sources),
+		"Top":     topSources(a.sources, 5),
+	}
+	if a.first.Limit != "" {
+		e.Details["Limit"] = a.first.Limit
+	}
+	if a.first.asn != "" {
+		e.Details["ASNKey"] = a.first.asn
+		addASNDetail(e.Details, a.first.asns)
+	}
+	if a.first.asn == othersASNKey {
+		e.Details["ASNKeys"] = len(a.folded)
+	}
+	return e
 }
 
 // topSources renders the n busiest sources: "192.0.2.1=4 192.0.2.2=1".
@@ -475,8 +585,12 @@ func (s *Server) logKnownASNs(startup bool) {
 	}
 	s.knownLogged.Store(now.UnixNano())
 	blocks, asns := s.limits.blocks.counts()
+	if s.limits.policy().asn == nil {
+		s.log.Info("known address blocks", "blocks", blocks, "asn_table", "none")
+		return
+	}
 	attrs := []any{"blocks", blocks, "asns", asns}
-	if s.limits.policy().asn != nil && asns > 0 {
+	if asns > 0 {
 		list := s.limits.blocks.knownASNs()
 		more := ""
 		if len(list) > maxLoggedASNs {
@@ -499,7 +613,7 @@ func (s *Server) publishPriorities(ad *classad.ClassAd) {
 	pending, bytes := s.limits.tierUsage()
 	ad.InsertAttr("CCBUnknownPending", int64(pending))
 	ad.InsertAttr("CCBUnknownPendingBytes", bytes)
-	ad.InsertAttr("CCBASNBudgetsShrunk", int64(s.limits.asn.shrunk(time.Now())))
+	ad.InsertAttr("CCBASNBudgetsShrunk", int64(s.limits.asn.shrunk(s.limits.now())))
 	if s.pipes != nil {
 		pipes, https := s.pipes.unknownHeld()
 		ad.InsertAttr("CCBUnknownCarrierPipes", int64(pipes))

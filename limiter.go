@@ -372,6 +372,10 @@ type limiter struct {
 	// budgets lockouts have shrunk (tiers.go).
 	blocks *trustStore
 	asn    asnShrinks
+
+	// runDone is closed when run returns, after the last save of the known
+	// blocks.
+	runDone chan struct{}
 }
 
 func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
@@ -389,6 +393,7 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		holders: map[string]int{},
 
 		holderUnknown:  map[countKey]bool{},
+		runDone:        make(chan struct{}),
 		holdersUnknown: map[string]int{},
 		blocks:         newTrustStore(log),
 	}
@@ -719,7 +724,7 @@ func totalCap(t *TotalLimits, kind limitKind) int {
 // A pending connection or pipe also counts toward its class's unknown tier,
 // if its block is not known, and toward its ASN key's budget (tiers.go).
 func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
-	now := time.Now()
+	now := l.now()
 	l.mu.Lock()
 	p := l.pol
 	type held struct {
@@ -1053,6 +1058,7 @@ func (l *limiter) sweep(now time.Time) {
 
 // run sweeps buckets and summarises refusals until ctx ends.
 func (l *limiter) run(ctx context.Context, every time.Duration) {
+	defer close(l.runDone)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

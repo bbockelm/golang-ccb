@@ -1,7 +1,9 @@
 package ccbserver
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -85,6 +87,20 @@ func TestBlockBecomesKnown(t *testing.T) {
 		t.Fatal("an anonymous READ or a CLAIMTOBE command made a block known")
 	}
 
+	// WRITE alone vouches, but does not make a block known.
+	feed(lm, audit.Event{Type: audit.AuthzAllowed, Outcome: audit.Success, Authenticated: true,
+		AuthMethod: "IDTOKENS", User: "condor@pool.example", Levels: []string{"WRITE"}, Peer: "198.51.100.7:1"}, 1)
+	if lm.blocks.anyKnown() {
+		t.Fatal("a WRITE command made a block known")
+	}
+	if !repVouched(lm, "198.51.100.7") {
+		t.Fatal("setup: a WRITE command from a real identity did not vouch")
+	}
+	feed(lm, audit.Event{Type: audit.AuthzAllowed, Outcome: audit.Success, Authenticated: true,
+		AuthMethod: "IDTOKENS", User: "condor@pool.example", Levels: []string{"ADVERTISE_STARTD"}, Peer: "203.0.113.30:1"}, 1)
+	if !known(lm, "203.0.113.31") {
+		t.Fatal("an ADVERTISE_STARTD command from a real identity did not make its block known")
+	}
 	feed(lm, daemonCommand("198.51.100.7"), 3)
 	if !known(lm, "198.51.100.200") {
 		t.Fatal("a DAEMON command from a real identity did not make its /24 known")
@@ -93,10 +109,10 @@ func TestBlockBecomesKnown(t *testing.T) {
 		t.Fatal("a neighbouring /24 became known")
 	}
 	recs := j.of(recordTrustKnown)
-	if len(recs) != 1 {
-		t.Fatalf("%d known records for one block, want 1", len(recs))
+	if len(recs) != 2 {
+		t.Fatalf("%d known records for two blocks, want 2", len(recs))
 	}
-	r := recs[0]
+	r := recs[1]
 	if r.Subject != "198.51.100.0/24" || r.Peer != "198.51.100.7" || r.Reason != trustCauseCommand ||
 		r.Details["Class"] != defaultClassName || !slices.Equal(r.Details["ASNs"].([]any), []any{int64(64500)}) {
 		t.Fatalf("known record %+v", r)
@@ -115,7 +131,7 @@ func TestBlockBecomesKnown(t *testing.T) {
 	if !known(lm, "192.0.2.9") {
 		t.Fatal("a pipe authorized by a real identity did not make its block known")
 	}
-	if recs := j.of(recordTrustKnown); len(recs) != 2 || recs[1].Reason != trustCausePipe {
+	if recs := j.of(recordTrustKnown); len(recs) != 3 || recs[2].Reason != trustCausePipe {
 		t.Fatalf("records %+v", recs)
 	}
 	tok := mustAdmit(t, a, "[2001:db8:5::1]:1")
@@ -370,5 +386,173 @@ func TestKnownASNsLogged(t *testing.T) {
 	}
 	if n := len(lc.linesWith("known address blocks: the pool is these")); n != 1 {
 		t.Fatalf("%d lines after a prompt reconfig, want the startup one only", n)
+	}
+}
+
+// A trust file whose times lie in the future -- saved while the clock was
+// wrong, or copied from another host -- is loaded with them clamped: a last
+// success at most now, a cool-down at most trustCooldown from now.
+func TestTrustFileFromTheFuture(t *testing.T) {
+	clk := newFakeClock()
+	path := filepath.Join(t.TempDir(), TrustFileName)
+	future := clk.now().Add(5 * 365 * 24 * time.Hour).Unix()
+	tf := trustFile{Version: trustFileVersion, Blocks: []trustFileBlock{
+		{Block: "198.51.100.0/24", Known: true, KnownSince: future, LastSuccess: future},
+		{Block: "203.0.113.0/24", Known: false, LastSuccess: future, CooledUntil: future},
+	}}
+	data, _ := json.Marshal(tf)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lm, _, _ := trustLimiter(t, DefaultLimits(), clk)
+	if _, err := lm.blocks.load(path); err != nil {
+		t.Fatal(err)
+	}
+	lm.blocks.mu.RLock()
+	st := lm.blocks.blocks[netip.MustParsePrefix("203.0.113.0/24")]
+	lm.blocks.mu.RUnlock()
+	if st == nil || st.cooledUntil.After(clk.now().Add(trustCooldown)) {
+		t.Fatalf("a cool-down from the future was loaded as %+v", st)
+	}
+	clk.advance(31 * 24 * time.Hour)
+	lm.blocks.sweep().run()
+	if known(lm, "198.51.100.1") {
+		t.Error("a block with no authorization for 31 days stays known: its saved last success is in the future")
+	}
+	clk.advance(2 * trustCooldown)
+	lm.blocks.sweep().run()
+	lm.noteTrusted(ep("203.0.113.7"), trustCauseRegistration)
+	if !known(lm, "203.0.113.7") {
+		t.Error("a demoted block is still not learned two cool-downs later: its saved cool-down ends in the future")
+	}
+}
+
+// Temporary files a save left behind are removed when the file is loaded.
+func TestTrustLoadRemovesLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, TrustFileName)
+	for _, n := range []string{path + ".tmp123", path + ".tmp456"} {
+		if err := os.WriteFile(n, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := filepath.Join(dir, "job_queue.log")
+	_ = os.WriteFile(other, nil, 0o600)
+	lm, _, _ := trustLimiter(t, DefaultLimits(), nil)
+	if _, err := lm.blocks.load(path); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 || entries[0].Name() != "job_queue.log" {
+		t.Fatalf("directory holds %v, want the other file only", entries)
+	}
+}
+
+// A demoted block's cool-down runs on with each lockout only while the block
+// still would be demoted; once its successes in the window outnumber its
+// lockouts it is learned again. One node locked out once a day does not keep
+// a busy site's block out of the known tier.
+func TestBusyDemotedBlockIsRelearned(t *testing.T) {
+	clk := newFakeClock()
+	lm, _, _ := trustLimiter(t, DefaultLimits(), clk)
+	lm.noteTrusted(ep("198.51.100.1"), trustCauseCommand)
+	for _, ip := range []string{"198.51.100.7", "198.51.100.8", "198.51.100.9"} {
+		lockOutFor(t, lm, ip)
+	}
+	if known(lm, "198.51.100.1") {
+		t.Fatal("setup: not demoted")
+	}
+	lm.noteTrusted(ep("198.51.100.2"), trustCauseRegistration)
+	if known(lm, "198.51.100.1") {
+		t.Fatal("learned again with 2 successes against 3 lockouts")
+	}
+	lm.noteTrusted(ep("198.51.100.3"), trustCauseRegistration)
+	lm.noteTrusted(ep("198.51.100.4"), trustCauseRegistration)
+	if !known(lm, "198.51.100.1") {
+		t.Fatal("not learned again with 4 successes against 3 lockouts")
+	}
+
+	// Demoted again, then a quiet day with one lockout: the cool-down is
+	// not extended, as the block no longer would be demoted.
+	for i := range 5 {
+		lockOutFor(t, lm, fmt.Sprintf("198.51.100.%d", 30+i))
+	}
+	if known(lm, "198.51.100.1") {
+		t.Fatal("setup: not demoted again")
+	}
+	clk.advance(trustDemoteWindow + time.Hour)
+	lockOutFor(t, lm, "198.51.100.250")
+	clk.advance(trustCooldown - 2*time.Hour)
+	lm.blocks.sweep().run()
+	lm.noteTrusted(ep("198.51.100.1"), trustCauseCommand)
+	if !known(lm, "198.51.100.1") {
+		t.Fatal("one lockout a day after the demotion extended the cool-down")
+	}
+}
+
+// The table is bounded: when it is full, the block whose last success is
+// oldest makes room; an IPv6 /32 holds at most maxTrustBlocksPer32 blocks,
+// its own oldest making room.
+func TestTrustTableBounds(t *testing.T) {
+	clk := newFakeClock()
+	lm, _, lc := trustLimiter(t, DefaultLimits(), clk)
+	lm.noteTrusted(ep("2001:db8:ffff::1"), trustCauseCommand) // another /32
+	for i := range maxTrustBlocksPer32 + 10 {
+		clk.advance(time.Second)
+		lm.noteTrusted(ep(fmt.Sprintf("2001:db9:%x::1", i)), trustCauseCommand)
+	}
+	if !known(lm, "2001:db8:ffff::1") {
+		t.Fatal("a block in another /32 was dropped")
+	}
+	if known(lm, "2001:db9:0::1") || !known(lm, fmt.Sprintf("2001:db9:%x::1", maxTrustBlocksPer32+9)) {
+		t.Fatal("the /32's oldest block was not the one dropped")
+	}
+	if b, _ := lm.blocks.counts(); b != maxTrustBlocksPer32+1 {
+		t.Fatalf("%d known, want %d", b, maxTrustBlocksPer32+1)
+	}
+	lm.blocks.sweep().run()
+	if lc.count("address blocks dropped to make room: the table of known blocks, or an IPv6 /32's share of it, is full") != 1 {
+		t.Fatal("the drops were not logged")
+	}
+
+	lm, _, _ = trustLimiter(t, DefaultLimits(), clk)
+	for i := range maxTrustBlocks {
+		clk.advance(time.Millisecond)
+		lm.noteTrusted(ep(fmt.Sprintf("10.%d.%d.1", i/256, i%256)), trustCauseCommand)
+	}
+	clk.advance(time.Second)
+	lm.noteTrusted(ep("10.0.0.1"), trustCauseCommand) // the first, now the newest
+	clk.advance(time.Second)
+	lm.noteTrusted(ep("198.51.100.1"), trustCauseCommand)
+	if !known(lm, "198.51.100.1") || !known(lm, "10.0.0.1") || known(lm, "10.0.1.1") {
+		t.Fatal("a full table did not drop its oldest block for a new one")
+	}
+	if b, _ := lm.blocks.counts(); b != maxTrustBlocks {
+		t.Fatalf("%d known, want %d", b, maxTrustBlocks)
+	}
+}
+
+// At shutdown the broker saves what it learned before WaitBackground
+// returns.
+func TestShutdownSavesKnownBlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), TrustFileName)
+	srv, err := New(Config{PublicAddress: "127.0.0.1:1", Security: plaintextSec(), Limits: DefaultLimits(), TrustFile: path,
+		Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !srv.WaitBackground(0) {
+		t.Fatal("WaitBackground waited with nothing started")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srv.StartBackground(ctx)
+	srv.limits.noteTrusted(ep("198.51.100.1"), trustCauseCommand)
+	cancel()
+	if !srv.WaitBackground(10 * time.Second) {
+		t.Fatal("the background work did not finish")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "198.51.100.0/24") {
+		t.Fatalf("not saved at shutdown: %s %v", data, err)
 	}
 }

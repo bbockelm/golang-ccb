@@ -324,9 +324,9 @@ func TestASNBudgetForBytes(t *testing.T) {
 	}
 }
 
-// A lockout of a source whose ASNs have no known block halves their budget,
-// down to a sixteenth; it doubles back an hour after the last. A lockout in
-// an ASN with a known block shrinks nothing. The lockout's record says so.
+// A lockout halves its source's ASN budget, down to a sixteenth, whether or
+// not the ASN has a known block; it doubles back an hour after the last.
+// The lockout's record says so.
 func TestASNBudgetShrinksAndRecovers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := tierLimits()
@@ -364,10 +364,15 @@ func TestASNBudgetShrinksAndRecovers(t *testing.T) {
 			t.Fatal("a recovered budget still counts as shrunk")
 		}
 
+		// An ASN with a known block shrinks too: its budget only ever
+		// refuses unknown sources.
 		makeKnown(lm, "192.0.9.1")
 		lockOutFor(t, lm, "192.0.2.1")
-		if budget("AS64500") != 25 {
-			t.Fatal("a lockout in an ASN with a known block shrank its budget")
+		if budget("AS64500") != 12 {
+			t.Fatalf("a lockout in an ASN with a known block left its budget at %d, want 12", budget("AS64500"))
+		}
+		if _, err := admitHold(lm, "192.0.9.2"); err != nil {
+			t.Fatalf("a known source refused: %v", err)
 		}
 	})
 }
@@ -725,4 +730,61 @@ func TestASNBudgetForUnauthorizedPipes(t *testing.T) {
 	}
 	makeKnown(lm, "192.0.3.1")
 	mustAdmit(t, a, "192.0.3.2:1")
+}
+
+// Each minute records at most ten ASN keys per resource and class, the
+// busiest, and folds the rest into one "others" record.
+func TestPriorityRecordsFoldOtherASNs(t *testing.T) {
+	data := ""
+	for i := range 15 {
+		data += fmt.Sprintf("100.64.%d.0\t24\t%d\n", i, 65000+i)
+	}
+	l := tierLimits()
+	l.ASNTable = parseTable(t, data)
+	l.ASNShare = 1 // one place per ASN key
+	lm, j, _ := newRepLimiter(t, l)
+	lm.setJournal(j)
+	for i := range 15 {
+		_, _ = admitHold(lm, fmt.Sprintf("100.64.%d.1", i))
+		for k := range 1 + i%3 {
+			_, _ = admitHold(lm, fmt.Sprintf("100.64.%d.%d", i, 2+k))
+		}
+	}
+	lm.refusals.flushPriority(time.Now())
+	recs := j.of(recordAdmissionLimited)
+	if len(recs) != 11 {
+		t.Fatalf("%d records, want 10 and one for the others", len(recs))
+	}
+	others := recs[10]
+	if others.Details["ASNKey"] != othersASNKey || detailInt(t, others, "ASNKeys") != 5 || others.Details["ASNs"] != nil {
+		t.Fatalf("others record %+v", others)
+	}
+	total := int64(0)
+	for _, r := range recs {
+		total += detailInt(t, r, "Refused")
+	}
+	if total != 30 {
+		t.Fatalf("%d refusals recorded, want 30", total)
+	}
+	for _, r := range recs[:10] {
+		if detailInt(t, r, "Refused") < detailInt(t, others, "Refused")/5 {
+			t.Fatalf("a quieter key %v was recorded over a busier one", r.Details["ASNKey"])
+		}
+	}
+}
+
+// Without a prefix-to-AS table, the log does not claim the pool has no
+// ASNs.
+func TestKnownBlocksLoggedWithoutTable(t *testing.T) {
+	srv, lc, err := asnServer(t, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv
+	if n := len(lc.linesWith("known address blocks: the pool is these")); n != 0 {
+		t.Fatalf("%d lines naming ASNs with no table", n)
+	}
+	if len(lc.linesWith("known address blocks blocks=0 asn_table=none")) != 1 {
+		t.Fatal("no line saying there is no table")
+	}
 }

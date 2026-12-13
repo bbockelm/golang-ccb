@@ -96,7 +96,11 @@ type pipeAdmitter struct {
 	// from the unknown tier.
 	https                    map[srcKey]*httpsAllowance
 	httpsTotal, httpsUnknown int
-	httpsSwept               time.Time
+	// httpsKnownHolders counts the sources holding HTTPS sessions admitted
+	// while they were known, for their fair share (carrier_https.go).
+	httpsKnownHolders int
+	httpsSwept        time.Time
+	knownWarned       time.Time
 	// scheds spreads the Retry-After of refusals at a source's own caps,
 	// for the sources refused lately; a broker-wide schedule fed by one
 	// source's refusals would set every source's Retry-After. A schedule
@@ -172,7 +176,7 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	t.unknown = unknown
 	asnK := asnKey(p.asn, ep.addr)
 	t.asnKey = asnK
-	asnLevel := a.lim.asn.level(asnK, time.Now())
+	asnLevel := a.lim.asn.level(asnK, a.lim.now())
 	a.mu.Lock()
 	if a.maxUnauthPerSource > 0 && a.unauth[key] >= a.maxUnauthPerSource {
 		a.mu.Unlock()
@@ -228,7 +232,7 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	if err != nil {
 		a.freeUnauth(key, unknown, asnK)
 		if t.https {
-			a.releaseHTTPS(key, unknown, 0)
+			a.releaseHTTPS(t, 0)
 		}
 		var le *LimitError
 		if errors.As(err, &le) {
@@ -366,6 +370,10 @@ type pipeTicket struct {
 	// from httpsAt until it is done.
 	unknown, https bool
 	httpsAt        time.Time
+	// httpsAuthed and httpsReleased, guarded by the admitter's lock, mark
+	// an HTTPS session counted as authorized, and one whose place was
+	// given back.
+	httpsAuthed, httpsReleased bool
 	// asnKey is the pipe's ASN key, counted while it is not authorized.
 	asnKey string
 }
@@ -412,7 +420,7 @@ func (t *pipeTicket) Authorized() {
 	if vouches {
 		t.a.lim.noteTrusted(t.ep, trustCausePipe)
 	}
-	if https {
+	if https && vouches {
 		t.a.authorizedHTTPS(t)
 	}
 }
@@ -437,7 +445,7 @@ func (t *pipeTicket) Done() {
 		reg()
 	}
 	if https {
-		t.a.releaseHTTPS(t.unauthKey, t.unknown, t.a.clock().Sub(t.httpsAt))
+		t.a.releaseHTTPS(t, t.a.clock().Sub(t.httpsAt))
 	}
 	if churned {
 		t.a.lim.spendPipeChurn(t.ep)
