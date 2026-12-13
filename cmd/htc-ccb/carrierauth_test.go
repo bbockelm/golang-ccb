@@ -247,3 +247,26 @@ CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS = 0
 		t.Fatal("an explicit 0 did not turn the stream cap off")
 	}
 }
+
+// The HTTPS carrier's session limit and the limit on pipes not yet
+// authorized reach the settings; unset, they stay zero for the defaults.
+func TestCarrierSessionKnobsFromConfig(t *testing.T) {
+	cc, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_HTTPS_MAX_SESSIONS = 64
+CCB_CARRIER_MAX_UNAUTHORIZED = 2048
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.httpsMaxSessions != 64 || cc.maxUnauthorized != 2048 {
+		t.Fatalf("settings %d/%d, want 64/2048", cc.httpsMaxSessions, cc.maxUnauthorized)
+	}
+	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.httpsMaxSessions != 0 || bare.maxUnauthorized != 0 {
+		t.Fatal("unset knobs should stay zero so the defaults apply")
+	}
+}

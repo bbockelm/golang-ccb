@@ -851,6 +851,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			AllowUnauthenticated: s.cfg.CarrierUnauthenticated,
 			MaxSessions:          s.cfg.CarrierMaxSessions,
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
+			MaxUnauthorized:      s.cfg.CarrierMaxUnauthorized,
 			Mount: func(a wscarrier.Admission) http.Handler {
 				return httpcarrier.Handler(s.httpCarrierConfig(a))
 			},
@@ -867,7 +868,8 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 // httpCarrierConfig is the HTTPS carrier's configuration, mounted on a
 // listener with admission a.
 func (s *Server) httpCarrierConfig(a wscarrier.Admission) httpcarrier.ServerConfig {
-	return httpcarrier.ServerConfig{Admission: a, Logger: s.log, Tight: s.limits.pendingBytesConstrain}
+	return httpcarrier.ServerConfig{Admission: a, Logger: s.log, MaxSessions: s.cfg.CarrierHTTPSMaxSessions,
+		Tight: s.limits.pendingBytesConstrain}
 }
 
 // spawningCarrierListener presents a cmd: or stdio: pipe source as a listener,

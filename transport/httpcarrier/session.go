@@ -40,7 +40,19 @@ type ServerConfig struct {
 	Tight func(remote string) bool
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
+	// MaxSessions caps the HTTPS carrier sessions held at once, within the
+	// listener's own session limit (default DefaultMaxSessions). An HTTPS
+	// session costs the broker more than a WebSocket pipe -- a request per
+	// exchange, and the used-ID set behind the stateless SYN -- and is the
+	// fallback for the few nodes that cannot upgrade.
+	MaxSessions int
+
+	// expirySlack overrides the package's expirySlack (tests).
+	expirySlack time.Duration
 }
+
+// DefaultMaxSessions is ServerConfig.MaxSessions's default.
+const DefaultMaxSessions = 512
 
 // The window and request-body limit of a session ServerConfig.Tight says
 // starts small. A cedar handshake is a few KiB to a
@@ -67,7 +79,10 @@ func constrainedID(id *[sessionIDLen]byte, constrained bool) {
 // Server serves the HTTPS carrier: SYN requests on the carrier path, and the
 // requests of established sessions on <path>/<id>.
 type Server struct {
-	cfg     ServerConfig
+	cfg         ServerConfig
+	maxSessions int
+	// sched spreads the Retry-After of refusals at maxSessions.
+	sched   *wscarrier.Schedule
 	path    string
 	maxBody int64
 	window  uint64
@@ -106,8 +121,13 @@ func Handler(cfg ServerConfig) *Server {
 		window:   uint64(cfg.Window),
 		log:      cfg.Logger,
 		sessions: make(map[string]*session),
-		used:     newUsedIDs(usedIDLimit(cfg.Admission.MaxSessions), time.Now()),
 	}
+	s.maxSessions = cfg.MaxSessions
+	if s.maxSessions <= 0 {
+		s.maxSessions = DefaultMaxSessions
+	}
+	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
+	s.sched = wscarrier.NewReleaseSchedule(cfg.Admission.Now, s.maxSessions)
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -339,6 +359,11 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
+	if s.Sessions() >= s.maxSessions {
+		wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
+		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
+		return
+	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
 	constrained := s.constrain(r.RemoteAddr)
 	constrainedID(&id, constrained)
@@ -414,6 +439,7 @@ func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
 // limit.
 var (
 	errBusy       = errors.New("httpcarrier: no carrier session slot is free")
+	errBusyHTTPS  = errors.New("httpcarrier: too many HTTPS carrier sessions")
 	errBusyUnauth = errors.New("httpcarrier: too many carrier sessions not yet authorized")
 )
 
@@ -491,6 +517,11 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		ticket.Done()
 		return nil, &usedFullError{wait}
+	}
+	if len(s.sessions) >= s.maxSessions {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errBusyHTTPS
 	}
 	if !s.cfg.Admission.Acquire(source) {
 		s.mu.Unlock()
@@ -617,6 +648,9 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			case errors.Is(err, errBusyUnauth):
 				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet authorized")
+			case errors.Is(err, errBusyHTTPS):
+				wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
+				refuse(w, http.StatusServiceUnavailable, err.Error())
 			case errors.Is(err, errBusy):
 				wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
@@ -1018,7 +1052,16 @@ func (sess *session) expired(now time.Time) bool {
 	if hold == 0 {
 		hold = DefaultHold
 	}
-	return now.Sub(sess.lastSeen) > 2*hold+expirySlack
+	return now.Sub(sess.lastSeen) > 2*hold+sess.srv.idleSlack()
+}
+
+// idleSlack is what a confirmed session's idle lifetime adds to twice its
+// hold time.
+func (s *Server) idleSlack() time.Duration {
+	if s.cfg.expirySlack > 0 {
+		return s.cfg.expirySlack
+	}
+	return expirySlack
 }
 
 // remove ends a session: its pipe fails with err (a no-op if it already
@@ -1053,6 +1096,7 @@ func (s *Server) remove(sess *session, err error) {
 	if held := s.cfg.Admission.SessionHeld; held != nil {
 		held(sess.source, s.now().Sub(sess.created))
 	}
+	s.sched.Held(s.now().Sub(sess.created))
 	sess.ticket.Done()
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }

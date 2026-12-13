@@ -27,10 +27,12 @@ func WithPreAuthBudget(budget func(pipe net.Conn) Budget) MuxOption {
 	return func(l *MuxListener) { l.budget = budget }
 }
 
-// maxMeteredStreams bounds the streams a meter tracks at once. A pipe not
-// yet authorized holds a handful; one whose peer opens more than this many
-// without closing them is closed.
-const maxMeteredStreams = 1024
+// maxMeteredStreams bounds the streams a meter tracks at once: twice what a
+// pipe not yet authorized may have open while refused streams drain
+// (maxRefusedDraining), which covers yamux's backlog and the streams it
+// resets past it. A peer that opens more than this many without closing them
+// has its pipe closed.
+const maxMeteredStreams = 2 * maxRefusedDraining
 
 var errTooManyStreams = errors.New("carrier: too many streams on a pipe not yet authorized")
 

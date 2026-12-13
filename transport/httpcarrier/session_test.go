@@ -680,11 +680,18 @@ func TestPruningVisitsOnlyExpiredIDs(t *testing.T) {
 	}
 }
 
-func TestUsedIDLimitScalesWithTheSessionLimit(t *testing.T) {
-	for _, tc := range []struct{ maxSessions, want int }{{0, 100_000}, {wscarrier.DefaultMaxSessions, 100_000}, {10_000, 640_000}} {
+// The used-ID set is sized from the HTTPS carrier's own session limit, not
+// the listener's: a broker with room for 32768 WebSocket pipes does not keep
+// two million IDs for the HTTPS sessions it never has.
+func TestUsedIDLimitScalesWithTheHTTPSSessionLimit(t *testing.T) {
+	for _, tc := range []struct{ maxSessions, want int }{{DefaultMaxSessions, 100_000}, {10_000, 640_000}} {
 		if got := usedIDLimit(tc.maxSessions); got != tc.want {
 			t.Errorf("usedIDLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
 		}
+	}
+	s := Handler(ServerConfig{Admission: wscarrier.Admission{MaxSessions: wscarrier.DefaultMaxSessions, Done: make(chan struct{})}})
+	if s.used.max != 100_000 {
+		t.Fatalf("a handler on a listener of %d sessions keeps %d IDs, want 100000 from its own %d", wscarrier.DefaultMaxSessions, s.used.max, DefaultMaxSessions)
 	}
 }
 

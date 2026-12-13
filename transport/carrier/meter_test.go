@@ -361,3 +361,45 @@ func TestMeterCloseRacesReserve(t *testing.T) {
 		t.Errorf("budget holds %d after the stream closed at both ends, want 0", hb.held)
 	}
 }
+
+// A burst of refused streams, held open while they drain, does not close a
+// metered pipe: the meter tracks as many as the listener lets drain.
+func TestMeterKeepsAPipeThroughARefusedBurst(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	b, _ := meteredBroker(t, fb, WithUnauthorizedStreams(1))
+	d, pipe := b.dial(t)
+	b.timers.await(t)
+	_, first := b.stream(t, d)
+	m := first.(*pipeConn).state.meter
+	var open []net.Conn
+	for range 1500 {
+		st, err := d.Open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, st)
+	}
+	// One more, after all of them: once it is refused, every one before it
+	// has been seen by the meter.
+	last, refused := refusedStream(t, d)
+	if !refused {
+		t.Fatal("a stream past the cap was not refused")
+	}
+	if pipe.(*trackedPipe).closed.Load() {
+		t.Fatal("a burst of refused streams closed the metered pipe")
+	}
+	for _, st := range append(open, last) {
+		_ = st.Close()
+	}
+	waitFor(t, "the refused streams to be forgotten", func() bool { return m.tracked() <= 1 })
+	if h, _, _ := fb.state(); h != 0 {
+		t.Fatalf("%d bytes still counted after the refused streams closed", h)
+	}
+}
+
+// tracked is how many streams the meter tracks.
+func (m *meter) tracked() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.streams)
+}

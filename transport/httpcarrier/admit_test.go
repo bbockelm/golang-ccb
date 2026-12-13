@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
@@ -241,6 +242,31 @@ func TestLocallyClosedSessionReturnsItsTicket(t *testing.T) {
 	ar.locked(func() {
 		if len(ar.tickets) != 1 || ar.tickets[0].done != 1 {
 			t.Fatalf("tickets %+v: want the one returned when the broker closed the session", ar.tickets)
+		}
+	})
+}
+
+// The HTTPS carrier holds at most its own MaxSessions, within the listener's
+// limit: past it a SYN is refused, and so is a first request with an ID
+// issued before the limit was reached.
+func TestHTTPSSessionLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		b.srv.maxSessions = 1
+		first, waiting := b.open(t), b.open(t) // both IDs issued while there is room
+		if rec := b.post(t, first, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusOK {
+			t.Fatalf("the first session's first request answered %d", rec.Code)
+		}
+		<-b.conns
+		if rec := b.syn(t, bubbleSession{}); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a SYN past the HTTPS limit answered %d, want 503", rec.Code)
+		}
+		if rec := b.post(t, waiting, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a first request past the HTTPS limit answered %d, want 503", rec.Code)
+		}
+		if n := b.held.Load(); n != 1 {
+			t.Fatalf("%d listener slots held, want only the first session's", n)
 		}
 	})
 }

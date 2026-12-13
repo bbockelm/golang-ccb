@@ -149,8 +149,10 @@ func TestPipesNotYetAuthorizedHaveALimit(t *testing.T) {
 	}
 }
 
+// The limit on pipes not yet authorized does not grow with the session
+// limit; it is DefaultMaxUnauthorized, or the session limit if that is fewer.
 func TestUnauthorizedLimitScales(t *testing.T) {
-	for _, tc := range []struct{ maxSessions, want int }{{0, 256}, {DefaultMaxSessions, 512}, {10000, 5000}} {
+	for _, tc := range []struct{ maxSessions, want int }{{0, 1}, {100, 100}, {DefaultMaxSessions, DefaultMaxUnauthorized}, {1_000_000, DefaultMaxUnauthorized}} {
 		if got := UnauthorizedLimit(tc.maxSessions); got != tc.want {
 			t.Errorf("UnauthorizedLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
 		}
@@ -173,5 +175,21 @@ func TestDialReadLimit(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.ReadFull(c, make([]byte, 256<<10)); err == nil {
 		t.Fatal("a client with a 64 KiB read limit read a 256 KiB message")
+	}
+}
+
+// A listener's defaults: room for many sites' nodes, and a limit on those
+// not yet authorized that does not grow with it.
+func TestListenerSessionDefaults(t *testing.T) {
+	ln, _ := listenLocal(t, ListenConfig{AllowUnauthenticated: true})
+	if ln.maxSessions != DefaultMaxSessions || DefaultMaxSessions != 32768 {
+		t.Fatalf("session limit %d, want 32768", ln.maxSessions)
+	}
+	if ln.maxUnauthorized != DefaultMaxUnauthorized || DefaultMaxUnauthorized != 1024 {
+		t.Fatalf("limit on pipes not yet authorized %d, want 1024", ln.maxUnauthorized)
+	}
+	set, _ := listenLocal(t, ListenConfig{AllowUnauthenticated: true, MaxUnauthorized: 7})
+	if set.maxUnauthorized != 7 {
+		t.Fatalf("MaxUnauthorized 7 gave %d", set.maxUnauthorized)
 	}
 }

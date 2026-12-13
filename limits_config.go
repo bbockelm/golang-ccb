@@ -109,9 +109,13 @@ var reservedClassNames = map[string]bool{
 	defaultClassName: true, "PROBE": true, "AUTH": true, "BAN": true, "VOUCH": true,
 }
 
-// knobClassNetworks names the networks a class covers. It exists only in its
-// per-class spelling, CCB_LIMIT_<CLASS>_NETWORKS.
-const knobClassNetworks = "CCB_LIMIT_NETWORKS"
+// knobClassNetworks names the networks a class covers, and knobClassASNs
+// the origin AS numbers. They exist only in their per-class spellings,
+// CCB_LIMIT_<CLASS>_NETWORKS and CCB_LIMIT_<CLASS>_ASNS.
+const (
+	knobClassNetworks = "CCB_LIMIT_NETWORKS"
+	knobClassASNs     = "CCB_LIMIT_ASNS"
+)
 
 // Broker-wide knobs.
 const (
@@ -136,6 +140,7 @@ const (
 	knobBanMode           = "CCB_LIMIT_BAN_MODE"
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
+	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
 )
 
 // MaxSplicesTotalKnob names the knob for Total.MaxSplices, for a daemon that
@@ -240,25 +245,22 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		}
 	}
 
+	if v, ok := lookup(knobASNFiles); ok {
+		l.ASNFiles = splitList(v)
+	}
 	if v, ok := lookup(knobClasses); ok {
 		names := splitList(v)
 		if err := checkClassNames(names); err != nil {
 			return Limits{}, err
 		}
 		for _, name := range names {
-			c := NetworkClass{Name: name, Limits: l.Default}
-			netKnob := classKnob(knobClassNetworks, name)
-			nv, ok := lookup(netKnob)
-			if !ok {
-				return Limits{}, fmt.Errorf("%s lists class %s, but %s is not set", knobClasses, name, netKnob)
-			}
-			nets, err := parseNetworks(nv)
+			c, err := classFromConfig(lookup, name, l.Default)
 			if err != nil {
-				return Limits{}, fmt.Errorf("%s: %w", netKnob, err)
-			}
-			c.Networks = nets
-			if err := applyClassKnobs(lookup, &c.Limits, name); err != nil {
 				return Limits{}, err
+			}
+			if len(c.ASNs) > 0 && len(l.ASNFiles) == 0 {
+				return Limits{}, fmt.Errorf("%s is set, but %s is not: there is nothing to match the ASNs against",
+					classKnob(knobClassASNs, name), knobASNFiles)
 			}
 			l.Classes = append(l.Classes, c)
 		}
@@ -267,6 +269,52 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		return Limits{}, err
 	}
 	return l, nil
+}
+
+// classFromConfig reads one network class: its networks, its ASNs, and the
+// knobs it sets over def.
+func classFromConfig(lookup func(string) (string, bool), name string, def ClassLimits) (NetworkClass, error) {
+	c := NetworkClass{Name: name, Limits: def}
+	netKnob, asnKnob := classKnob(knobClassNetworks, name), classKnob(knobClassASNs, name)
+	nv, netSet := lookup(netKnob)
+	av, asnSet := lookup(asnKnob)
+	if !netSet && !asnSet {
+		return c, fmt.Errorf("%s lists class %s, but neither %s nor %s is set", knobClasses, name, netKnob, asnKnob)
+	}
+	if netSet {
+		nets, err := parseNetworks(nv)
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", netKnob, err)
+		}
+		c.Networks = nets
+	}
+	if asnSet {
+		asns, err := parseASNs(av)
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", asnKnob, err)
+		}
+		c.ASNs = asns
+	}
+	if err := applyClassKnobs(lookup, &c.Limits, name); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// parseASNs reads a list of AS numbers, each "AS64500" or "64500".
+func parseASNs(v string) ([]uint32, error) {
+	var out []uint32
+	for _, f := range splitList(v) {
+		n, err := parseASN(f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no AS numbers listed")
+	}
+	return out, nil
 }
 
 // applyClassKnobs overrides dst with the knobs set for class ("" for the
@@ -361,7 +409,7 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned}
+		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")
@@ -380,7 +428,7 @@ func checkClassNames(names []string) error {
 			return fmt.Errorf("%s: class name %s is reserved", knobClasses, n)
 		}
 		who := "class " + n
-		for _, k := range append(classable, knobClassNetworks) {
+		for _, k := range append(classable, knobClassNetworks, knobClassASNs) {
 			if err := claim(strings.ToUpper(classKnob(k, n)), who); err != nil {
 				return err
 			}

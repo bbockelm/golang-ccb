@@ -86,6 +86,19 @@ turned on: run with `CCB_LIMIT_BAN_MODE = observe`, then read
 reconfig that changes the mode moves the lockouts in force between
 `CCBLockoutsActive` and `CCBLockoutsActiveObserved`.
 
+With `CCB_LIMIT_ASN_FILES` set
+([RATE_LIMITS.md](RATE_LIMITS.md#classes-by-asn)), the ad describes the
+prefix-to-AS table in use. Only `CCBASNTableLoadFailures` is published
+while there is no table.
+
+| Attribute | Meaning |
+|---|---|
+| `CCBASNTablePrefixesV4`, `CCBASNTablePrefixesV6` | Distinct prefixes in the table. |
+| `CCBASNTableSkippedLines` | Lines of the files that did not parse and were left out. |
+| `CCBASNTableDataTime` | Unix time the oldest of the files was last modified. |
+| `CCBASNTableLoadTime` | Unix time the table was loaded. |
+| `CCBASNTableLoadFailures` | Loads of the files that failed since the broker started, at startup or reconfig: each kept the table in force, or ran without one. A reconfig refused for another reason is not counted. |
+
 ### Inside broker
 
 Published only by a broker with an upstream. No address in the ad carries

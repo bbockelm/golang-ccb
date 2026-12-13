@@ -317,6 +317,8 @@ func run() error {
 		CarrierTokenVerify:               cc.verify,
 		CarrierUnauthenticated:           cc.unauthenticated,
 		CarrierMaxSessions:               cc.maxSessions,
+		CarrierHTTPSMaxSessions:          cc.httpsMaxSessions,
+		CarrierMaxUnauthorized:           cc.maxUnauthorized,
 		CarrierMaxPerSource:              cc.maxPerSource,
 		CarrierPipeProbation:             cc.probation,
 		CarrierPipeProbationOff:          cc.probationOff,
@@ -483,7 +485,7 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating CCB server: %w", err)
 	}
-	logLimits(d.Logger(), limits)
+	logLimits(d.Logger(), srv.Limits()) // with the prefix-to-AS table the server loaded
 	d.OnReconfig(func(c *config.Config) {
 		reloadLimits(d.Logger(), srv, c)
 		srv.SetAuditEvents(auditEvents(c))
@@ -744,10 +746,14 @@ type carrierSettings struct {
 	unauthenticated bool
 	maxSessions     int
 	maxPerSource    int
-	probation       time.Duration
-	probationOff    bool
-	firstBytes      time.Duration
-	firstBytesOff   bool
+	// httpsMaxSessions and maxUnauthorized are CCB_CARRIER_HTTPS_MAX_SESSIONS
+	// and CCB_CARRIER_MAX_UNAUTHORIZED.
+	httpsMaxSessions int
+	maxUnauthorized  int
+	probation        time.Duration
+	probationOff     bool
+	firstBytes       time.Duration
+	firstBytesOff    bool
 	// maxUnauthPerSource is CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE.
 	maxUnauthPerSource int
 	// unauthStreams is CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS.
@@ -810,6 +816,8 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 	cc.ssh = sshCarrierSettings(cfg)
 	cc.retryMax = configSeconds(cfg, "CCB_CARRIER_RETRY_MAX")
 	cc.maxSessions = configInt(cfg, "CCB_CARRIER_MAX_SESSIONS", 0)
+	cc.httpsMaxSessions = configInt(cfg, "CCB_CARRIER_HTTPS_MAX_SESSIONS", 0)
+	cc.maxUnauthorized = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED", 0)
 	cc.maxPerSource = configInt(cfg, "CCB_CARRIER_MAX_PER_SOURCE", 0)
 	readCarrierPipeLimits(cfg, &cc)
 

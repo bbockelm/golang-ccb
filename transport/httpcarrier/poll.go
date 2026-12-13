@@ -75,6 +75,8 @@ type DialConfig struct {
 	bufferDetectMin time.Duration
 	stallRetry      time.Duration
 	synRetryBudget  time.Duration
+	// receiveKeepalive overrides the package's receiveKeepalive (tests).
+	receiveKeepalive time.Duration
 }
 
 func (cfg DialConfig) proxyFunc() func(*http.Request) (*url.URL, error) {
@@ -205,6 +207,14 @@ type client struct {
 	refusedAt  atomic.Int64 // unix nanos of the last refusal with a Retry-After
 	failures   atomic.Int64 // exchanges that failed and were retried
 	advertised atomic.Uint64
+	// reported is the received offset the last request carried, and
+	// lastRequest (unix nanos) when the last request started. rxBytes counts
+	// response bytes read off the wire, as they arrive rather than a frame at
+	// a time; rxAtRequest is its value when the last request started.
+	reported    atomic.Uint64
+	lastRequest atomic.Int64
+	rxBytes     atomic.Uint64
+	rxAtRequest atomic.Uint64
 
 	// Written only by the poll loop; atomic so they can be observed.
 	hold atomic.Int64 // time.Duration
@@ -251,6 +261,9 @@ func resolveDial(cfg DialConfig) DialConfig {
 	}
 	if cfg.synRetryBudget <= 0 {
 		cfg.synRetryBudget = synRetryBudget
+	}
+	if cfg.receiveKeepalive <= 0 {
+		cfg.receiveKeepalive = receiveKeepalive
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -319,6 +332,7 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.markOK()
 	c.advertised.Store(uint64(cfg.Window)) // the limit the SYN implied
+	c.lastRequest.Store(time.Now().UnixNano())
 	c.onClose = c.closing
 	return c, nil
 }
@@ -610,7 +624,7 @@ var errStalled = errors.New("httpcarrier: a streamed poll delivered nothing")
 // changes.
 func (c *client) poll() (time.Time, error) {
 	ack := c.ackState()
-	c.advertised.Store(ack.limit)
+	c.noteRequest(ack)
 	hold := time.Duration(c.hold.Load())
 	buffered := c.buffered.Load()
 	pp := pollParams{hold: hold, ack: ack}
@@ -632,10 +646,14 @@ func (c *client) poll() (time.Time, error) {
 		watch = time.AfterFunc(c.cfg.MaxStall, func() { stalled.Store(true); cancel() })
 		defer watch.Stop()
 	}
-	progress := func() {
+	progress := func(n int) {
 		timer.Reset(idle)
 		if watch != nil {
 			watch.Reset(c.cfg.MaxStall)
+		}
+		c.rxBytes.Add(uint64(n))
+		if c.keepaliveTime() {
+			c.poke() // the sender decides whether an ACK is due
 		}
 	}
 	stall := func(err error) error {
@@ -707,16 +725,16 @@ func (c *client) apply(f frame.Frame) error {
 	return nil
 }
 
-// progressReader reports every read that returned bytes.
+// progressReader reports every read that returned bytes, and how many.
 type progressReader struct {
 	r        io.Reader
-	progress func()
+	progress func(n int)
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
 	if n > 0 {
-		p.progress()
+		p.progress(n)
 	}
 	return n, err
 }
@@ -802,7 +820,7 @@ func (c *client) sendLoop() {
 		}
 		out := c.sendable(0, int(c.maxBody.Load())-bodySlack)
 		ack := c.ackState()
-		ackDue := ack.limit-c.advertised.Load() >= uint64(c.cfg.Window)/4
+		ackDue := ack.limit-c.advertised.Load() >= uint64(c.cfg.Window)/4 || c.keepaliveDue(ack)
 		finDue := out.fin && !finSent
 		if len(out.data) == 0 && !finDue && !ackDue {
 			if out.fin && finSent {
@@ -816,7 +834,7 @@ func (c *client) sendLoop() {
 			}
 			continue
 		}
-		c.advertised.Store(ack.limit)
+		c.noteRequest(ack)
 		body := ack.frame().AppendTo(nil)
 		for off := 0; off < len(out.data); off += chunk {
 			end := min(off+chunk, len(out.data))
@@ -838,6 +856,33 @@ func (c *client) sendLoop() {
 			finSent = true
 		}
 	}
+}
+
+// noteRequest records the receive state a request about to start carries.
+func (c *client) noteRequest(ack ackParams) {
+	c.advertised.Store(ack.limit)
+	c.reported.Store(ack.recvd)
+	c.rxAtRequest.Store(c.rxBytes.Load())
+	c.lastRequest.Store(time.Now().UnixNano())
+}
+
+// keepaliveTime reports whether the last request started at least a hold
+// plus receiveKeepalive ago. A request ends at most a hold after it starts,
+// and the broker's idle clock runs from the end of the last one, so until
+// then a session with a request in its usual cycle needs nothing more.
+func (c *client) keepaliveTime() bool {
+	after := time.Duration(c.hold.Load()) + c.cfg.receiveKeepalive
+	return time.Since(time.Unix(0, c.lastRequest.Load())) >= after
+}
+
+// keepaliveDue reports whether bytes have arrived since the last request and
+// it is keepaliveTime: the broker has seen no request while this side was
+// still receiving.
+func (c *client) keepaliveDue(ack ackParams) bool {
+	if c.rxBytes.Load() == c.rxAtRequest.Load() && ack.recvd == c.reported.Load() && ack.limit == c.advertised.Load() {
+		return false
+	}
+	return c.keepaliveTime()
 }
 
 // send posts one sender request and applies the broker's ACK.

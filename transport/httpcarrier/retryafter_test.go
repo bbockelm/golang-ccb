@@ -181,3 +181,29 @@ func TestSynRetryHonoursTheAsk(t *testing.T) {
 		t.Fatalf("retried %v after a Retry-After of 1s", gap)
 	}
 }
+
+// Refusals at the HTTPS carrier's own session limit -- a SYN, and a first
+// request with an ID issued before the limit was reached -- are given times
+// on that limit's own schedule.
+func TestHTTPSSessionLimitIsScheduled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		b.srv.maxSessions = 1
+		b.srv.sched = wscarrier.NewReleaseSchedule(nil, 1) // the bubble's frozen clock
+		ref := wscarrier.NewReleaseSchedule(nil, 1)
+		first, waiting := b.open(t), b.open(t)
+		if rec := b.post(t, first, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusOK {
+			t.Fatalf("the first session's first request answered %d", rec.Code)
+		}
+		<-b.conns
+		for i := range 5 {
+			if rec, want := b.syn(t, bubbleSession{}), secs(ref.Refuse()); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+				t.Fatalf("SYN %d past the HTTPS limit: %d, Retry-After %q; want 503, %q", i, rec.Code, rec.Header().Get("Retry-After"), want)
+			}
+		}
+		if rec, want := b.post(t, waiting, ackParams{limit: DefaultWindow}.frame()), secs(ref.Refuse()); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+			t.Fatalf("a first request past the HTTPS limit: %d, Retry-After %q; want 503, %q", rec.Code, rec.Header().Get("Retry-After"), want)
+		}
+	})
+}

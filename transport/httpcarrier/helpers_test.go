@@ -47,6 +47,8 @@ type serverOpts struct {
 	tight func(remote string) bool
 	// unauthSched is the listener's schedule for pipes not yet authorized.
 	unauthSched *wscarrier.Schedule
+	// expirySlack, if set, shortens a session's idle lifetime.
+	expirySlack time.Duration
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -81,8 +83,9 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 
 			UnauthorizedSchedule: o.unauthSched,
 		},
-		Window: o.window,
-		Tight:  o.tight,
+		Window:      o.window,
+		Tight:       o.tight,
+		expirySlack: o.expirySlack,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)

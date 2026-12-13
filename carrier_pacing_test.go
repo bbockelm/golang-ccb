@@ -240,13 +240,14 @@ func TestCarrierFallbackKeepsTheRetryAfter(t *testing.T) {
 func TestLimitErrorRetryAfter(t *testing.T) {
 	const src = "198.51.100.7"
 	l := lockoutLimits(BanEnforce)
-	l.Default.Connect = Rate{PerSecond: 0.1, Burst: 1}
+	// Pipes are held to the class's connect rate, not the source's.
+	l.Default.ConnectClass = Rate{PerSecond: 0.1, Burst: 2}
 	l.Default.MaxPending = 1
 	a, lm, _ := newAdmitter(t, l, 0)
 	global := wscarrier.NewSchedule(nil, 100)
 
 	tk := mustAdmit(t, a, src+":1")
-	if _, err := a.admit("198.51.100.8:1"); err != nil { // another source: its own buckets
+	if _, err := a.admit("198.51.100.8:1"); err != nil { // another source: its own pending place
 		t.Fatal(err)
 	}
 	_, err := a.admit(src + ":2")
@@ -272,7 +273,7 @@ func TestLimitErrorRetryAfter(t *testing.T) {
 		t.Fatal("a rate refusal is busy")
 	}
 	if d := wscarrier.RetryAfterOf(err); d < 9*time.Second || d > 10*time.Second {
-		t.Fatalf("a rate of 0.1/s asks for %v, want about 10s", d)
+		t.Fatalf("a class rate of 0.1/s asks for %v, want about 10s", d)
 	}
 
 	lockOut(t, lm, "203.0.113.5")

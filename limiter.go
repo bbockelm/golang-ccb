@@ -151,6 +151,12 @@ type policy struct {
 	limits  Limits
 	def     *compiledClass
 	classes []*compiledClass
+
+	// asn is the prefix-to-AS table, if one is loaded, and setClass the
+	// class each of its origin sets belongs to (nil for none), when some
+	// class lists ASNs.
+	asn      *ASNTable
+	setClass []*compiledClass
 }
 
 func compilePolicy(l Limits) (*policy, error) {
@@ -158,17 +164,43 @@ func compilePolicy(l Limits) (*policy, error) {
 		return nil, err
 	}
 	p := &policy{limits: l, def: &compiledClass{name: defaultClassName, lim: l.Default}}
-	for _, c := range l.Classes {
+	byASN := map[uint32]int{}
+	for i, c := range l.Classes {
 		nets := make([]netip.Prefix, len(c.Networks))
 		for i, n := range c.Networks {
 			nets[i] = n.Masked()
 		}
 		p.classes = append(p.classes, &compiledClass{name: c.Name, nets: nets, lim: c.Limits})
+		for _, n := range c.ASNs {
+			byASN[n] = i
+		}
+	}
+	p.asn = l.ASNTable
+	if len(byASN) > 0 {
+		if p.asn == nil {
+			return nil, fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS table is loaded")
+		}
+		p.setClass = make([]*compiledClass, p.asn.numSets())
+		for i := range p.setClass {
+			set := p.asn.set(uint32(i))
+			// An address whose origins are in several classes belongs to
+			// the first of them listed.
+			first := len(p.classes)
+			for _, n := range set {
+				if c, ok := byASN[n]; ok && c < first {
+					first = c
+				}
+			}
+			if first < len(p.classes) {
+				p.setClass[i] = p.classes[first]
+			}
+		}
 	}
 	return p, nil
 }
 
-// classify returns the class whose most specific network contains a.
+// classify returns the class whose most specific network contains a or,
+// when none does, the first class listing one of a's origin ASNs.
 func (p *policy) classify(a netip.Addr) *compiledClass {
 	if !a.IsValid() {
 		return p.def
@@ -184,7 +216,21 @@ func (p *policy) classify(a netip.Addr) *compiledClass {
 			}
 		}
 	}
+	if bestBits < 0 && p.setClass != nil {
+		if c := p.setClass[p.asn.setOf(a)]; c != nil {
+			return c
+		}
+	}
 	return best
+}
+
+// origins returns a's origin ASNs in the policy's prefix-to-AS table, nil
+// when there is no table or it does not list a.
+func (p *policy) origins(a netip.Addr) []uint32 {
+	if p.asn == nil || !a.IsValid() {
+		return nil
+	}
+	return p.asn.Origins(a)
 }
 
 // sourceKey is the address masked to the class's source prefix.
@@ -713,14 +759,17 @@ func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
 	}
-	return l.admitCapacity(ep)
+	return l.admitCapacity(ep, true)
 }
 
 // admitCapacity is admitEndpoint after the lockout check: it refuses while
 // the source, its class or the broker holds too many bytes for what is
 // pending, then takes a place among the source's and the class's pending
-// connections, then a connect token.
-func (l *limiter) admitCapacity(ep endpoint) (func(), error) {
+// connections, then a connect token -- from the source's own bucket too
+// unless perSource is false, as for a carrier pipe: a pipe is one inside
+// broker, and a site of thousands behind one address reconnects all of them
+// at once after a broker restart.
+func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 	if ep.exempt {
 		return func() {}, nil
 	}
@@ -741,7 +790,11 @@ func (l *limiter) admitCapacity(ep endpoint) (func(), error) {
 		}
 		return nil, err
 	}
-	if err := l.take(context.Background(), kindConnect, 0, ep); err != nil {
+	connect := ep
+	if !perSource {
+		connect.noSource = true // the class's and the broker's buckets only
+	}
+	if err := l.take(context.Background(), kindConnect, 0, connect); err != nil {
 		release()
 		return nil, err
 	}
