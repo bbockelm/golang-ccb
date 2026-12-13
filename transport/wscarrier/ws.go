@@ -16,11 +16,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -29,6 +31,12 @@ import (
 
 // DefaultPath is the HTTP path the WebSocket upgrade is served on.
 const DefaultPath = "/ccb/tunnel"
+
+// MarkerHeader is set, to "1", on every response the carrier listener writes.
+// A client uses it to tell the broker's own answer from one an intermediary
+// wrote instead: a refusal from the broker is final, while an upgrade a proxy
+// refused can be retried another way.
+const MarkerHeader = "X-HTC-CCB"
 
 // TokenVerifier validates a client's bearer token and returns an identity string
 // for logging/authorization (e.g. the token subject). A non-nil error rejects the
@@ -90,6 +98,39 @@ type ListenConfig struct {
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	IdleTimeout       time.Duration
+	// Mount, if set, builds a handler for the requests on Path that are not
+	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
+	// how a second carrier shares this listener's port, session limits,
+	// credential check and Accept queue. nil leaves such requests to the
+	// upgrade handler, which refuses them.
+	Mount func(Admission) http.Handler
+}
+
+// Admission is what a handler mounted beside the WebSocket upgrade
+// (ListenConfig.Mount) shares with it.
+type Admission struct {
+	// Path is the listener's carrier path; the mounted handler serves it and
+	// everything below it.
+	Path string
+	// Verify checks a bearer token; nil when the listener serves without one.
+	Verify TokenVerifier
+	// ReadLimit is the listener's resolved WebSocket read limit (see
+	// ListenConfig.ReadLimit): DefaultUnauthReadLimit when it serves without a
+	// token, 0 for unlimited. A mounted carrier bounds its buffers by it.
+	ReadLimit int64
+	// MaxSessions is the listener's session limit (ListenConfig.MaxSessions,
+	// resolved), which a mounted carrier scales its own limits by.
+	MaxSessions int
+	// Acquire claims a session slot for a peer at source (see SourceOf),
+	// reporting whether one was free. Release returns it.
+	Acquire func(source string) bool
+	Release func(source string)
+	// Deliver hands an established pipe to Accept, blocking until it is taken.
+	// It fails, and the caller still owns the pipe, when the listener is
+	// closing or ctx ends first.
+	Deliver func(ctx context.Context, c net.Conn) error
+	// Done is closed when the listener closes.
+	Done <-chan struct{}
 }
 
 // Accept-path limits. See docs/CARRIER_AUTH.md for why each default is what it
@@ -133,6 +174,7 @@ type Listener struct {
 
 	maxSessions  int
 	maxPerSource int
+	mounted      http.Handler
 	mu           sync.Mutex
 	sessions     int
 	perSource    map[string]int
@@ -176,6 +218,24 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, l.handle)
+	if cfg.Mount != nil {
+		l.mounted = cfg.Mount(Admission{
+			Path:        path,
+			Verify:      cfg.Verify,
+			ReadLimit:   readLimit,
+			MaxSessions: maxSessions,
+			Acquire:     l.acquire,
+			Release:     l.release,
+			Deliver:     l.deliver,
+			Done:        ctx.Done(),
+		})
+		// Everything below the path goes to the mounted handler. A path that
+		// already ends in "/" is itself that subtree pattern, and handle
+		// routes its POSTs.
+		if sub := strings.TrimSuffix(path, "/") + "/"; sub != path {
+			mux.Handle(sub, l.mounted)
+		}
+	}
 	l.srv = &http.Server{
 		Handler:           mux,
 		TLSConfig:         cfg.TLS,
@@ -197,8 +257,13 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 }
 
 func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(MarkerHeader, "1")
+	if l.mounted != nil && r.Method == http.MethodPost {
+		l.mounted.ServeHTTP(w, r)
+		return
+	}
 	if l.verify != nil {
-		token := bearerToken(r)
+		token := BearerToken(r)
 		if token == "" {
 			http.Error(w, "missing bearer token", http.StatusUnauthorized)
 			return
@@ -211,7 +276,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 
 	// Claim a slot before the upgrade: once the connection is hijacked there is
 	// no longer an HTTP response to refuse with.
-	source := sourceOf(r)
+	source := SourceOf(r)
 	if !l.acquire(source) {
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
 		return
@@ -249,6 +314,18 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	case <-wc.done:
 	case <-l.ctx.Done():
 		_ = c.Close(websocket.StatusGoingAway, "listener closing")
+	}
+}
+
+// deliver hands c to Accept; see Admission.Deliver.
+func (l *Listener) deliver(ctx context.Context, c net.Conn) error {
+	select {
+	case l.conns <- c:
+		return nil
+	case <-l.ctx.Done():
+		return net.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -354,10 +431,12 @@ func Dial(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 		// Name the route taken: a dial that silently went direct because a proxy
 		// was not configured is otherwise indistinguishable from one the proxy
 		// refused, and on a node with no route out the difference is the diagnosis.
-		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("wscarrier: dial %s (%s): unauthorized (bad or missing token)", cfg.URL, RouteDescription(proxyURL))
+		de := &DialError{URL: cfg.URL, Route: RouteDescription(proxyURL), Err: err}
+		if resp != nil {
+			de.StatusCode = resp.StatusCode
+			de.FromBroker = resp.Header.Get(MarkerHeader) == "1"
 		}
-		return nil, fmt.Errorf("wscarrier: dial %s (%s): %w", cfg.URL, RouteDescription(proxyURL), err)
+		return nil, de
 	}
 	if cfg.ReadLimit != 0 {
 		c.SetReadLimit(cfg.ReadLimit)
@@ -368,14 +447,56 @@ func Dial(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 	return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
 }
 
-// bearerToken extracts the token from an "Authorization: Bearer <token>" header.
-func bearerToken(r *http.Request) string {
+// BearerToken extracts the token from an "Authorization: Bearer <token>" header.
+func BearerToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	const p = "Bearer "
 	if len(h) > len(p) && strings.EqualFold(h[:len(p)], p) {
 		return strings.TrimSpace(h[len(p):])
 	}
 	return ""
+}
+
+// DialError is a failed Dial. StatusCode is the HTTP status the upgrade was
+// answered with, or 0 when no response arrived; FromBroker reports whether that
+// response came from a carrier listener rather than something in the path.
+type DialError struct {
+	URL        string
+	Route      string
+	StatusCode int
+	FromBroker bool
+	Err        error
+}
+
+func (e *DialError) Error() string {
+	if e.StatusCode == http.StatusUnauthorized {
+		return fmt.Sprintf("wscarrier: dial %s (%s): unauthorized (bad or missing token)", e.URL, e.Route)
+	}
+	return fmt.Sprintf("wscarrier: dial %s (%s): %v", e.URL, e.Route, e.Err)
+}
+
+func (e *DialError) Unwrap() error { return e.Err }
+
+// FailedInPath reports whether err is a Dial that something between this node
+// and the broker defeated: an upgrade answered by something other than the
+// broker, or a connection dropped once the upgrade request was on its way. A
+// refusal from the broker itself, or a failure to reach the first hop at all,
+// is not one: a different carrier to the same URL would fare no better.
+func FailedInPath(err error) bool {
+	var de *DialError
+	if !errors.As(err, &de) {
+		return false
+	}
+	if de.StatusCode == http.StatusUpgradeRequired {
+		// The listener answers 426 only to a request that reached it without
+		// its Upgrade headers, which every client sends: something in the path
+		// removed them, though the broker is who answered.
+		return true
+	}
+	if de.StatusCode != 0 {
+		return de.StatusCode != http.StatusSwitchingProtocols && !de.FromBroker
+	}
+	return errors.Is(de.Err, syscall.ECONNRESET) || errors.Is(de.Err, io.EOF) || errors.Is(de.Err, io.ErrUnexpectedEOF)
 }
 
 // connWrap makes closing the pipe unblock the HTTP handler that owns it, and
@@ -435,9 +556,9 @@ func (l *Listener) Sessions() int {
 	return l.sessions
 }
 
-// sourceOf names the peer for per-source accounting. Behind a TLS-intercepting
+// SourceOf names the peer for per-source accounting. Behind a TLS-intercepting
 // proxy every node shares one address, which is why MaxPerSource defaults off.
-func sourceOf(r *http.Request) string {
+func SourceOf(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

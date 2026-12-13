@@ -135,6 +135,7 @@ const evictSample = 16
 type reputation struct {
 	log      *slog.Logger
 	refusals *refusalLog
+	stats    *brokerStats // lockouts started and connections refused
 
 	mu          sync.Mutex
 	pol         *policy
@@ -433,6 +434,11 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	}
 	r.bans[bk] = b
 	ts.lastEnd = b.until
+	if b.observed {
+		r.stats.inc(statLockoutsObserved)
+	} else {
+		r.stats.inc(statLockouts)
+	}
 	return append(fx, r.startEffect(b, reasons, details))
 }
 
@@ -474,6 +480,7 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 	}
 	var fx effects
 	var refuse *ban
+	observed := false
 	for t := range numTracks {
 		bk := banKey{t, key}
 		b := r.bans[bk]
@@ -486,13 +493,18 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 			continue
 		}
 		b.refused++
+		observed = observed || b.observed
 		if !b.observed && (refuse == nil || b.until.After(refuse.until)) {
 			refuse = b
 		}
 	}
 	if refuse == nil {
+		if observed {
+			r.stats.inc(statLockoutRefusalsObserved)
+		}
 		return fx, nil
 	}
+	r.stats.inc(statLockoutRefusals)
 	return fx, &LimitError{
 		What:   "connect",
 		Scope:  scopeLockedOut,

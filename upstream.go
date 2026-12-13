@@ -81,6 +81,7 @@ func SplitNextHops(v string) []string {
 type upstreamHop struct {
 	addr string
 	lis  *ccb.Listener
+	stat int // this upstream's index in the broker's statistics
 
 	mu             sync.Mutex
 	contact        string // the last contact this upstream assigned; kept while it is down
@@ -89,29 +90,18 @@ type upstreamHop struct {
 	registrations  int
 }
 
-// UpstreamState is the state of one upstream registration.
-type UpstreamState string
-
-const (
-	// UpstreamConnecting: the upstream has not registered this broker yet.
-	UpstreamConnecting UpstreamState = "connecting"
-	// UpstreamRegistered: the registration is up.
-	UpstreamRegistered UpstreamState = "registered"
-	// UpstreamDisconnected: the registration was up and has dropped; the
-	// listener is reconnecting.
-	UpstreamDisconnected UpstreamState = "disconnected"
-)
-
 // UpstreamStatus is a snapshot of one upstream registration of an inside CCB.
 type UpstreamStatus struct {
 	// NextHop is the upstream's address as configured.
 	NextHop string
-	State   UpstreamState
+	// State is UpstreamConnecting, UpstreamConnected or UpstreamDisconnected,
+	// as in the collector ad.
+	State string
 	// Contact is the tunnel contact the upstream last assigned ("" before
 	// the first registration). It is kept while the registration is down.
 	Contact string
 	// ConnectedSince is when the current registration came up; zero unless
-	// State is UpstreamRegistered.
+	// State is UpstreamConnected.
 	ConnectedSince time.Time
 	// Reconnects counts registrations after the first.
 	Reconnects int
@@ -123,7 +113,7 @@ func (h *upstreamHop) status() UpstreamStatus {
 	st := UpstreamStatus{NextHop: h.addr, Contact: h.contact}
 	switch {
 	case h.registered:
-		st.State = UpstreamRegistered
+		st.State = UpstreamConnected
 		st.ConnectedSince = h.connectedSince
 	case h.contact != "":
 		st.State = UpstreamDisconnected
@@ -210,6 +200,7 @@ func (s *Server) startUpstream(ctx context.Context) {
 	for _, h := range s.hops {
 		h.lis = s.newUpstreamListener(ctx, h.addr)
 		go func() { _ = h.lis.Run(ctx) }()
+		h.stat = s.stats.addUpstream(h.addr)
 		go s.watchHop(ctx, h)
 	}
 }
@@ -299,6 +290,7 @@ func (s *Server) watchHop(ctx context.Context, h *upstreamHop) {
 			h.contact = c
 		}
 		h.mu.Unlock()
+		s.stats.observeUpstream(h.stat, c)
 		if dropped {
 			s.log.Warn("upstream registration dropped; reconnecting", "upstream", h.addr)
 		}

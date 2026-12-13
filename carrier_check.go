@@ -59,8 +59,8 @@ func (s *Server) CheckCarriers(ctx context.Context) []wscarrier.ProbeResult {
 
 func (s *Server) checkCarrier(ctx context.Context, cc *carrierClient) wscarrier.ProbeResult {
 	var res wscarrier.ProbeResult
-	if cc.ref.scheme == "ws" {
-		res = wscarrier.Probe(ctx, cc.wsDialConfig())
+	if cc.ref.scheme == "ws" || cc.ref.scheme == "https" {
+		res = cc.probeHTTP(ctx)
 		if !res.OK() {
 			// A failed transport stage already names the cause; opening a logical
 			// connection on top of it would only add a confusing second error.

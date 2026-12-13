@@ -264,7 +264,7 @@ func TestTunnelFailoverHungHop(t *testing.T) {
 	waitReady(t, inside, "inside")
 
 	fa.frozen.Store(true)
-	if st := hopState(inside, 0).State; st != UpstreamRegistered {
+	if st := hopState(inside, 0).State; st != UpstreamConnected {
 		t.Fatalf("precondition: hop A is %s, want registered", st)
 	}
 	for i := 0; i < 2; i++ {

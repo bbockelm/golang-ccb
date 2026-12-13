@@ -220,6 +220,17 @@ type Config struct {
 	// direct dial. A proxied carrier must be wss:// (CONNECT). Mirrors config
 	// CCB_CARRIER_PROXY.
 	CarrierProxy func(*http.Request) (*url.URL, error)
+
+	// CarrierFallback lets a wss:// (or ws://) carrier whose upgrade fails in
+	// the path -- answered by something other than the broker, or reset once
+	// sent -- fall back to the HTTPS request/response carrier at the same URL.
+	// Off by default. Mirrors config CCB_CARRIER_FALLBACK = https.
+	CarrierFallback bool
+
+	// CarrierPollHold is how long the HTTPS carrier asks the far broker to hold
+	// a poll with nothing to return. 0 uses httpcarrier.DefaultHold. Mirrors
+	// config CCB_CARRIER_POLL_HOLD.
+	CarrierPollHold time.Duration
 	// CarrierCommandEnv is the environment of a cmd: carrier's child process.
 	// Nil inherits the broker's own, which is what lets ssh find HOME (for
 	// ~/.ssh/config), SSH_AUTH_SOCK and KRB5CCNAME. Mirrors config
@@ -288,6 +299,13 @@ type Config struct {
 	// AuditEvents selects what AuditJournal records. The zero value records
 	// nothing. SetAuditEvents changes it while the server runs.
 	AuditEvents AuditEvents
+
+	// StatsWindow and StatsQuantum set the window the Recent* statistics
+	// cover and the step it advances in (HTCondor's STATISTICS_WINDOW_SECONDS
+	// and STATISTICS_WINDOW_QUANTUM). Zero uses DefaultStatsWindow and
+	// DefaultStatsQuantum.
+	StatsWindow  time.Duration
+	StatsQuantum time.Duration
 
 	// Tracing, if set, is called at the broker's span points (see trace.go).
 	// Nil traces nothing. Its Command hook is installed on the command server
@@ -406,6 +424,8 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+
+	stats *brokerStats // published by PublishStats (see stats.go)
 
 	// What Config.AuditJournal records (see audit_events.go).
 	auditRegistrations atomic.Bool
@@ -528,8 +548,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.LockoutJournal != nil {
 		lim.rep.setJournal(cfg.LockoutJournal)
 	}
+	st := newBrokerStats(cfg.StatsWindow, cfg.StatsQuantum, nil)
+	lim.setStats(st)
 	s := &Server{
 		limits:           lim,
+		stats:            st,
 		cfg:              cfg,
 		log:              cfg.Logger,
 		targets:          map[uint64]*target{},
@@ -719,6 +742,7 @@ func (s *Server) loadReconnects() error {
 			maxID = r.CCBID
 		}
 	}
+	s.noteEndpointsLocked()
 	if maxID > 0 {
 		// Guard against handing out a CCBID that a pre-restart registration may
 		// have been assigned but not yet persisted.
@@ -929,6 +953,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		UpdatedAt: time.Now(),
 	}
 	s.reconnects[t.id] = rec
+	s.noteEndpointsLocked()
 	s.mu.Unlock()
 
 	if s.cfg.ReconnectStore != nil {
@@ -955,6 +980,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		return fmt.Errorf("register: reply: %w", err)
 	}
 	rt.end(TraceOK)
+	if reused {
+		s.stats.inc(statReconnects)
+	}
 	// A source holding a registration is never locked out: it is vouched for
 	// while the registration lives and for a while after.
 	defer s.limits.rep.registered(ep)()
@@ -1032,6 +1060,7 @@ func (s *Server) deliverResult(ad *classad.ClassAd) {
 func (s *Server) removeTarget(id uint64) {
 	s.mu.Lock()
 	delete(s.targets, id)
+	s.noteEndpointsLocked()
 	// Keep the reconnect record (so the target can reclaim its CCBID), but
 	// stamp it so the sweep TTL counts from disconnect.
 	var rec *ReconnectRecord
@@ -1065,6 +1094,7 @@ func (s *Server) SweepReconnects() {
 	for _, id := range stale {
 		delete(s.reconnects, id)
 	}
+	s.noteEndpointsLocked()
 	s.mu.Unlock()
 
 	if s.cfg.ReconnectStore != nil {
@@ -1075,6 +1105,14 @@ func (s *Server) SweepReconnects() {
 	if len(stale) > 0 {
 		s.log.Info("ccb reconnect records swept", "count", len(stale))
 	}
+}
+
+// noteEndpointsLocked updates the endpoint gauges from the tables: targets
+// connected now, and registrations that can still be reclaimed. Called with
+// s.mu held after each change to either.
+func (s *Server) noteEndpointsLocked() {
+	s.stats.gaugeSet(gaugeEndpointsConnected, int64(len(s.targets)))
+	s.stats.gaugeSet(gaugeEndpointsRegistered, int64(len(s.reconnects)))
 }
 
 // parseTargetID parses the CCBID a requester names in a CCB_REQUEST. Per the

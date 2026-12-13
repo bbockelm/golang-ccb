@@ -72,12 +72,12 @@ func (w *segWriter) append(f *frame, dataEnd uint64) error {
 		return os.ErrClosed
 	}
 
-	enc := f.appendTo(nil)
+	enc := f.AppendTo(nil)
 	if w.size > 0 && w.size+int64(len(enc)) > w.maxSeg {
 		if err := w.roll(dataEnd); err != nil {
 			return err
 		}
-		enc = f.appendTo(nil)
+		enc = f.AppendTo(nil)
 	}
 	if _, err := w.f.Write(enc); err != nil {
 		return err
@@ -120,8 +120,8 @@ func (w *segWriter) timedFlush() {
 // holds mu. dataEnd is the cumulative DATA offset at the roll point.
 func (w *segWriter) roll(dataEnd uint64) error {
 	next := w.cur + 1
-	rollFrame := &frame{typ: frameROLL, payload: encodeUint32(next)}
-	if _, err := w.f.Write(rollFrame.appendTo(nil)); err != nil {
+	rollFrame := &frame{Type: frameROLL, Payload: encodeUint32(next)}
+	if _, err := w.f.Write(rollFrame.AppendTo(nil)); err != nil {
 		return err
 	}
 	// The ROLL must reach the server before we stop writing this segment, or the
@@ -222,9 +222,9 @@ func (r *segReader) next() (frame, error) {
 		// Try to decode from carry-over first.
 		if fr, n, err := decodeFrame(r.buf); err == nil {
 			// Copy payload out of the shared buffer before advancing.
-			fr.payload = append([]byte(nil), fr.payload...)
+			fr.Payload = append([]byte(nil), fr.Payload...)
 			r.buf = r.buf[n:]
-			if fr.typ == frameROLL {
+			if fr.Type == frameROLL {
 				if err := r.advance(fr); err != nil {
 					return frame{}, err
 				}
@@ -286,7 +286,7 @@ func (r *segReader) fill() (bool, error) {
 
 // advance moves to the segment named by a ROLL frame.
 func (r *segReader) advance(roll frame) error {
-	next, err := decodeUint32(roll.payload)
+	next, err := decodeUint32(roll.Payload)
 	if err != nil {
 		return err
 	}

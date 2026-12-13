@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/commands"
@@ -431,7 +432,7 @@ func TestTunnelFailoverInbound(t *testing.T) {
 	a.start()
 	eventually(t, "the inside CCB to re-register with A", func() bool {
 		st := hopState(inside, 0)
-		return st.State == UpstreamRegistered && st.Reconnects >= 1
+		return st.State == UpstreamConnected && st.Reconnects >= 1
 	})
 	if got := hopState(inside, 0).Contact; got != tcs[0] {
 		t.Fatalf("upstream A's contact changed across its restart: %q, was %q", got, tcs[0])
@@ -550,7 +551,7 @@ func TestTunnelFailoverCarrierHop(t *testing.T) {
 	if err := reachEP(t, contacts, served); err != nil {
 		t.Fatalf("with the TCP upstream dead: %v", err)
 	}
-	if st := hopState(inside, 1); st.State != UpstreamRegistered {
+	if st := hopState(inside, 1); st.State != UpstreamConnected {
 		t.Fatalf("the carrier upstream is %s, want registered", st.State)
 	}
 }
@@ -637,5 +638,61 @@ func TestTunnelThroughAnInsideCCBWithTwoUpstreams(t *testing.T) {
 		if err := reachEP(t, []addresses.CCBContact{c}, served); err != nil {
 			t.Fatalf("via %s: %v", c.Raw, err)
 		}
+	}
+}
+
+// TestStatsAdListsEveryUpstream: an inside CCB with two upstreams publishes an
+// entry for each in its collector ad, in configured order, and the entry for
+// an upstream that goes down follows it, as UpstreamStatus does.
+func TestStatsAdListsEveryUpstream(t *testing.T) {
+	a := startKillableBroker(t, "127.0.0.1:0", nil)
+	b := startKillableBroker(t, "127.0.0.1:0", nil)
+	_, inside := startMultiInside(t, []string{a.addr, b.addr}, nil)
+	waitReady(t, inside, "inside")
+	tcs := inside.TunnelContacts()
+
+	waitStat(t, inside, "CCBUpstreamsConnected", 2)
+	ad := statsAd(inside)
+	if n := adInt(t, ad, "CCBUpstreamsConfigured"); n != 2 {
+		t.Errorf("CCBUpstreamsConfigured = %d, want 2", n)
+	}
+	entries := func() []*classad.ClassAd {
+		t.Helper()
+		list, err := statsAd(inside).EvaluateAttr("CCBUpstreams").ListValue()
+		if err != nil || len(list) != 2 {
+			t.Fatalf("CCBUpstreams = %v, %v; want two entries", list, err)
+		}
+		out := make([]*classad.ClassAd, len(list))
+		for i, v := range list {
+			if out[i], err = v.ClassAdValue(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+	for i, u := range entries() {
+		addr := []string{a.addr, b.addr}[i]
+		if s, _ := u.EvaluateAttrString("Address"); s != addr {
+			t.Errorf("entry %d Address = %q, want %q", i, s, addr)
+		}
+		if s, _ := u.EvaluateAttrString("State"); s != UpstreamConnected {
+			t.Errorf("entry %d State = %q, want %q", i, s, UpstreamConnected)
+		}
+		if s, _ := u.EvaluateAttrString("Contact"); s != tcs[i] {
+			t.Errorf("entry %d Contact = %q, want %q", i, s, tcs[i])
+		}
+	}
+
+	a.kill()
+	waitStat(t, inside, "CCBUpstreamsConnected", 1)
+	u := entries()
+	if s, _ := u[0].EvaluateAttrString("State"); s != UpstreamDisconnected {
+		t.Errorf("the killed upstream's State = %q, want %q", s, UpstreamDisconnected)
+	}
+	if s, _ := u[1].EvaluateAttrString("State"); s != UpstreamConnected {
+		t.Errorf("the live upstream's State = %q, want %q", s, UpstreamConnected)
+	}
+	if st := hopState(inside, 0).State; st != UpstreamDisconnected {
+		t.Errorf("UpstreamStatus for the killed upstream = %q, want %q", st, UpstreamDisconnected)
 	}
 }

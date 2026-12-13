@@ -8,6 +8,9 @@ throttles live socket counts to ~1) can still tunnel:
 
 1. **WebSocket** — a single long-lived TCP connection to an HTTPS port on the
    outside CCB, token-authenticated, optionally through a site HTTP proxy. (§3.)
+   Where something in the path will not pass a WebSocket upgrade, the **HTTPS
+   request/response carrier** reaches the same port with ordinary POSTs.
+   (§3.3.)
 2. **Filesystem tunnel** — no sockets at all between the brokers: they rendezvous
    through a shared (NFS-like) directory. (§4. The fun one.)
 3. **Command and stdio** — the pipe is a child process's stdin and stdout, so the
@@ -82,6 +85,8 @@ addresses; each gets its own carrier and registration (ADMIN_TUNNELING.md §4.2)
 | `fs:/gpfs/ccb/outbound` | filesystem rendezvous | §4 |
 | `wss://cm.example.org/ccb/tunnel` | WebSocket over TLS | §3 |
 | `ws://cm.example.org/ccb/tunnel` | WebSocket, plaintext (test/dev) | §3 |
+| `https://cm.example.org/ccb/tunnel` | HTTPS request/response | §3.3 |
+| `http://cm.example.org/ccb/tunnel` | the same, plaintext (test/dev, or a forward proxy with no `CONNECT`) | §3.3 |
 | `tcp://host:9700` | raw carrier pipe over TCP | §5.4 |
 | `cmd:ssh bastion htc-ccb -carrier-stdio` | the command's stdin/stdout | §5 |
 | `stdio:` | this process's own stdin/stdout | §5.3 |
@@ -132,7 +137,7 @@ Goal: collapse the node to **one** outbound TCP connection to a public HTTPS
 endpoint, which many networks permit even when arbitrary outbound TCP is blocked.
 Because the inside CCB opens exactly one WebSocket and yamux-muxes everything over
 it, one connection already carries the node's entire CCB footprint — so a plain
-HTTP/1.1 `Upgrade` suffices; HTTP/2 (RFC 8441) is an optional future refinement,
+HTTP/1.1 `Upgrade` suffices; an HTTP/2-only path is served by the HTTPS carrier (§3.3),
 not a requirement.
 
 - **Server** (`wscarrier.Listen`): the outside CCB serves an HTTP(S) endpoint
@@ -273,7 +278,9 @@ walks them in order and reports each separately:
 | `tcp-reachable` | the proxy (or, direct, the endpoint) cannot be reached at all |
 | `proxy-connect` | the proxy refuses to tunnel here: destination ACL, port policy (403), or required authentication (407) |
 | `tls` | the handshake failed; the reported issuer tells an intercepting proxy apart from a misconfiguration |
-| `websocket-upgrade` | the far broker rejected the bearer token |
+| `websocket-upgrade` | the far broker rejected the bearer token, or something in the path refused the upgrade |
+| `session` | (HTTPS carrier) the broker did not open a session: a rejected token, or an answer from something other than the broker |
+| `streaming` | (HTTPS carrier) a warning, not a failure: the path buffers responses |
 | `far-broker-cedar` | the far end answered but is not the expected broker, or the two disagree on credentials |
 
 The last stage is the one no amount of WebSocket success implies: it runs a CEDAR
@@ -287,6 +294,197 @@ broker retries anyway. What protects an EP meanwhile is that an inside CCB
 refuses to register one until it is tunnel-ready, rather than handing out an
 address the pool cannot reach. `htc-ccb -carrier-check` prints the same
 per-stage report and exits non-zero, as a diagnostic to run by hand.
+
+An `https://` carrier runs `session` and `streaming` in place of
+`websocket-upgrade`. A `wss://` carrier runs them after the upgrade, against the
+same endpoint, so one run says whether the HTTPS carrier would work where the
+WebSocket does not:
+
+- The upgrade passes: the HTTPS stages are informational, and their failures are
+  warnings.
+- The upgrade fails in the path and `CCB_CARRIER_FALLBACK = https` is set: if the
+  HTTPS stages pass, the upgrade failure is a warning.
+- Otherwise the upgrade failure stands, and its advice names the HTTPS carrier
+  when that would have worked.
+
+### 3.3 The HTTPS request/response carrier (`transport/httpcarrier`)
+
+A WebSocket needs every hop to pass `Upgrade`. Through a `CONNECT` tunnel that is
+automatic, since the proxy only relays bytes. The HTTPS carrier is for the paths
+where something between the node and the broker reads the HTTP and gets in the
+way:
+
+- a TLS-intercepting proxy (squid `ssl_bump`) that drops or refuses `Upgrade`;
+- an ingress or CDN in front of the broker that does not pass it;
+- a proxy that buffers responses until they are complete;
+- a plain-HTTP forward proxy with no `CONNECT`;
+- an HTTP/2-only path.
+
+It builds the same reliable byte pipe out of ordinary POST exchanges, each a
+complete request and a complete response, and yamux runs on top unchanged.
+
+**Selecting it.** The inside broker's next hop (and upstream) is `https://` instead
+of `wss://`. Nothing changes on the outside broker: the `CCB_CARRIER_LISTEN`
+listener serves both. A `GET` with `Upgrade` goes to the WebSocket handler; a
+`POST` to the carrier path, or to anything below it, goes to the HTTPS carrier.
+Both share the port, the auth mode, the bearer token check, `CCB_CARRIER_MAX_SESSIONS`,
+`CCB_CARRIER_MAX_PER_SOURCE`, pipe probation and the HTTP timeouts.
+`CCB_CARRIER_LISTEN` may itself be spelled `https://` (or `http://`); it means the
+same listener as `wss://` (or `ws://`).
+
+```
+CCB_OUTBOUND_NEXT_HOP = https://cm.example.org/ccb/tunnel
+```
+
+`http://` is plaintext, for tests and for a forward proxy with no `CONNECT`. Such
+a proxy reads every request, so `http://` through a proxy is refused with
+`CCB_CARRIER_AUTH = token`; use `CCB_CARRIER_AUTH = none`. CEDAR still encrypts
+end to end. `CCB_CARRIER_PROXY` and `CCB_CARRIER_PROXY_CREDENTIAL_FILE` work as for
+the WebSocket carrier: `https://` is reached through `CONNECT`, `http://` with
+absolute-URI forward requests. The client offers HTTP/2, directly and through a
+`CONNECT` tunnel.
+
+**Shape.** The client keeps at most two requests in flight:
+
+```
+inside broker                                         outside broker
+  POST /ccb/tunnel     [SYN]              ───────►  new session S
+                       ◄───────  200 [SYN: S, window, max body]
+  POST /ccb/tunnel/S   [POLL recvd, limit] ──────►  held up to H
+                       ◄─────── 200 [HEARTBEAT, ACK, DATA@a.., ...]
+  POST /ccb/tunnel/S   [ACK, DATA@b.., ...] ─────►  appended
+                       ◄───────  200 [ACK]
+```
+
+- The **poll** is held by the broker until it has data for the client or the
+  hold time H runs out. The client sends the next poll as soon as one returns.
+- The **sender** carries the client's data and is answered at once, with an ACK.
+- Downstream data travels only in poll responses.
+
+Over HTTP/1.1 these are two connections (two `CONNECT`s through a proxy); over
+HTTP/2, two streams on one.
+
+**Wire format.** Bodies are sequences of the filesystem tunnel's frames (§4.2),
+whose codec lives in `transport/frame`, plus two frame types:
+
+| type | payload | meaning |
+|---|---|---|
+| `POLL` | hold time (ms), the client's received offset and receive limit, the `HEARTBEAT` interval it wants (ms); flag: buffered mode | asks for downstream data |
+| `KEY` | the session's key | leads the body of every request after the `SYN` |
+| `SYN` | version, window, the broker's largest request body, the session ID and key | opens a session |
+| `ACK` | the sender's received offset and receive limit | flow control and retransmit |
+
+`DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
+Control data is in frames, not query strings. The session ID is 128 random bits
+in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Each
+session also has a key, 256 random bits from the `SYN`'s answer, sent with every
+later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
+body (for a proxy that passes only the headers it knows); a request with neither
+is answered `404`, as for a session that does not exist. Without the key in the
+header, the broker reads only the leading `KEY` frame before answering, whatever
+the session ID. `SYN` bodies are limited to 4 KiB. The source address is not
+pinned, since proxy farms send successive requests from different addresses. Every
+response from the listener carries `X-HTC-CCB: 1`, which is how the client tells
+the broker's own answer from an intermediary's. Responses are `200` with
+`Content-Type: application/octet-stream` and `Cache-Control: no-store`; an
+unknown or expired session is `404` with an `ERROR` frame.
+
+**Reliability.** A request can fail without telling the client whether the broker
+got it: a reset, a `502`, a timeout after the body went out. Byte offsets make
+every request safe to repeat.
+
+- Upstream: the client keeps unacknowledged bytes and sends from the offset the
+  broker last acknowledged. The broker discards bytes it already has. One sender
+  is in flight at a time.
+- Downstream: each `POLL` carries the client's received offset, and the broker
+  answers from it (go-back-N). A response the path lost is sent again by the next
+  poll.
+- A poll arriving while another is held ends the held one, which covers a client
+  that gave up on a poll a proxy was still holding.
+- Each direction has a window, 8 MiB (unauthenticated sessions use the same
+  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`), and
+  `Write` blocks while it is full. Each
+  `ACK` and `POLL` carries the receiver's limit (bytes consumed plus window); data
+  past it is not sent. The window bounds the retransmit buffer on both sides.
+- Transient failures are retried with backoff for 60 s before the pipe fails;
+  any frame that arrives from the broker counts as progress, even in a response
+  that is later cut off. A refusal from the broker (`4xx` with `X-HTC-CCB`), or
+  an `ERROR` frame, fails it at once. The broker sends one in a held poll when it
+  ends the session, including when its listener closes.
+- `Close` still delivers buffered data and a `FIN`, for up to 5 s. The client
+  keeps polling meanwhile, which is how it hears the broker's window open.
+  Closing either end discards its unread data and opens its window, so the other
+  end's remaining data and `FIN` are not held back; the session and its slot end
+  once both `FIN`s have gone, or once the client has acknowledged everything
+  before the broker's `FIN`.
+
+**Streaming and buffered modes.** A streamed poll response is written and flushed
+frame by frame, and ends at H, even while data is flowing, or after 4 MiB of
+data. It begins with a `HEARTBEAT` and carries another every third of the stall
+bound, which the client sets; the interval has a floor of 100 ms. On a path that holds responses back, every
+downstream byte waits for the response it rides in to end, and a yamux keepalive
+answer that waited a full H would outlive its ping. So a streamed poll that
+delivers nothing for the stall bound is dropped, and the client polls in
+buffered mode: the broker ends a response as soon as it has anything to send, so
+latency is one round trip per burst. This holds however the path behaves and
+whenever it changes, mid-session included. One stall may be a hiccup -- a
+retransmitted segment, a pause somewhere -- so the client tries streaming again
+after 30 s, doubling the wait with each stall in a row up to 10 minutes; a
+streamed poll that runs its course starts the count over. A response whose
+first byte arrives only as it ends, after more than a second, is clearer
+evidence, and the client then tries streaming again after 10 minutes.
+
+The stall bound is two fifths of a keepalive ping's wait. yamux waits `min(10 s,
+CCB_CARRIER_KEEPALIVE)` for an answer, so the bound is 4 s by default and shrinks
+with a short keepalive. A byte held back reaches the client at most the bound
+plus a round trip after it was written (the stall, then a buffered poll), and an
+answer to a ping first crosses half a round trip the other way, which leaves a
+round trip of up to two fifths of the ping wait for the path. A slow path that
+streams is unaffected: its bytes keep arriving, however late the first.
+
+**Hold time.** H is 25 s by default (`CCB_CARRIER_POLL_HOLD`), below the 30–60 s
+idle timeouts of common load balancers. If held polls fail at a consistent elapsed
+time, the client lowers H to 80% of it, and tries the configured H again after
+10 minutes. Each write of a response must complete within 30 s, so a client
+that stops reading does not hold its session. A quiet tunnel costs one request
+per H, plus one sender request per yamux keepalive.
+
+**Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
+session ID stands for it. A session reaches `Accept` with its first request after
+the `SYN`. One never used (its `SYN` answer lost) is reclaimed after 10 s.
+Sessions opened with a verified token are bounded only by
+`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have a limit of their
+own while not yet in use, a quarter of `CCB_CARRIER_MAX_SESSIONS` (at least 64),
+each still holding a shared slot. There is no built-in limit per address, since
+behind a site proxy or an ingress every node arrives from one;
+`CCB_CARRIER_MAX_PER_SOURCE`, when set, counts sessions not yet in use like any
+other. A `SYN` past a limit is answered `503` with `Retry-After`, and the client
+retries it after that long, with jitter, for up to 10 s before the dial fails, so
+a burst of nodes redialling after a broker restart gets in within seconds. A
+session with no request for 2H + 30 s expires, and its pipe fails as a dropped
+WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
+capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
+a load balancer in front of several brokers must route by the session path.
+
+**Throughput.** Upstream is one request of up to the body cap in flight, so about
+20 MiB/s at a 50 ms round trip through a proxy. Downstream, a streamed poll is
+limited only by the 4 MiB response cap; buffered mode moves up to 4 MiB per round
+trip. Unauthenticated, the 1 MiB window bounds both directions: about 10 MiB/s
+each way with 50 ms added per exchange on loopback.
+
+**Redirects** are not followed. A carrier request answered with one fails, naming
+where it pointed; the health check's `session` stage says so.
+
+**Fallback.** With `CCB_CARRIER_FALLBACK = https`, a `wss://` next hop whose
+upgrade fails in the path retries the same URL as an HTTPS carrier, and logs the
+switch with its reason. "In the path" means a non-`101` answer without
+`X-HTC-CCB`; a `426` from the broker, which it sends only when the upgrade
+arrived without its `Upgrade` headers (an ingress or proxy removed them); or a
+connection reset once the upgrade was sent. Any other refusal from the broker
+does not fall back. After the switch, redials use the HTTPS carrier for an
+hour; the first redial after that tries the WebSocket again. A working pipe is
+never torn down to do so. Off by default: the health check, which applies the
+same test, reports when it would help.
 
 ---
 
@@ -1140,7 +1338,9 @@ first dial.
 
 ## 7. Package layout (`transport/fstun`)
 
-- `frame.go` — types, header/CRC encode+decode, partial-frame detection.
+- `frame.go` — fstun's names for the shared codec in `transport/frame` (types,
+  header/CRC encode+decode, partial-frame detection), which the HTTPS carrier
+  uses too.
 - `seglog.go` — segment writer (append/rotate/reap) and reader (sequential across
   segments, partial-tail tolerant, `ROLL`-following).
 - `conn.go` — the `net.Conn`: SYN handshake, DATA read/write, window backpressure,

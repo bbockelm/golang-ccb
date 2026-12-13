@@ -17,6 +17,8 @@ func TestParseCarrierRef(t *testing.T) {
 		{"filesystem", "fs:/gpfs/pool/ccb", carrierRef{scheme: "fs", path: "/gpfs/pool/ccb"}, false},
 		{"websocket", "wss://cm.example.org/ccb/tunnel", carrierRef{scheme: "ws", url: "wss://cm.example.org/ccb/tunnel", tls: true}, false},
 		{"websocket plaintext", "ws://cm.example.org/ccb/tunnel", carrierRef{scheme: "ws", url: "ws://cm.example.org/ccb/tunnel"}, false},
+		{"https", "https://cm.example.org/ccb/tunnel", carrierRef{scheme: "https", url: "https://cm.example.org/ccb/tunnel", tls: true}, false},
+		{"https plaintext", "http://cm.example.org/ccb/tunnel", carrierRef{scheme: "https", url: "http://cm.example.org/ccb/tunnel"}, false},
 		{"raw tcp", "tcp://127.0.0.1:9700", carrierRef{scheme: "tcp", addr: "127.0.0.1:9700"}, false},
 		{"command", "cmd:ssh bastion htc-ccb -carrier-stdio", carrierRef{scheme: "cmd", argv: "ssh bastion htc-ccb -carrier-stdio"}, true},
 		{"command is trimmed", "cmd:  ssh bastion  ", carrierRef{scheme: "cmd", argv: "ssh bastion"}, true},
