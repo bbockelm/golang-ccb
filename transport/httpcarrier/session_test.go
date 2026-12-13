@@ -715,3 +715,18 @@ func TestConcurrentFirstRequestsMakeOneSession(t *testing.T) {
 		t.Fatalf("the same ID once a slot is free answered %d", rec.Code)
 	}
 }
+
+// A first request after the listener closed leaves no session or slot behind.
+func TestFirstRequestAfterTheListenerClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		s := b.open(t)
+		close(b.done)
+		synctest.Wait()
+		b.post(t, s, ackParams{limit: DefaultWindow}.frame())
+		synctest.Wait()
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatalf("a first request after the listener closed left %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
+		}
+	})
+}

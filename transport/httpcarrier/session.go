@@ -292,6 +292,11 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	if time.Now().After(expiry) {
 		return nil, errSessionUnknown
 	}
+	select {
+	case <-s.cfg.Admission.Done:
+		return nil, errSessionUnknown // the listener has closed: no new sessions
+	default:
+	}
 	source := wscarrier.SourceOf(r)
 	s.mu.Lock()
 	if sess := s.sessions[id]; sess != nil {
