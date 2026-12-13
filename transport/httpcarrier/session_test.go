@@ -282,9 +282,11 @@ func TestRequestsWithoutTheKeyDoNotKeepASessionAlive(t *testing.T) {
 		s := b.open(t)
 		b.post(t, s, pollFrame(time.Second))
 		<-b.conns
+		wrong := []byte(s.key)
+		wrong[0] ^= 1 // never the session's key, whatever it is
 		start := time.Now()
 		for time.Since(start) < 2*time.Second+expirySlack+5*time.Second {
-			b.post(t, bubbleSession{path: s.path, key: "ff" + s.key[2:]}, ackParams{limit: DefaultWindow}.frame())
+			b.post(t, bubbleSession{path: s.path, key: string(wrong)}, ackParams{limit: DefaultWindow}.frame())
 			time.Sleep(time.Second)
 		}
 		synctest.Wait()
