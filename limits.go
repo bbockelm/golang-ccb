@@ -200,8 +200,15 @@ type Limits struct {
 	// error if a class lists ASNs; otherwise the Server runs without a table.
 	ASNFiles []string
 	// ASNTable is the prefix-to-AS table classes with ASNs are matched
-	// against. Leave it nil to have the Server load ASNFiles.
+	// against. Leave it nil to have the Server load ASNFiles and the files
+	// ASNDownload keeps.
 	ASNTable *ASNTable
+	// ASNDownload has the Server download the prefix-to-AS files, and the
+	// AS organizations file, itself. With ASNDownload.Prefixes on the table
+	// is built from the downloaded files and ASNFiles together, and the
+	// Server starts without a table when there is none yet: classes with
+	// ASNs then match no source until the first download.
+	ASNDownload ASNDownload
 
 	// MaxWait is how long a register, request or proxy-connect over its rate
 	// may queue for a token before it is refused. Queueing smooths a burst
@@ -308,8 +315,12 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
-	if anyASN && l.ASNTable == nil && len(l.ASNFiles) == 0 {
-		return fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS data is configured (%s)", knobASNFiles)
+	if anyASN && l.ASNTable == nil && len(l.ASNFiles) == 0 && !l.ASNDownload.Prefixes {
+		return fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS data is configured (%s or %s)",
+			knobASNFiles, knobASNDownload)
+	}
+	if err := l.ASNDownload.validate(); err != nil {
+		return err
 	}
 	for _, r := range []Rate{l.Total.Connect, l.Total.Register, l.Total.Request, l.Total.ProxyConnect, l.Total.Bandwidth} {
 		if err := r.validate("total"); err != nil {
@@ -415,6 +426,9 @@ func (l *Limits) Describe() []string {
 		i := t.Info()
 		lines = append(lines, fmt.Sprintf("asn table: %d IPv4 and %d IPv6 prefixes, %d skipped lines, data from %s, loaded %s",
 			i.PrefixesV4, i.PrefixesV6, i.Skipped, i.OldestData().UTC().Format(time.RFC3339), i.LoadedAt.UTC().Format(time.RFC3339)))
+	}
+	if l.ASNDownload.active() {
+		lines = append(lines, l.ASNDownload.describe())
 	}
 	t := l.Total
 	lines = append(lines, "total: "+joinParts(
