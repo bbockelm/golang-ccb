@@ -1,6 +1,7 @@
 package wscarrier
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"testing"
@@ -57,6 +58,88 @@ func TestScheduleSpreadsRefusals(t *testing.T) {
 	nilS.Held(time.Second)
 	if d := nilS.Refuse(); d != DefaultRetryAfter {
 		t.Fatalf("a nil Schedule gave %v", d)
+	}
+}
+
+// A hold of zero is a sample like any other: places let go at once are
+// spaced not at all.
+func TestScheduleCountsAZeroHold(t *testing.T) {
+	clk := newFakeClock()
+	s := NewSchedule(clk.now, 100)
+	s.Held(0)
+	if a, b := s.Refuse(), s.Refuse(); a != b {
+		t.Fatalf("places let go at once spaced refusals %v apart", b-a)
+	}
+}
+
+// A schedule for places held a long time -- sessions -- spaces refusals at
+// the rate places have lately been let go, not at capacity over the average
+// of the holds that ended, which leaves out those still held.
+func TestReleaseScheduleFollowsReleases(t *testing.T) {
+	clk := newFakeClock()
+	s := NewReleaseSchedule(clk.now, 1024)
+	for range 120 { // 120 let go in the last instant, after short holds
+		s.Held(time.Second)
+	}
+	// 120 over the minute's window: 2 a second.
+	if a, b := s.Refuse(), s.Refuse(); b-a != spacing(2) {
+		t.Fatalf("refusals %v apart, want %v at two releases a second", b-a, spacing(2))
+	}
+	clk.advance(10 * time.Minute)
+	if a, b := s.Refuse(), s.Refuse(); b-a != spacing(minAdmitRate) {
+		t.Fatalf("with no recent releases, refusals %v apart, want the floor's %v", b-a, spacing(minAdmitRate))
+	}
+}
+
+// SetCapacity applies a reconfigured limit to the spacing.
+func TestScheduleSetCapacity(t *testing.T) {
+	clk := newFakeClock()
+	s := NewSchedule(clk.now, 100)
+	s.Held(time.Second)
+	s.SetCapacity(200)
+	if a, b := s.Refuse(), s.Refuse(); b-a != spacing(200) {
+		t.Fatalf("after SetCapacity(200), refusals %v apart, want %v", b-a, spacing(200))
+	}
+}
+
+// Each source refused at its own cap has its own schedule; one source's
+// refusals do not move another's. The table is bounded: once full, a new
+// source is told the default, and sources whose refusals are behind them
+// are forgotten -- at most once a second, so a refusal does not scan the
+// table each time.
+func TestSourceSchedules(t *testing.T) {
+	clk := newFakeClock()
+	ss := NewSourceSchedules(clk.now, 3)
+	for range 50 {
+		ss.Refuse("busy", 1)
+	}
+	if d := ss.Refuse("quiet", 1); d != MinRetryAfter {
+		t.Fatalf("another source was told %v after one source's refusals", d)
+	}
+	ss.Refuse("third", 1)
+	if d := ss.Refuse("fourth", 1); d != DefaultRetryAfter || ss.Len() != 3 {
+		t.Fatalf("a source past a full table was told %v (%d kept)", d, ss.Len())
+	}
+	// "quiet" and "third" are behind them a second on; "busy" is not.
+	clk.advance(2 * time.Second)
+	ss.Refuse("fifth", 1)
+	if ss.Len() != 2 {
+		t.Fatalf("%d sources kept after the sweep, want busy and fifth", ss.Len())
+	}
+	// Full again: within the second no sweep runs, however many refusals.
+	ss.Refuse("sixth", 1)
+	ss.mu.Lock()
+	swept := ss.swept
+	ss.mu.Unlock()
+	clk.advance(500 * time.Millisecond)
+	for i := range 100 {
+		ss.Refuse(fmt.Sprintf("new %d", i), 1)
+	}
+	ss.mu.Lock()
+	again := ss.swept
+	ss.mu.Unlock()
+	if again != swept {
+		t.Fatal("the table was swept again within a second")
 	}
 }
 

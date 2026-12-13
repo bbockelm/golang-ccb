@@ -103,16 +103,19 @@ Requests within an established HTTPS carrier session are not admitted again.
 
 A refusal because a limit on what is held at once is full is given a time on
 that limit's schedule: the first refusal is told one second, and each later
-one a little more, at the rate the limit can admit pipes -- its size over how
-long a place in it has lately been held -- so that when every inside broker
-reconnects at once they are told to come back spread over the time the
-broker needs, at most five minutes. The carrier's session limit and its
-limit on pipes not yet authorized each have their own schedule; a source's
-own caps (the two above) have one per source, so one source's refusals do
-not set any other source's `Retry-After`. A refusal on a connect rate a
-class or the whole broker shares is likewise given times spread at that
-rate. Inside brokers wait at least the `Retry-After` before opening another
-pipe.
+one a little more, at the rate the limit can admit pipes, so that inside
+brokers reconnecting at once are told to come back spread out, at most ten
+seconds away. For the limit on pipes not yet authorized, and a source's own
+caps, that rate is the limit's size over how long a place in it has lately
+been held; for the session limit, whose sessions may last days, it is how
+often sessions have lately ended. The carrier's session limit and its limit
+on pipes not yet authorized each have their own schedule; a source's own
+caps (the two above, and `CCB_CARRIER_MAX_PER_SOURCE`) have one per source,
+so one source's refusals do not set any other source's `Retry-After`. A
+carrier pipe refused on a connect rate a class or the whole broker shares
+is likewise given a time spread at that rate; TCP connections refused there
+are told nothing and take no place in it. Inside brokers wait at least the
+`Retry-After` before opening another pipe.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until

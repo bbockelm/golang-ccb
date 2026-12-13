@@ -160,14 +160,21 @@ type Admission struct {
 	Admit    func(remote string) (Ticket, error)
 	Screen   func(remote string) error
 	Rejected func(remote string, why Rejection)
-	// SessionSchedule and UnauthorizedSchedule are the listener's schedules
-	// for refusals at its session limit and at its limit on pipes not yet
-	// authorized. A mounted carrier refused at either sends the Retry-After
-	// it gives -- for an Admit refusal that is Busy, UnauthorizedSchedule's,
-	// through RetryAfterFor -- and tells it how long each place it held was
-	// held.
-	SessionSchedule      *Schedule
+	// SessionRefused is the Retry-After for a peer at source refused a
+	// session slot (Acquire or Available failed): on the session limit's
+	// schedule, or, when the source is at its own MaxPerSource, on the
+	// source's. SessionHeld tells those schedules a slot was let go after
+	// being held for d.
+	SessionRefused func(source string) time.Duration
+	SessionHeld    func(source string, d time.Duration)
+	// UnauthorizedSchedule is the schedule for refusals at the limit on
+	// pipes not yet authorized, and for an Admit refusal that is Busy
+	// (through RetryAfterFor). A mounted carrier tells it how long each such
+	// place was held. With a token that limit never refuses, and the
+	// schedule is not used.
 	UnauthorizedSchedule *Schedule
+	// Now is the listener's clock.
+	Now func() time.Time
 	// Deliver hands an established pipe to Accept, blocking until it is taken.
 	// It fails, and the caller still owns the pipe, when the listener is
 	// closing or ctx ends first.
@@ -384,6 +391,7 @@ type Listener struct {
 	admit                     func(remote string) (Ticket, error)
 	rejected                  func(remote string, why Rejection)
 	sessionSched, unauthSched *Schedule
+	sourceScheds              *SourceSchedules
 }
 
 // UnauthorizedLimit is how many pipes whose peers are not yet authorized a
@@ -435,8 +443,9 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	if cfg.MaxUnauthorized > 0 {
 		l.maxUnauthorized = cfg.MaxUnauthorized
 	}
-	l.sessionSched = NewSchedule(cfg.Clock, maxSessions)
+	l.sessionSched = NewReleaseSchedule(cfg.Clock, maxSessions)
 	l.unauthSched = NewSchedule(cfg.Clock, l.maxUnauthorized)
+	l.sourceScheds = NewSourceSchedules(cfg.Clock, MaxSourceSchedules)
 	l.authReadLimit = -1 // unlimited: an authorized peer, yamux-bounded
 	if cfg.ReadLimit > 0 {
 		l.authReadLimit = cfg.ReadLimit
@@ -457,8 +466,10 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 			Admit:                cfg.Admit,
 			Screen:               cfg.Screen,
 			Rejected:             cfg.Rejected,
-			SessionSchedule:      l.sessionSched,
+			SessionRefused:       l.sessionRefused,
+			SessionHeld:          l.sessionHeld,
 			UnauthorizedSchedule: l.unauthSched,
+			Now:                  l.sessionSched.Now,
 			Deliver:              l.deliver,
 			Done:                 ctx.Done(),
 		})
@@ -529,7 +540,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	source := SourceOf(r)
 	if !l.acquire(source) {
 		ticket.Done()
-		SetRetryAfter(w.Header(), l.sessionSched.Refuse())
+		SetRetryAfter(w.Header(), l.sessionRefused(source))
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
 		return
 	}
@@ -559,7 +570,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), ticket: ticket}
 	wc.release = func() {
 		l.release(source)
-		l.sessionSched.Held(l.sessionSched.Now().Sub(admitted))
+		l.sessionHeld(source, l.sessionSched.Now().Sub(admitted))
 	}
 	if l.verify != nil {
 		wc.authorized.Store(true)
@@ -883,6 +894,27 @@ func (l *Listener) acquire(source string) bool {
 	l.sessions++
 	l.perSource[source]++
 	return true
+}
+
+// MaxSourceSchedules bounds the sources a listener keeps a Retry-After
+// schedule for, for refusals at MaxPerSource.
+const MaxSourceSchedules = 4096
+
+// sessionRefused is Admission.SessionRefused.
+func (l *Listener) sessionRefused(source string) time.Duration {
+	l.mu.Lock()
+	perSource := l.sessions < l.maxSessions && l.maxPerSource > 0 && l.perSource[source] >= l.maxPerSource
+	l.mu.Unlock()
+	if perSource {
+		return l.sourceScheds.Refuse(source, l.maxPerSource)
+	}
+	return l.sessionSched.Refuse()
+}
+
+// sessionHeld is Admission.SessionHeld.
+func (l *Listener) sessionHeld(source string, d time.Duration) {
+	l.sessionSched.Held(d)
+	l.sourceScheds.Held(source, d)
 }
 
 // available reports whether acquire would succeed for source now.

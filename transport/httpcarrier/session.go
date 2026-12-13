@@ -60,6 +60,10 @@ type Server struct {
 	// used holds the IDs of sessions created, until each ID's expiry, so an ID
 	// starts a session once.
 	used *usedIDs
+	// usedWaiting counts the first requests told to come back for a place in
+	// a full used set, less those places freed since: each is told the time
+	// the next one frees.
+	usedWaiting int
 }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
@@ -149,8 +153,7 @@ func (sess *session) freeUnauthorized() {
 	sess.mu.Unlock()
 	if free := sess.srv.cfg.Admission.FreeUnauthorized; held && free != nil {
 		free()
-		sched := sess.srv.cfg.Admission.UnauthorizedSchedule
-		sched.Held(sched.Now().Sub(sess.created))
+		sess.srv.cfg.Admission.UnauthorizedSchedule.Held(sess.srv.now().Sub(sess.created))
 	}
 }
 
@@ -285,7 +288,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// a slot taken and the session made. A broker with no slot free says so
 	// now, though, rather than at the first request.
 	if avail := s.cfg.Admission.Available; avail != nil && !avail(wscarrier.SourceOf(r)) {
-		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.SessionSchedule.Refuse())
+		wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
@@ -297,11 +300,36 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
 }
 
+// now is the listener's clock.
+func (s *Server) now() time.Time {
+	if s.cfg.Admission.Now != nil {
+		return s.cfg.Admission.Now()
+	}
+	return time.Now()
+}
+
+// sessionRefused is the Retry-After for a peer at source refused a session
+// slot.
+func (s *Server) sessionRefused(source string) time.Duration {
+	if f := s.cfg.Admission.SessionRefused; f != nil {
+		return f(source)
+	}
+	return wscarrier.DefaultRetryAfter
+}
+
 // reject reports a request refused for its credential or its form.
 func (s *Server) reject(r *http.Request, why wscarrier.Rejection) {
 	if f := s.cfg.Admission.Rejected; f != nil {
 		f(r.RemoteAddr, why)
 	}
+}
+
+// usedFullWait is the Retry-After for a first request refused because the
+// used set is full: the time the next place in it frees, after those already
+// promised. The caller holds s.mu.
+func (s *Server) usedFullWait(now time.Time) time.Duration {
+	s.usedWaiting++
+	return s.used.untilFreed(now, s.usedWaiting)
 }
 
 // newSessionID returns a session ID that expires at expiry: 16 random bytes,
@@ -384,7 +412,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		return nil, errSessionUnknown
 	}
 	if s.used.full() {
-		wait := s.used.untilFree(now)
+		wait := s.usedFullWait(now)
 		s.mu.Unlock()
 		return nil, &usedFullError{wait} // until some used IDs expire
 	}
@@ -408,7 +436,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		return nil, errSessionUnknown
 	}
 	if s.used.full() {
-		wait := s.used.untilFree(now)
+		wait := s.usedFullWait(now)
 		s.mu.Unlock()
 		ticket.Done()
 		return nil, &usedFullError{wait}
@@ -433,7 +461,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		source:   source,
 		srv:      s,
 		lastSeen: time.Now(),
-		created:  s.cfg.Admission.SessionSchedule.Now(),
+		created:  s.now(),
 		pollCh:   make(chan struct{}),
 		ticket:   ticket,
 	}
@@ -537,7 +565,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet authorized")
 			case errors.Is(err, errBusy):
-				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.SessionSchedule.Refuse())
+				wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 			default:
 				unknown()
@@ -905,7 +933,9 @@ func (s *Server) remove(sess *session, err error) {
 	}
 	sess.freeUnauthorized()
 	s.cfg.Admission.Release(sess.source)
-	s.cfg.Admission.SessionSchedule.Held(s.cfg.Admission.SessionSchedule.Now().Sub(sess.created))
+	if held := s.cfg.Admission.SessionHeld; held != nil {
+		held(sess.source, s.now().Sub(sess.created))
+	}
 	sess.ticket.Done()
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }
@@ -935,7 +965,8 @@ func (s *Server) janitor() {
 					stale = append(stale, sess)
 				}
 			}
-			s.used.prune(now)
+			freed := s.used.prune(now)
+			s.usedWaiting = max(s.usedWaiting-freed, 0)
 			s.mu.Unlock()
 			for _, sess := range stale {
 				s.remove(sess, errSessionExpired)
