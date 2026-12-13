@@ -1032,10 +1032,14 @@ holds one tunnel.
   minutes.
 - **Tunnels that never authorize.** Each address may have
   `CCB_LIMIT_PIPE_CHURN_RATE` tunnels a second (50, burst 2000) close before
-  they are authorized; past that it is refused new tunnels until the bucket
-  refills. A tunnel that is authorized costs nothing however often it
-  reconnects, so only a site whose glideins mostly fail to authorize reaches
-  it.
+  they are authorized, within the probation plus 10 s of opening; past that
+  it is refused new tunnels until the bucket refills, at most 40 s. A tunnel
+  that is authorized, one the broker refused for its own limits, and one
+  that lived longer cost nothing, and nothing is counted while the broker is
+  saturated or while a glidein behind the address has been authorized
+  lately. So a site reaches it only if its glideins fail to authorize faster
+  than 50 a second, past a burst of 2000, while none behind its address has
+  been authorized lately.
 - **File descriptors.** Plan for one per WebSocket or `tcp://` tunnel, one or
   two per HTTPS session, one per daemon registered over plain TCP, and one per
   relayed connection's TCP end (two for a relay with neither end on a
@@ -1048,7 +1052,10 @@ holds one tunnel.
   96 KiB and 9 goroutines, for both ends together in one process; the
   broker's part is less. Budget up to 1.3 GiB for the 14,000 tunnels of the
   example and 3 GiB at the `CCB_CARRIER_MAX_SESSIONS` limit, plus what
-  relayed connections buffer.
+  relayed connections buffer. A tunnel not yet authorized that holds the
+  most refused streams it may (see
+  [RATE_LIMITS.md](RATE_LIMITS.md#carrier-pipes)) costs about 5 MiB more:
+  about 5 GiB if all 1024 allowed by `CCB_CARRIER_MAX_UNAUTHORIZED` did.
 
 ## 8. Security
 

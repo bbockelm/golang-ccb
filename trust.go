@@ -203,6 +203,9 @@ type trustStore struct {
 	// describe gives the class and origins of an address for a record; set
 	// by the limiter, and called with no lock held.
 	describe func(netip.Addr) (class string, asns []uint32)
+	// orgs is the AS organizations table for log lines, set by the limiter
+	// before use; nil, or returning nil, for none.
+	orgs func() *ASNOrgTable
 
 	path      string
 	dirty     bool // learned, demoted or forgotten since the last save
@@ -382,7 +385,7 @@ func (t *trustStore) knownEffect(a netip.Addr, cause string) func() {
 		class, asns := describeAddr(describe, a)
 		if log != nil {
 			log.Info("address block is now known", withASN([]any{"block", b.String(), "class", class,
-				"peer", a.String(), "cause", cause}, asns)...)
+				"peer", a.String(), "cause", cause}, asns, t.orgTable())...)
 		}
 		if j == nil {
 			return
@@ -403,6 +406,14 @@ func (t *trustStore) recorder() (audit.AppRecorder, *slog.Logger, func(netip.Add
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.journal, t.log, t.describe
+}
+
+// orgTable is the AS organizations table for log lines, or nil.
+func (t *trustStore) orgTable() *ASNOrgTable {
+	if t.orgs == nil {
+		return nil
+	}
+	return t.orgs()
 }
 
 func describeAddr(f func(netip.Addr) (string, []uint32), a netip.Addr) (string, []uint32) {
@@ -457,7 +468,7 @@ func (t *trustStore) lockout(a netip.Addr, source string) func() {
 		if log != nil {
 			log.Warn("address block is no longer known: its sources keep being locked out",
 				withASN([]any{"block", b.String(), "class", class, "lockouts", nLock, "sources", nSrc,
-					"successes", succ, "relearn_after", until.UTC().Format(time.RFC3339)}, asns)...)
+					"successes", succ, "relearn_after", until.UTC().Format(time.RFC3339)}, asns, t.orgTable())...)
 		}
 		if j == nil {
 			return
@@ -517,7 +528,7 @@ func (t *trustStore) sweep() effects {
 			if log != nil {
 				log.Info("address block forgotten: no authorization from it for 30 days",
 					withASN([]any{"block", g.b.String(), "class", class,
-						"last_success", g.last.UTC().Format(time.RFC3339)}, asns)...)
+						"last_success", g.last.UTC().Format(time.RFC3339)}, asns, t.orgTable())...)
 			}
 			if j == nil {
 				return

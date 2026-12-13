@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -786,5 +787,58 @@ func TestKnownBlocksLoggedWithoutTable(t *testing.T) {
 	}
 	if len(lc.linesWith("known address blocks blocks=0 asn_table=none")) != 1 {
 		t.Fatal("no line saying there is no table")
+	}
+}
+
+// A new prefix-to-AS table put in force at run time (a download) recounts
+// the known ASNs by it, and what was counted against an ASN key under the
+// old table is given back under that key.
+func TestASNTableSwap(t *testing.T) {
+	l := tierLimits()
+	l.ASNTable = parseTable(t, asnTierData)
+	lm, _, _ := newRepLimiter(t, l)
+	makeKnown(lm, "198.51.100.1")
+	if got := lm.blocks.knownASNs(); !slices.Equal(got, []string{"AS64501"}) {
+		t.Fatalf("known ASNs %v", got)
+	}
+	release, err := admitHold(lm, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := lm.newByteAccount(ep("192.0.2.2"), "")
+	mustReserve(t, acct, 4096)
+
+	l2 := l
+	l2.ASNTable = parseTable(t, "198.51.100.0\t24\t64999\n192.0.0.0\t16\t65000\n")
+	p2, err := compilePolicy(l2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm.setTable(p2)
+	if got := lm.blocks.knownASNs(); !slices.Equal(got, []string{"AS64999"}) {
+		t.Fatalf("known ASNs after the swap %v, want AS64999", got)
+	}
+	if _, err := admitHold(lm, "192.0.2.3"); err != nil {
+		t.Fatal(err)
+	}
+	lm.mu.Lock()
+	n := lm.counts[countKey{kind: kindPending, scope: scopeASN, class: defaultClassName, source: "AS65000"}]
+	lm.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d counted under the new key, want 1", n)
+	}
+	release()
+	acct.close()
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	for k := range lm.counts {
+		if k.source == "AS64500" {
+			t.Fatalf("a count under the old key was left behind: %v", lm.counts)
+		}
+	}
+	for k := range lm.bytes {
+		if k.source == "AS64500" {
+			t.Fatalf("bytes under the old key were left behind: %v", lm.bytes)
+		}
 	}
 }

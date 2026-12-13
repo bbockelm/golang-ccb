@@ -793,3 +793,44 @@ func TestPipesSkipClassPending(t *testing.T) {
 		t.Fatal("a third TCP connection was admitted past a class pending cap of 2")
 	}
 }
+
+// A pipe the broker closes because it refused the pipe bytes at a class's
+// cap, while its source held no more than its fair share, spends none of
+// its source's pipe churn: the broker closed it. One refused for its fair
+// share does.
+func TestCapacityClosureSpendsNoPipeChurn(t *testing.T) {
+	l := churnLimits()
+	l.Default.MaxPendingBytesClass = 8 * mib
+	a, lm, _ := newAdmitter(t, l, 0)
+	// The class nearly full, by sources holding little each.
+	for i := range 8 {
+		n := mib
+		if i == 7 {
+			n = mib - 100
+		}
+		mustReserve(t, lm.newByteAccount(ep(fmt.Sprintf("198.51.100.%d", 20+i)), ""), n)
+	}
+	const src = "198.51.100.7"
+	for i := range 5 {
+		tk := mustAdmit(t, a, fmt.Sprintf("%s:%d", src, i+1))
+		tk.Established()
+		refusedAt(t, tk.Reserve(1000), scopeClass, true)
+		tk.Done()
+	}
+	if tokens := churnTokens(lm, src); tokens < 2.9 {
+		t.Fatalf("%.2f tokens left after pipes closed for capacity, want all 3", tokens)
+	}
+
+	l2 := churnLimits()
+	l2.Default.MaxPendingBytesClass = 8 * mib
+	a2, lm2, _ := newAdmitter(t, l2, 0)
+	mustReserve(t, lm2.newByteAccount(ep("198.51.100.20"), ""), 3*mib)
+	heavy := mustAdmit(t, a2, src+":1")
+	heavy.Established()
+	mustReserve(t, heavy.acct, 4*mib)                    // 7 MiB: seven eighths
+	refusedAt(t, heavy.Reserve(1*mib), scopeClass, true) // over a share of 8/3 MiB
+	heavy.Done()
+	if tokens := churnTokens(lm2, src); tokens > 2.1 {
+		t.Fatalf("%.2f tokens left after a pipe refused for its fair share closed, want 2", tokens)
+	}
+}

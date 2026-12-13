@@ -203,10 +203,12 @@ func compilePolicy(l Limits) (*policy, error) {
 		}
 	}
 	p.asn = l.ASNTable
-	if len(byASN) > 0 {
-		if p.asn == nil {
-			return nil, fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS table is loaded")
-		}
+	if len(byASN) > 0 && p.asn == nil && !l.ASNDownload.Prefixes {
+		return nil, fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS table is loaded")
+	}
+	// Downloading, with no table yet: classes with ASNs match no source
+	// until the first download.
+	if len(byASN) > 0 && p.asn != nil {
 		p.setClass = make([]*compiledClass, p.asn.numSets())
 		for i := range p.setClass {
 			set := p.asn.set(uint32(i))
@@ -401,6 +403,7 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 	lm.rep = newReputation(p, log, &lm.refusals)
 	lm.rep.lockedOut = lm.lockedOut
 	lm.blocks.describe = lm.describeAddr
+	lm.blocks.orgs = lm.rep.orgs.Load
 	lm.blocks.setTable(p.asn)
 	return lm, nil
 }
@@ -436,6 +439,23 @@ func (l *limiter) setPolicy(p *policy) {
 	l.tracked = map[limitKind]int{}
 	l.mu.Unlock()
 	l.rep.setPolicy(p)
+	l.blocks.setTable(p.asn)
+}
+
+// setTable installs p, a policy that differs from the one in force only in
+// its prefix-to-AS table. The rate buckets stay: they are keyed by class, and
+// no class's limits changed, so a source whose class changed with the table
+// draws on its new class's buckets and every other keeps its own.
+func (l *limiter) setTable(p *policy) {
+	l.reconfig.Lock()
+	defer l.reconfig.Unlock()
+	l.mu.Lock()
+	l.pol = p
+	l.mu.Unlock()
+	l.rep.setPolicy(p)
+	// The known blocks' ASNs are counted by the new table. Counts held
+	// against ASN keys keep the keys they were taken under, and are given
+	// back under them.
 	l.blocks.setTable(p.asn)
 }
 
@@ -927,11 +947,13 @@ func (l *limiter) pipeChurnRoom(ep endpoint) error {
 }
 
 // spendPipeChurn spends a token of ep's source's pipe churn for a pipe that
-// closed before it was authorized. The bucket may go below empty: pipes
-// admitted together and closed together all pay, and the source waits for
-// the bucket to refill past what they took.
+// closed soon after it was established, before it was authorized, unless
+// the source is excused (reputation.churnExempt). The bucket may go below
+// empty, so that pipes established together and closed together all pay,
+// but no further than one burst below: a source then waits at most
+// (burst+1)/rate for the bucket to admit again.
 func (l *limiter) spendPipeChurn(ep endpoint) {
-	if ep.exempt || !ep.addr.IsValid() {
+	if ep.exempt || !ep.addr.IsValid() || l.rep.churnExempt(ep) {
 		return
 	}
 	l.mu.Lock()
@@ -939,7 +961,9 @@ func (l *limiter) spendPipeChurn(ep endpoint) {
 	l.mu.Unlock()
 	now := time.Now()
 	for _, b := range bs {
-		b.lim.ReserveN(now, 1)
+		if b.lim.TokensAt(now)-1 >= -float64(b.lim.Burst()) {
+			b.lim.ReserveN(now, 1)
+		}
 	}
 }
 

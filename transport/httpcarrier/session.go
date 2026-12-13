@@ -644,6 +644,8 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		ticket.Done()
 		return nil, errBusyUnauth
 	}
+	// Past every refusal: the session is made.
+	ticket.Established()
 	sess := &session{
 		id:       id,
 		keyRaw:   key,
