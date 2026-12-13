@@ -554,3 +554,41 @@ func mustHex(s string) []byte {
 	}
 	return b
 }
+
+// Session IDs must be lowercase hex, exactly as the broker issued them. The
+// same bytes spelled in upper case are not the ID: they start no session, and
+// reach no live one.
+func TestSessionIDsMustBeLowercaseHex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		first := ackParams{limit: DefaultWindow}.frame()
+		unknown := b.post(t, bubbleSession{path: wscarrier.DefaultPath + "/" + strings.Repeat("ab", sessionIDLen), key: strings.Repeat("cd", sessionKeyLen)}, first)
+		upper := func(s bubbleSession) bubbleSession {
+			s.path = wscarrier.DefaultPath + "/" + strings.ToUpper(s.path[len(wscarrier.DefaultPath)+1:])
+			return s
+		}
+
+		fresh := b.open(t)
+		live := b.open(t)
+		if rec := b.post(t, live, first); rec.Code != http.StatusOK {
+			t.Fatalf("a first request answered %d", rec.Code)
+		}
+		<-b.conns
+		for name, s := range map[string]bubbleSession{"a new ID": upper(fresh), "a live session's ID": upper(live)} {
+			rec := b.post(t, s, first)
+			if rec.Code != unknown.Code || !bytes.Equal(rec.Body.Bytes(), unknown.Body.Bytes()) {
+				t.Errorf("%s in upper case answered %d %q, want the unknown-session answer", name, rec.Code, rec.Body.Bytes())
+			}
+		}
+		synctest.Wait()
+		if b.srv.Sessions() != 1 || b.held.Load() != 1 {
+			t.Fatalf("after upper-case spellings: %d sessions, %d slots; want 1 and 1", b.srv.Sessions(), b.held.Load())
+		}
+		// The lowercase IDs still work.
+		if rec := b.post(t, fresh, first); rec.Code != http.StatusOK {
+			t.Fatalf("the lowercase ID afterwards answered %d", rec.Code)
+		}
+		<-b.conns
+	})
+}

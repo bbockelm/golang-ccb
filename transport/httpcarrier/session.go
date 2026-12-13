@@ -353,8 +353,11 @@ func (s *Server) lookup(id string) *session {
 // it read from body; when ok is false it has already answered.
 func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body io.Reader) (sess *session, lead []byte, ok bool) {
 	unknown := func() { refuse(w, http.StatusNotFound, "unknown or expired session") }
+	// Session IDs are lowercase hex, exactly as the broker issued them: the
+	// maps are keyed by that spelling, so any other spelling of the same bytes
+	// is not the ID.
 	raw, err := hex.DecodeString(id)
-	wellFormed := err == nil && len(raw) == sessionIDLen
+	wellFormed := err == nil && len(raw) == sessionIDLen && hex.EncodeToString(raw) == id
 	sess = s.lookup(id)
 	var key [sessionKeyLen]byte
 	switch {
