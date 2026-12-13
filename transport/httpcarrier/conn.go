@@ -112,6 +112,13 @@ func (p *pipe) notifyLocked() {
 	p.changed = make(chan struct{})
 }
 
+// poke wakes everything waiting on a state change.
+func (p *pipe) poke() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.notifyLocked()
+}
+
 // wait returns a channel closed at the next state change.
 func (p *pipe) wait() <-chan struct{} {
 	p.mu.Lock()

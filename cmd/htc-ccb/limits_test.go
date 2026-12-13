@@ -1,8 +1,10 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/golang-htcondor/config"
@@ -59,6 +61,56 @@ func TestReloadLimitsKeepsPolicyOnError(t *testing.T) {
 	reloadLimits(log, srv, good)
 	if got := srv.Limits().Default.MaxPending; got != 9 {
 		t.Errorf("after a good reconfig MaxPending = %d, want 9", got)
+	}
+}
+
+// TestReloadLimitsReloadsASNFiles: CCB_LIMIT_ASN_FILES is loaded with the
+// limits, reloaded on reconfig when it changes, and a reconfig whose file
+// cannot be loaded keeps the table and applies the rest.
+func TestReloadLimitsReloadsASNFiles(t *testing.T) {
+	dir := t.TempDir()
+	log, err := logging.New(&logging.Config{OutputPath: filepath.Join(dir, "log")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "v4.pfx2as")
+	write := func(data string, mtime time.Time) {
+		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	write("198.51.100.0\t24\t64496\n", t0)
+	cfg := config.NewEmpty()
+	cfg.Set("CCB_LIMIT_ASN_FILES", file)
+	cfg.Set("CCB_LIMIT_CLASSES", "POOL")
+	cfg.Set("CCB_LIMIT_POOL_ASNS", "AS64496")
+	l, err := brokerLimits(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ccbserver.New(ccbserver.Config{PublicAddress: "127.0.0.1:1", Security: plaintextTestSec(), Limits: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := srv.Limits().ASNTable
+	if first == nil || first.Info().PrefixesV4 != 1 {
+		t.Fatal("the ASN files were not loaded")
+	}
+	write("198.51.100.0\t24\t64496\n203.0.113.0\t24\t64497\n", t0.Add(time.Hour))
+	reloadLimits(log, srv, cfg)
+	second := srv.Limits().ASNTable
+	if second == first || second.Info().PrefixesV4 != 2 {
+		t.Fatal("a changed ASN file was not reloaded")
+	}
+	write("", t0.Add(2*time.Hour))
+	cfg.Set("CCB_LIMIT_MAX_PENDING", "9")
+	reloadLimits(log, srv, cfg)
+	if srv.Limits().ASNTable != second || srv.Limits().Default.MaxPending != 9 {
+		t.Error("an empty ASN file did not keep the table and apply the rest")
 	}
 }
 

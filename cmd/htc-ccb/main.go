@@ -485,7 +485,7 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating CCB server: %w", err)
 	}
-	logLimits(d.Logger(), limits)
+	logLimits(d.Logger(), srv.Limits()) // with the prefix-to-AS table the server loaded
 	d.OnReconfig(func(c *config.Config) {
 		reloadLimits(d.Logger(), srv, c)
 		srv.SetAuditEvents(auditEvents(c))

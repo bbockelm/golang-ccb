@@ -111,6 +111,12 @@ type policy struct {
 	limits  Limits
 	def     *compiledClass
 	classes []*compiledClass
+
+	// asn is the prefix-to-AS table, if one is loaded, and setClass the
+	// class each of its origin sets belongs to (nil for none), when some
+	// class lists ASNs.
+	asn      *ASNTable
+	setClass []*compiledClass
 }
 
 func compilePolicy(l Limits) (*policy, error) {
@@ -118,17 +124,43 @@ func compilePolicy(l Limits) (*policy, error) {
 		return nil, err
 	}
 	p := &policy{limits: l, def: &compiledClass{name: defaultClassName, lim: l.Default}}
-	for _, c := range l.Classes {
+	byASN := map[uint32]int{}
+	for i, c := range l.Classes {
 		nets := make([]netip.Prefix, len(c.Networks))
 		for i, n := range c.Networks {
 			nets[i] = n.Masked()
 		}
 		p.classes = append(p.classes, &compiledClass{name: c.Name, nets: nets, lim: c.Limits})
+		for _, n := range c.ASNs {
+			byASN[n] = i
+		}
+	}
+	p.asn = l.ASNTable
+	if len(byASN) > 0 {
+		if p.asn == nil {
+			return nil, fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS table is loaded")
+		}
+		p.setClass = make([]*compiledClass, p.asn.numSets())
+		for i := range p.setClass {
+			set := p.asn.set(uint32(i))
+			// An address whose origins are in several classes belongs to
+			// the first of them listed.
+			first := len(p.classes)
+			for _, n := range set {
+				if c, ok := byASN[n]; ok && c < first {
+					first = c
+				}
+			}
+			if first < len(p.classes) {
+				p.setClass[i] = p.classes[first]
+			}
+		}
 	}
 	return p, nil
 }
 
-// classify returns the class whose most specific network contains a.
+// classify returns the class whose most specific network contains a or,
+// when none does, the first class listing one of a's origin ASNs.
 func (p *policy) classify(a netip.Addr) *compiledClass {
 	if !a.IsValid() {
 		return p.def
@@ -144,7 +176,21 @@ func (p *policy) classify(a netip.Addr) *compiledClass {
 			}
 		}
 	}
+	if bestBits < 0 && p.setClass != nil {
+		if c := p.setClass[p.asn.setOf(a)]; c != nil {
+			return c
+		}
+	}
 	return best
+}
+
+// origins returns a's origin ASNs in the policy's prefix-to-AS table, nil
+// when there is no table or it does not list a.
+func (p *policy) origins(a netip.Addr) []uint32 {
+	if p.asn == nil || !a.IsValid() {
+		return nil
+	}
+	return p.asn.Origins(a)
 }
 
 // sourceKey is the address masked to the class's source prefix.

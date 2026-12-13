@@ -41,6 +41,9 @@ type ServerConfig struct {
 	// exchange, and the used-ID set behind the stateless SYN -- and is the
 	// fallback for the few nodes that cannot upgrade.
 	MaxSessions int
+
+	// expirySlack overrides the package's expirySlack (tests).
+	expirySlack time.Duration
 }
 
 // DefaultMaxSessions is ServerConfig.MaxSessions's default.
@@ -870,7 +873,16 @@ func (sess *session) expired(now time.Time) bool {
 	if hold == 0 {
 		hold = DefaultHold
 	}
-	return now.Sub(sess.lastSeen) > 2*hold+expirySlack
+	return now.Sub(sess.lastSeen) > 2*hold+sess.srv.idleSlack()
+}
+
+// idleSlack is what a confirmed session's idle lifetime adds to twice its
+// hold time.
+func (s *Server) idleSlack() time.Duration {
+	if s.cfg.expirySlack > 0 {
+		return s.cfg.expirySlack
+	}
+	return expirySlack
 }
 
 // remove ends a session: its pipe fails with err (a no-op if it already
