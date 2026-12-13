@@ -619,9 +619,11 @@ func TestDocumentedASNExample(t *testing.T) {
 	sec = sec[strings.Index(sec, "### Configuration"):]
 	block := sec[strings.Index(sec, "```\n")+4:]
 	block = block[:strings.Index(block, "```")]
-	file := filepath.Join(t.TempDir(), "v4")
+	// The example relies on the download: put a file where it keeps one.
+	dir := t.TempDir()
+	file := asnStore{dir: dir}.current(asnSetV4)
 	writeDataFile(t, file, []byte("192.0.2.0\t24\t64496\n"), time.Unix(1_700_000_000, 0))
-	cfg := map[string]string{}
+	cfg := map[string]string{"SPOOL": "/nonexistent", knobASNDownloadDir: dir}
 	for _, line := range strings.Split(block, "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
@@ -629,13 +631,15 @@ func TestDocumentedASNExample(t *testing.T) {
 		}
 		cfg[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
-	if cfg[knobASNFiles] == "" {
-		t.Fatalf("no %s in the example:\n%s", knobASNFiles, block)
+	if cfg[knobASNFiles] != "" {
+		t.Fatalf("the example names %s; it should rely on the download:\n%s", knobASNFiles, block)
 	}
-	cfg[knobASNFiles] = file
 	l, err := LimitsFromConfig(mapConfig(cfg))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !l.ASNDownload.Prefixes || l.ASNDownload.Dir != dir {
+		t.Fatalf("the example does not download: %+v", l.ASNDownload)
 	}
 	srv, _, err := asnServer(t, l)
 	if err != nil {
