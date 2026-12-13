@@ -415,6 +415,19 @@ func TestASNDownloadRefusesBadFiles(t *testing.T) {
 		})
 	}
 
+	// A first download has nothing to compare with: a file of the wrong
+	// family is still refused.
+	t.Run("wrong family, first download", func(t *testing.T) {
+		f := newDLFixture(t)
+		f.caida.publish("v4", 1, "a.pfx2as.gz", gz(t, prefixData("v6", 100, 64500)), t0)
+		f.caida.publish("v6", 1, "a6.pfx2as.gz", gz(t, prefixData("v6", 10, 64500)), t0)
+		d := f.downloader()
+		d.attempt(context.Background(), d.job(asnJobPrefixes))
+		if fileExists(d.store.current(asnSetV4)) || !fileExists(d.store.current(asnSetV6)) {
+			t.Error("an IPv6 file was installed as the IPv4 one, or the IPv6 one was not installed")
+		}
+	})
+
 	// Just over half is accepted.
 	f := newDLFixture(t)
 	f.caida.publish("v4", 1, "a.pfx2as.gz", good, t0)
@@ -516,6 +529,13 @@ func TestASNDownloadRetryPolicy(t *testing.T) {
 	}
 	if w := f.lc.linesWith(prefixFailWarn); len(w) != 1 {
 		t.Errorf("%d warnings for 12 failures in a burst; want 1, the rest at debug", len(w))
+	}
+	// A restart remembers the run of failures, and waits a backoff after
+	// the last attempt.
+	f.hooks.randN = maxRand
+	d2 := f.downloader()
+	if j2 := d2.job(asnJobPrefixes); j2.fails != 12 || time.Until(j2.next) < asnRetryCap-time.Minute {
+		t.Errorf("after a restart: %d failures, next in %v; want 12 and the capped backoff", j2.fails, time.Until(j2.next))
 	}
 	f.caida.setOverride(nil)
 	d.attempt(context.Background(), j)
