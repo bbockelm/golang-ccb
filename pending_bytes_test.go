@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/htcondor/cedar/audit"
+
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
@@ -588,5 +590,76 @@ func TestByteCapRefusalSchedules(t *testing.T) {
 	}
 	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != 0 {
 		t.Fatalf("refusals of new pipes scored %v", lv)
+	}
+}
+
+// A handshake cut off part-way on a stream of a pipe, or on a TCP connection,
+// that was refused bytes for capacity -- a class or broker-wide cap -- is the
+// broker's doing and never scores, though its source holds nothing; what is
+// not a cut-off handshake still scores, and so does a cut-off handshake on a
+// connection that was not refused.
+func TestCapacityClosureIsNotScored(t *testing.T) {
+	l := lockoutLimits(BanEnforce)
+	l.Default.MaxPendingBytesClass = 1 * mib
+	a, lm, _ := newAdmitter(t, l, 0)
+	ps := newPipeStreams(t)
+	partial := audit.Event{Type: audit.HandshakeFailed, Outcome: audit.Failure, Stage: audit.StageCommand,
+		Reason: audit.ReasonIO, Opening: []byte{1, 0, 0, 0, 16}}
+	wentAway := audit.Event{Type: audit.HandshakeFailed, Outcome: audit.Failure, Stage: audit.StageAuthenticate,
+		Reason: audit.ReasonIO}
+	garbage := audit.Event{Type: audit.HandshakeFailed, Outcome: audit.Failure, Stage: audit.StageCommand,
+		Reason: audit.ReasonProtocol, Opening: []byte("GET / HT")}
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.9"), ""), 1*mib-100) // the class nearly full
+
+	refusedTk := mustAdmit(t, a, "198.51.100.1:1")
+	refusedSt, _ := ps.stream(t, refusedTk)
+	refusedAt(t, refusedTk.Reserve(1000), scopeClass, true)
+	lm.rep.observeConn(lm, refusedSt, partial)
+	lm.rep.observeConn(lm, refusedSt, wentAway)
+	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonPartial] != 0 {
+		t.Fatalf("a stream of a pipe refused for capacity was scored: %v", r)
+	}
+	if r := repReasons(lm, "198.51.100.1", trackAuth); r[reasonWentAway] != 0 {
+		t.Fatalf("a stream of a pipe refused for capacity was scored: %v", r)
+	}
+	lm.rep.observeConn(lm, refusedSt, garbage)
+	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonNonCEDAR] != 1 {
+		t.Fatalf("garbage on a pipe refused for capacity was not scored: %v", r)
+	}
+
+	okTk := mustAdmit(t, a, "198.51.100.2:1")
+	okSt, _ := ps.stream(t, okTk)
+	lm.rep.observeConn(lm, okSt, partial)
+	if r := repReasons(lm, "198.51.100.2", trackProbe); r[reasonPartial] != 1 {
+		t.Fatalf("a cut-off handshake on a pipe never refused was not scored: %v", r)
+	}
+
+	// Refused at its source's own cap: its source's doing, still scored.
+	l2 := lockoutLimits(BanEnforce)
+	l2.Default.MaxPendingBytes = 150
+	a2, lm2, _ := newAdmitter(t, l2, 0)
+	ownCapTk := mustAdmit(t, a2, "198.51.100.4:1")
+	ownCapSt, _ := newPipeStreams(t).stream(t, ownCapTk)
+	mustReserve(t, lm2.newByteAccount(ep("198.51.100.4"), ""), 100)
+	refusedAt(t, ownCapTk.Reserve(100), scopeSource, false)
+	lm2.rep.observeConn(lm2, ownCapSt, partial)
+	if r := repReasons(lm2, "198.51.100.4", trackProbe); r[reasonPartial] != 1 {
+		t.Fatalf("a pipe refused at its source's own cap was excused: %v", r)
+	}
+
+	refusedConn := connFrom("198.51.100.3")
+	refusedAt(t, lm.receiveBudget(refusedConn).Reserve(1000), scopeClass, true)
+	lm.rep.observeConn(lm, refusedConn, partial)
+	if r := repReasons(lm, "198.51.100.3", trackProbe); r[reasonPartial] != 0 {
+		t.Fatalf("a TCP connection refused for capacity was scored: %v", r)
+	}
+	otherConn := addrConn{remote: &net.TCPAddr{IP: net.ParseIP("198.51.100.3"), Port: 40001}}
+	lm.rep.observeConn(lm, otherConn, partial)
+	if r := repReasons(lm, "198.51.100.3", trackProbe); r[reasonPartial] != 1 {
+		t.Fatalf("another connection from the same source was excused: %v", r)
+	}
+	lm.sweepCapacityClosed(time.Now().Add(capacityClosedMemory))
+	if lm.closedForCapacity(refusedConn) {
+		t.Fatal("a connection refused for capacity is remembered past capacityClosedMemory")
 	}
 }

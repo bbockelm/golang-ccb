@@ -274,6 +274,9 @@ type limiter struct {
 	// overReleases counts releases of more pending bytes than an account
 	// held: each is a bug, logged by the sweep.
 	overReleases atomic.Int64
+	// capacityClosed holds the TCP connections refused bytes for capacity,
+	// with when (pending_bytes.go).
+	capacityClosed sync.Map // net.Conn -> time.Time
 
 	// trusted holds connections the broker opened itself and then serves as
 	// commands (reverse connects through its own upstream registration). They
@@ -870,6 +873,7 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 			l.sweep(now)
 			l.rep.sweep(now)
 			l.noteOverReleases()
+			l.sweepCapacityClosed(now)
 			l.refusals.flush()
 		}
 	}

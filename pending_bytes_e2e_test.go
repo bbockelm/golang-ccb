@@ -201,3 +201,21 @@ func TestHTTPSCarrierConstrainsBySource(t *testing.T) {
 		t.Fatal("a source holding nothing is constrained")
 	}
 }
+
+// What a stream over an authorized pipe sends is judged by the stream's own
+// connection, which cedar puts in the event's context: it counts toward its
+// class, not against the address the pipe came from.
+func TestEventsAreJudgedByTheirConnection(t *testing.T) {
+	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
+	md := authorizedPipe(t, wsURL)
+	sendGarbage(t, md)
+	waitUntil(t, "the garbage to count toward its class", func() bool {
+		srv.limits.rep.mu.Lock()
+		defer srv.limits.rep.mu.Unlock()
+		cs := srv.limits.rep.classScores[defaultClassName]
+		return cs != nil && cs[trackProbe] >= 5
+	})
+	if r := repReasons(srv.limits, "127.0.0.1", trackProbe); r[reasonNonCEDAR] != 0 {
+		t.Fatalf("garbage over an authorized pipe was scored against the pipe's address: %v", r)
+	}
+}

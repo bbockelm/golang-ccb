@@ -225,7 +225,9 @@ From half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL`:
 - a source holding bytes, but no more than its fair share, is not scored for
   handshakes cut off part-way (see [What is scored](#what-is-scored)).
 
-Only the per-source cap scores. New TCP connections are refused the same way
+Only the per-source cap scores; a handshake cut off part-way when a
+connection or pipe is closed at the others does not score either. New TCP
+connections are refused the same way
 as pipes, at accept. `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL = 0` turns the broker-wide cap
 off; each class cap is off at 0 too. The bytes held broker-wide are published
 as `CCBPendingBytes` ([MONITORING.md](MONITORING.md)).
@@ -388,8 +390,10 @@ half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` is in use and the source holds
 bytes but no more than its fair share (see
 [Bytes held before authorization](#bytes-held-before-authorization)), or for a minute after
 the source hit its `CCB_LIMIT_MAX_PENDING` cap or its class hit
-`CCB_LIMIT_MAX_PENDING_CLASS`. A connection that sent nothing at all still
-scores.
+`CCB_LIMIT_MAX_PENDING_CLASS`. Nor does one on a connection, or a stream of a
+carrier pipe, that the broker refused bytes at a class or broker-wide byte
+cap or for its fair share, whatever its source holds. A connection that sent
+nothing at all still scores.
 
 ### Thresholds and lockout lengths
 

@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"bytes"
 	"context"
+	"net"
 	"strings"
 
 	"github.com/htcondor/cedar/audit"
@@ -189,8 +190,8 @@ func realIdentity(user, method string) bool {
 // connection, when cedar supplies it, says what the address cannot: that it
 // arrived over a carrier -- and, while the carrier is not authorized, from
 // where -- or through this broker's own upstream registration.
-func (l *limiter) eventEndpoint(ctx context.Context, e audit.Event) endpoint {
-	if conn, ok := cedarserver.ConnFromContext(ctx); ok {
+func (l *limiter) eventEndpoint(conn net.Conn, e audit.Event) endpoint {
+	if conn != nil {
 		return l.scoreEndpointOf(conn)
 	}
 	return l.endpointForString(e.Peer)
@@ -198,13 +199,24 @@ func (l *limiter) eventEndpoint(ctx context.Context, e audit.Event) endpoint {
 
 // observe scores e, or records it as vouching for its source.
 func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
+	conn, _ := cedarserver.ConnFromContext(ctx)
+	r.observeConn(l, conn, e)
+}
+
+// observeConn is observe for an event about conn, nil when cedar did not
+// say. A handshake cut off part-way on a connection, or a stream of a pipe,
+// that the broker closed for capacity is the broker's doing: it is not
+// scored, whatever its source holds.
+func (r *reputation) observeConn(l *limiter, conn net.Conn, e audit.Event) {
 	if vouches(e) {
-		r.vouch(l.eventEndpoint(ctx, e))
+		r.vouch(l.eventEndpoint(conn, e))
 		return
 	}
-	if p, ok := penaltyFor(e); ok {
-		r.score(l.eventEndpoint(ctx, e), p)
+	p, ok := penaltyFor(e)
+	if !ok || (p.saturable && conn != nil && l.closedForCapacity(conn)) {
+		return
 	}
+	r.score(l.eventEndpoint(conn, e), p)
 }
 
 // pendingSaturated reports the broker as saturated while more than half of

@@ -3,6 +3,8 @@ package ccbserver
 import (
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 )
@@ -89,6 +91,13 @@ type byteAccount struct {
 	keys   []countKey
 	detail string // the penalty's detail when it reaches its source's cap
 
+	// conn is the TCP connection the account is for (receiveBudget), so a
+	// refusal for capacity can be found from it; nil for a pipe's account.
+	conn net.Conn
+	// capacity is set once the account was refused bytes for capacity (a
+	// busy refusal): what was cut off then is not its source's doing.
+	capacity atomic.Bool
+
 	mu     sync.Mutex
 	held   int64
 	closed bool
@@ -145,6 +154,12 @@ func (a *byteAccount) Reserve(n int) error {
 	a.mu.Unlock()
 	if err == nil {
 		return nil
+	}
+	if err.AtCap {
+		a.capacity.Store(true)
+		if a.conn != nil {
+			a.l.capacityClosed.Store(a.conn, time.Now())
+		}
 	}
 	a.l.refusals.note(err)
 	if score {
@@ -445,7 +460,34 @@ func (l *limiter) receiveBudget(conn net.Conn) byteBudget {
 	if a == nil {
 		return nil
 	}
+	a.conn = conn
 	return a
+}
+
+// closedForCapacity reports whether conn -- a TCP connection, or a stream
+// over a carrier pipe -- had bytes refused for capacity, which closed it or
+// its pipe.
+func (l *limiter) closedForCapacity(conn net.Conn) bool {
+	if t := pipeTicketOf(conn); t != nil {
+		return t.acct != nil && t.acct.capacity.Load()
+	}
+	_, ok := l.capacityClosed.Load(conn)
+	return ok
+}
+
+// capacityClosedMemory is how long a TCP connection refused bytes for
+// capacity is remembered, for the audit events about its end.
+const capacityClosedMemory = time.Minute
+
+// sweepCapacityClosed forgets the connections refused for capacity long
+// enough ago.
+func (l *limiter) sweepCapacityClosed(now time.Time) {
+	l.capacityClosed.Range(func(k, v any) bool {
+		if t, _ := v.(time.Time); now.Sub(t) >= capacityClosedMemory {
+			l.capacityClosed.Delete(k)
+		}
+		return true
+	})
 }
 
 // noteOverReleases logs the releases of more bytes than an account held
