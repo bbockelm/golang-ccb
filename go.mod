@@ -6,7 +6,7 @@ require (
 	github.com/PelicanPlatform/classad v0.50.0
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
-	github.com/htcondor/cedar v0.7.25
+	github.com/htcondor/cedar v0.7.26
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0

@@ -10,7 +10,7 @@ import (
 // Bytes held before authorization.
 //
 // The broker counts the bytes it holds for carrier pipes that are not yet
-// authorized, per source, per class and broker-wide, as it counts pending
+// authorized, and for pending CEDAR connections, per source, per class and broker-wide, as it counts pending
 // connections, and caps each (ClassLimits.MaxPendingBytes,
 // MaxPendingBytesClass, TotalLimits.MaxPendingBytes). One byteAccount holds
 // what one pipe or connection holds. Counted now:
@@ -19,14 +19,14 @@ import (
 //     body while it is read (transport/httpcarrier);
 //   - yamux's receive buffers for the streams of a carrier pipe, including
 //     streams refused over the stream cap until they are drained
-//     (transport/carrier).
+//     (transport/carrier);
+//   - a pending CEDAR connection's frame buffers, held inside the cedar
+//     library (receiveBudget, as server.Server.ReceiveBudget): a TCP
+//     connection's against its source, a stream's over a pipe not yet
+//     authorized against its pipe's account.
 //
 // A WebSocket pipe holds no message buffers of its own: what its peer sends
 // lands in yamux's buffers, which are counted.
-//
-// A pending connection's CEDAR frame buffers are held inside the cedar
-// library. receiveBudget is the budget for them, for a cedar whose server
-// takes one (server.Server.ReceiveBudget).
 //
 // A pipe's account closes when the pipe is authorized or closes, returning
 // everything it holds; it then counts nothing more.

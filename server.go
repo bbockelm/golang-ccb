@@ -650,7 +650,9 @@ func New(cfg Config) (*Server, error) {
 	s.srv.AdmitConnection = s.AdmitConnection
 	pending := pendingSaturated(s.srv)
 	lim.rep.setSaturated(func(ep endpoint) bool { return pending() || lim.pendingBytesExcused(ep) })
-	// TODO(htcondor/cedar#141): set s.srv.ReceiveBudget from s.limits.receiveBudget.
+	// A pending connection's CEDAR frame buffers count against its source's
+	// pending bytes (pending_bytes.go).
+	s.srv.ReceiveBudget = func(c net.Conn) stream.ReceiveBudget { return s.limits.receiveBudget(c) }
 	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}

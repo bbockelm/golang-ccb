@@ -182,11 +182,11 @@ func TestPenaltyTable(t *testing.T) {
 		{"TLS", opening(audit.ReasonProtocol, []byte{0x16, 0x03, 0x01, 0, 0xf8, 1, 0, 0}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "tls"}},
 		{"SSH", opening(audit.ReasonProtocol, []byte("SSH-2.0-")), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "ssh"}},
 		{"garbage", opening(audit.ReasonProtocol, []byte{0xff, 0xfe, 0, 1}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "other"}},
-		{"command over the pending limit", opening(cedarReasonMessageTooLarge, []byte{1, 0, 4, 0, 1}), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
-		{"handshake message over the pending limit", hf(audit.StageAuthenticate, cedarReasonMessageTooLarge), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
-		{"resume message over the pending limit", audit.Event{Type: audit.SessionResumeFailed, Reason: cedarReasonMessageTooLarge}, penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
-		{"buffer refused for the command", opening(cedarReasonBufferRefused, []byte{1, 0, 4, 0, 1}), none},
-		{"buffer refused mid-handshake", hf(audit.StageAuthenticate, cedarReasonBufferRefused), none},
+		{"command over the pending limit", opening(audit.ReasonMessageTooLarge, []byte{1, 0, 4, 0, 1}), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"handshake message over the pending limit", hf(audit.StageAuthenticate, audit.ReasonMessageTooLarge), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"resume message over the pending limit", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonMessageTooLarge}, penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"buffer refused for the command", opening(audit.ReasonBufferRefused, []byte{1, 0, 4, 0, 1}), none},
+		{"buffer refused mid-handshake", hf(audit.StageAuthenticate, audit.ReasonBufferRefused), none},
 	} {
 		got, ok := penaltyFor(tc.e)
 		if ok != (tc.want != none) {

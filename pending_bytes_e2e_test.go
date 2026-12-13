@@ -2,10 +2,16 @@ package ccbserver
 
 import (
 	"context"
+	"encoding/binary"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/htcondor/cedar/ccb"
+
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // An inside broker registering over a carrier that takes no token holds a
@@ -118,5 +124,80 @@ func TestCarrierRefusedNearPendingBytesBudget(t *testing.T) {
 	held.close()
 	if code, _ := upgrade(t, wsURL); code == http.StatusServiceUnavailable {
 		t.Fatal("refused after the bytes were returned")
+	}
+}
+
+// A pending CEDAR connection's frame buffers count against its source's
+// pending bytes while it is pending, and stop counting when it reaches its
+// handler or closes.
+func TestPendingCEDARConnectionBuffersCount(t *testing.T) {
+	srv, _ := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
+	lm := srv.limits
+	held := func() int64 { return bytesHeld(lm, scopeSource, defaultClassName, "127.0.0.1") }
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp", srv.cfg.PublicAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	// A registration: its handshake is counted while it is pending, and
+	// returned once it reaches the handler, which waits for its ad.
+	handshake(t, dial(), ccb.CommandRegister)
+	waitUntil(t, "the registration's buffers to be returned at its handler", func() bool { return held() == 0 })
+	if peak := adInt(t, statsAd(srv), "CCBPendingBytesPeak"); peak <= 0 {
+		t.Fatalf("a CEDAR handshake's buffers were never counted (peak %d)", peak)
+	}
+
+	// Part of a large first message: what arrived is counted until the
+	// connection closes.
+	partial := dial()
+	frame := make([]byte, 5+64<<10)
+	binary.BigEndian.PutUint32(frame[1:5], 128<<10)
+	if _, err := partial.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the partial message to be counted", func() bool { return held() >= 64<<10 })
+	_ = partial.Close()
+	waitUntil(t, "the closed connection's buffers to be returned", func() bool { return held() == 0 })
+}
+
+// A first message over cedar's pending-phase limit closes the connection
+// and scores its source message_too_large.
+func TestOversizedCEDARMessageScores(t *testing.T) {
+	srv, _ := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
+	c, err := net.Dial("tcp", srv.cfg.PublicAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	frame := make([]byte, 5)
+	binary.BigEndian.PutUint32(frame[1:5], 1<<20)
+	if _, err := c.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the oversized message to be scored", func() bool {
+		return repReasons(srv.limits, "127.0.0.1", trackProbe)[reasonMessageTooLarge] == 1
+	})
+}
+
+// The HTTPS carrier starts a session small for a source over its fair share
+// of a tight budget, and not for one holding nothing.
+func TestHTTPSCarrierConstrainsBySource(t *testing.T) {
+	l := lockoutLimits(BanEnforce)
+	l.Total.MaxPendingBytes = 8 << 20
+	srv, _ := startAdmissionBroker(t, l, nil)
+	tight := srv.httpCarrierConfig(wscarrier.Admission{}).Tight
+	if tight == nil || tight("127.0.0.1:1") {
+		t.Fatal("constrained with nothing held")
+	}
+	mustReserve(t, srv.limits.newByteAccount(ep("127.0.0.1"), ""), 7<<20)
+	if !tight("127.0.0.1:1") {
+		t.Fatal("a source over its fair share of a tight budget is not constrained")
+	}
+	if tight("198.51.100.9:1") {
+		t.Fatal("a source holding nothing is constrained")
 	}
 }

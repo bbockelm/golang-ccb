@@ -1031,12 +1031,13 @@ limit are told times spread at the rate the broker can admit tunnels, so a pool
 reconnecting after a broker restart spreads out.
 
 The bytes the outside broker holds for a tunnel before its broker is
-authorized -- HTTPS buffers and request bodies, and data on its streams not
-yet read -- count against `CCB_LIMIT_MAX_PENDING_BYTES` for the address it
+authorized -- HTTPS buffers and request bodies, data on its streams not yet
+read, and CEDAR's buffers for its streams' handshakes -- count against `CCB_LIMIT_MAX_PENDING_BYTES` for the address it
 came from (64 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (192
 MiB) and `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` for the broker (256 MiB). A
 glidein's broker holds about a KiB while it registers, plus its largest
-handshake message, twice over HTTPS. Near these caps new tunnels from the
+handshake message, counted about twice over WebSocket and three times over
+HTTPS. Near these caps new tunnels from the
 addresses holding the most are refused with `503` and `Retry-After`, and an
 address holding nothing is still admitted; see
 [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization).

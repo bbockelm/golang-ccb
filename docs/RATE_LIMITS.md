@@ -159,23 +159,29 @@ authorized.
 
 ## Bytes held before authorization
 
-The broker counts the bytes it holds for carrier pipes whose peers are not
+The broker counts the bytes it holds for connections and carrier pipes not
 yet authorized:
 
 - an HTTPS carrier session's receive and send buffers, and each request body
   while it is read;
-- yamux's buffers for each stream of the pipe: what the peer sent that the
-  broker has not yet read, including streams refused over
-  `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` until they are drained.
+- yamux's buffers for each stream of a carrier pipe: what the peer sent that
+  the broker has not yet read, including streams refused over
+  `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` until they are drained;
+- CEDAR's frame buffers for a connection still in its security handshake,
+  until it reaches its command handler or closes.
 
 A WebSocket pipe holds no message buffers of its own; what its peer sends is
-in yamux's buffers. Buffers inside the CEDAR library are not counted. A pipe's
-bytes stop counting when it is authorized or closes. Streams over carrier
-pipes are not counted separately: a stream over a pipe not yet authorized is
-its pipe's, and one over an authorized pipe is authorized traffic. An inside
-broker's pipe holds about a KiB while it registers, plus its largest
-handshake message, twice over HTTPS (the request body while it is read, and
-the session's receive buffer).
+in yamux's buffers. A pipe's bytes, and the CEDAR buffers of its streams,
+stop counting when it is authorized or closes; a stream over an authorized
+pipe is authorized traffic and is not counted. An inside broker's pipe holds
+about a KiB while it registers, plus its largest handshake message, counted
+about twice over WebSocket (yamux's buffer and CEDAR's) and three times over
+HTTPS (also the request body while it is read and the session's receive
+buffer).
+
+While a connection is in its security handshake, CEDAR accepts no message
+over 256 KiB from it: a larger one closes the connection and scores
+`message_too_large` (see [What is scored](#what-is-scored)).
 
 The bytes count against the pipe's source, its class and the broker:
 
@@ -199,8 +205,8 @@ between them.
 | What | Refused how |
 |---|---|
 | A new connection or pipe from a source holding its whole `CCB_LIMIT_MAX_PENDING_BYTES`, or over its fair share past seven eighths | Refused at accept: a carrier pipe with `503` and `Retry-After`. A source holding nothing is always admitted. |
-| Bytes that would take the source past its cap | Refused, and the pipe closed. If the pipe itself held bytes, the source is scored (`byte_cap`), once per pipe. |
-| Bytes that would take the class or the broker past its cap, or a source over its fair share past seven eighths | Refused. In an HTTPS carrier request's body or the data it carries, the request is answered `503` with `Retry-After` and the session stays. Anywhere else -- data on the pipe's streams not yet read, or what the broker sends over the pipe -- the pipe is closed. |
+| Bytes that would take the source past its cap | Refused, and the pipe or connection closed. If it held bytes itself, the source is scored (`byte_cap`), once per pipe or connection. |
+| Bytes that would take the class or the broker past its cap, or a source over its fair share past seven eighths | Refused. In an HTTPS carrier request's body or the data it carries, the request is answered `503` with `Retry-After` and the session stays. Anywhere else -- data on a pipe's streams not yet read, what the broker sends over a pipe, or a CEDAR connection's frame buffers -- the pipe or connection is closed. |
 
 From half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL`:
 
@@ -330,8 +336,8 @@ does any of these, so the lockouts are long.
 | Opened a carrier pipe that was not authorized and sent no command over it within `CCB_CARRIER_PIPE_FIRST_BYTES` (not while the broker is saturated, as below) | 2 |
 | Sent a POST to the carrier path whose body is not an HTTPS carrier SYN (`not_carrier`) | 1 |
 | On a carrier pipe not yet authorized, sent more than 64 KiB on a stream the broker had closed for being over `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`; the pipe is closed (`stream_overrun`) | 5 |
-| Before its carrier pipe was authorized, sent a WebSocket message over the read limit, or an HTTPS carrier request body over the body limit; the pipe or the request is refused (`message_too_large`) | 5 |
-| A pipe that held bytes before it was authorized, closed because its source held `CCB_LIMIT_MAX_PENDING_BYTES` (`byte_cap`) | 2 |
+| Before its handshake completed, sent a CEDAR message over 256 KiB; or before its carrier pipe was authorized, sent a WebSocket message over the read limit, or an HTTPS carrier request body over the body limit. The connection, pipe or request is refused (`message_too_large`) | 5 |
+| A pipe or connection that held bytes before it was authorized, closed because its source held `CCB_LIMIT_MAX_PENDING_BYTES` (`byte_cap`) | 2 |
 
 **Auth track**: CEDAR peers that failed security. In an HTCondor pool this is
 nearly always a misconfiguration (an expired token, a rotated signing key, a

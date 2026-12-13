@@ -30,14 +30,6 @@ const (
 	reasonMessageTooLarge = "message_too_large"
 )
 
-// cedar's audit reasons for a pending connection's message over its limit
-// and for a buffer its receive budget refused. They are spelled out here
-// because the cedar this module requires does not yet define them.
-const (
-	cedarReasonMessageTooLarge audit.Reason = "message_too_large"
-	cedarReasonBufferRefused   audit.Reason = "buffer_refused"
-)
-
 // tooLargePenalty scores a message over the limit for a peer not yet
 // authorized. Neither CEDAR clients nor inside brokers send one.
 var tooLargePenalty = penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}
@@ -62,9 +54,9 @@ func penaltyFor(e audit.Event) (penalty, bool) {
 	}
 	if e.Type == audit.HandshakeFailed || e.Type == audit.SessionResumeFailed {
 		switch e.Reason {
-		case cedarReasonMessageTooLarge:
+		case audit.ReasonMessageTooLarge:
 			return tooLargePenalty, true
-		case cedarReasonBufferRefused:
+		case audit.ReasonBufferRefused:
 			// The budget refused for capacity, or for the source's own cap,
 			// which the budget scores itself (byteCapPenalty).
 			return penalty{}, false
