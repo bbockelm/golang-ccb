@@ -156,3 +156,22 @@ func TestUnauthorizedLimitScales(t *testing.T) {
 		}
 	}
 }
+
+// A client's DialConfig.ReadLimit caps the messages it reads.
+func TestDialReadLimit(t *testing.T) {
+	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, DialConfig{URL: base, Unauthenticated: true, Proxy: NoProxy, ReadLimit: 64 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { go c.Close() }()
+	s := acceptOne(t, ln)
+	s.(authorizer).Authorize()
+	go func() { _, _ = s.Write(make([]byte, 256<<10)) }()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 256<<10)); err == nil {
+		t.Fatal("a client with a 64 KiB read limit read a 256 KiB message")
+	}
+}

@@ -492,13 +492,13 @@ func Dial(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 		}
 		return nil, de
 	}
+	// The pipe outlives the dial context, so give NetConn its own lifetime.
+	// NetConn sets the read limit to unlimited, so set ours after it.
+	nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
 	if cfg.ReadLimit != 0 {
 		c.SetReadLimit(cfg.ReadLimit)
-	} else {
-		c.SetReadLimit(-1)
 	}
-	// The pipe outlives the dial context, so give NetConn its own lifetime.
-	return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
+	return nc, nil
 }
 
 // BearerToken extracts the token from an "Authorization: Bearer <token>" header.
