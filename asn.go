@@ -447,13 +447,18 @@ func (b *asnBuilder) addLine(line []byte) error {
 		return fmt.Errorf("%q is not an IP address", f[0])
 	}
 	bits64, ok := parseDecimal(f[1])
-	bits := int(bits64)
-	if !ok || bits > addr.BitLen() {
+	if !ok || bits64 > uint64(addr.BitLen()) {
 		return fmt.Errorf("%q is not a prefix length for %s", f[1], addr)
 	}
+	bits := int(bits64)
 	// An IPv4-mapped IPv6 prefix is the IPv4 prefix it maps: an address is
-	// looked up as IPv4 whichever way it is written.
+	// looked up as IPv4 whichever way it is written. One wider than an IPv4
+	// /8 is not a route anyone announces, and would give its origins most of
+	// the IPv4 space, so it is skipped.
 	if addr.Is4In6() && bits >= 96 {
+		if bits < 96+minMappedBits {
+			return fmt.Errorf("an IPv4-mapped prefix wider than /%d", 96+minMappedBits)
+		}
 		addr, bits = addr.Unmap(), bits-96
 	}
 	b.origins = b.origins[:0]
@@ -564,6 +569,10 @@ func (c *chunked[T]) all() []T {
 	c.chunks, c.n = nil, 0
 	return out
 }
+
+// minMappedBits is the shortest IPv4 prefix an IPv4-mapped IPv6 prefix may
+// map to.
+const minMappedBits = 8
 
 func hostMask32(bits int) uint32 {
 	if bits >= 32 {

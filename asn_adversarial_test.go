@@ -10,15 +10,18 @@ import (
 )
 
 // mappedAsIPv4 is the reference's reading of an IPv4-mapped IPv6 prefix
-// (::ffff:a.b.c.d/96 and longer): the IPv4 prefix it maps, as the parser
-// reads it.
+// (::ffff:a.b.c.d/96 and longer), as the parser reads it: the IPv4 prefix
+// it maps, or nothing if that is wider than an IPv4 /8.
 func mappedAsIPv4(prefixes []refPrefix) []refPrefix {
-	out := make([]refPrefix, len(prefixes))
-	for i, r := range prefixes {
+	out := make([]refPrefix, 0, len(prefixes))
+	for _, r := range prefixes {
 		if a := r.p.Addr(); a.Is4In6() && r.p.Bits() >= 96 {
+			if r.p.Bits() < 96+minMappedBits {
+				continue
+			}
 			r.p = netip.PrefixFrom(a.Unmap(), r.p.Bits()-96)
 		}
-		out[i] = r
+		out = append(out, r)
 	}
 	return out
 }

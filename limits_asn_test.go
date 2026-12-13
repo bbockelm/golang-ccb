@@ -499,6 +499,29 @@ func TestASNFallbackIgnoresRemovedFiles(t *testing.T) {
 	}
 }
 
+// A reconfig without files that is refused for another reason leaves the
+// loader as it was: the files in force are not reread at the next reconfig.
+func TestRefusedReconfigKeepsTheLoader(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.pfx2as")
+	writeDataFile(t, file, []byte("198.51.100.0\t24\t64500\n"), time.Unix(1_700_000_000, 0))
+	l := DefaultLimits()
+	l.ASNFiles = []string{file}
+	l.Classes = []NetworkClass{{Name: "POOL", ASNs: []uint32{64500}}}
+	srv, _, err := asnServer(t, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := DefaultLimits()
+	bad.Classes = []NetworkClass{{Name: "EMPTY"}} // neither networks nor ASNs
+	if err := srv.SetLimits(bad); err == nil {
+		t.Fatal("a class with neither networks nor ASNs was accepted")
+	}
+	if srv.asn.Table() == nil || srv.Limits().ASNTable == nil {
+		t.Fatal("a refused reconfig emptied the loader or the policy's table")
+	}
+}
+
 // TestASNFilesWithoutClassNeverBlock: with no class listing ASNs, files
 // that cannot be loaded are logged and counted, and the broker starts, or
 // the reconfig applies, without a table.

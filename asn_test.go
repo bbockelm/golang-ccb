@@ -446,7 +446,10 @@ func TestParseASNTableEdges(t *testing.T) {
 		"1.2.3.4.\t8\t5\n"+ // a trailing dot
 		"   15.0.0.0   8   6   \n"+
 		"::ffff:192.0.2.0\t120\t64496\n"+ // IPv4-mapped: 192.0.2.0/24
-		"::\t80\t64497\n") // covers the mapped block, but is IPv6
+		"::\t80\t64497\n"+ // covers the mapped block, but is IPv6
+		"::ffff:0:0\t96\t64999\n"+ // IPv4-mapped, but all of IPv4: skipped
+		"::ffff:20.0.0.0\t104\t64998\n"+ // IPv4-mapped /8: 20.0.0.0/8
+		"17.0.0.0\t4294967320\t5\n") // a length that wraps to 24 in 32 bits
 	for addr, want := range map[string][]uint32{
 		"10.1.1.1":         {10, 20, 30, 32, 54},
 		"11.1.1.1":         {4294967295},
@@ -457,13 +460,15 @@ func TestParseASNTableEdges(t *testing.T) {
 		"14.0.0.1":         nil,
 		"12.0.0.1":         nil,
 		"8.0.0.1":          nil,
+		"20.1.1.1":         {64998},
+		"17.0.0.1":         nil,
 	} {
 		if got := origins(tbl, addr); !slices.Equal(got, want) {
 			t.Errorf("Origins(%s) = %v, want %v", addr, got, want)
 		}
 	}
-	if i := tbl.Info(); i.Skipped != 7 {
-		t.Errorf("skipped %d lines, want 7: %q", i.Skipped, i.SkippedExamples)
+	if i := tbl.Info(); i.Skipped != 9 {
+		t.Errorf("skipped %d lines, want 9: %q", i.Skipped, i.SkippedExamples)
 	}
 
 	data := append(gz(t, "10.0.0.0\t8\t1\n"), gz(t, "11.0.0.0\t8\t2\n")...)

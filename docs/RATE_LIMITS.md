@@ -197,7 +197,8 @@ An address takes the origins of the most specific prefix containing it. A
 file may be gzip-compressed, as CAIDA's are; htc-ccb recognises that from the
 file's first bytes, whatever its name. The prefix length and AS numbers are
 plain decimal, with no sign. An IPv4-mapped prefix such as
-`::ffff:192.0.2.0/120` is read as the IPv4 prefix it maps. A line that does
+`::ffff:192.0.2.0/120` is read as the IPv4 prefix it maps; one wider than
+`/104` (an IPv4 `/8`) is skipped. A line that does
 not parse is skipped, counted, and logged with up to five examples. A file
 that cannot be read in full, that has a line longer than 1 MiB, or that has
 no line that parses, fails the load.

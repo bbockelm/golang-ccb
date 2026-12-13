@@ -1227,6 +1227,9 @@ func (s *Server) SetLimits(l Limits) error {
 		return err
 	}
 	s.limits.setPolicy(p)
+	if load.reset {
+		s.asn.Reset()
+	}
 	s.reportASN(load)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))
@@ -1247,20 +1250,20 @@ type asnLoad struct {
 	table *ASNTable // the table now in the policy
 	fresh bool      // table was just loaded and was not in force before
 	err   error     // the files could not be loaded; table is the one kept
+	reset bool      // no files: empty the loader once the policy is installed
 }
 
 // prepareASN fills in l.ASNTable from l.ASNFiles through loader, unless l
 // already has a table. inForce is the table of the policy in force. With no
-// files it resets loader, so that a later failure cannot bring back a table
-// no longer in force. A failed load keeps inForce; with none, it is an error
+// files it asks for loader to be reset once the policy is installed, so that
+// a later failure cannot bring back a table no longer in force. A failed load keeps inForce; with none, it is an error
 // only if a class lists ASNs.
 func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error) {
 	if l.ASNTable != nil {
 		return asnLoad{}, nil
 	}
 	if len(l.ASNFiles) == 0 {
-		loader.Reset()
-		return asnLoad{}, nil
+		return asnLoad{reset: true}, nil
 	}
 	load := asnLoad{files: l.ASNFiles}
 	t, err := loader.Load(l.ASNFiles)
