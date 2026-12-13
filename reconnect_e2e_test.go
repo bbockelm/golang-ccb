@@ -72,7 +72,9 @@ func TestReconnectReusesCCBID(t *testing.T) {
 		cur := srv.targets[id]
 		nextID := srv.nextID
 		srv.mu.Unlock()
-		if cur != nil && cur != orig {
+		// The server installs the new target before the listener has read the
+		// registration reply, so wait for the listener's contact too.
+		if cur != nil && cur != orig && lis.Contact() != "" {
 			if nextID != startNextID {
 				t.Errorf("reconnect minted a new CCBID: nextID %d -> %d", startNextID, nextID)
 			}

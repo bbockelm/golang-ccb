@@ -56,6 +56,11 @@ var notAKnob = map[string]bool{
 	// <SUBSYS>_AUDIT_LOG: golang-htcondor's daemon package reads it and opens
 	// the audit journal.
 	"CCB_AUDIT_LOG": true,
+	// golang-htcondor's daemon package reads <SUBSYS>_UPDATE_INTERVAL,
+	// <SUBSYS>_NAME and <SUBSYS>_ATTRS for the collector ad.
+	"CCB_UPDATE_INTERVAL": true,
+	"CCB_NAME":            true,
+	"CCB_ATTRS":           true,
 	// CEDAR command names, not configuration.
 	"CCB_PROXY_CONNECT":   true,
 	"CCB_REVERSE_CONNECT": true,

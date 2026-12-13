@@ -335,6 +335,8 @@ func run() error {
 		CarrierSSH:              cc.ssh,
 		OperatorWait:            cc.operatorWait,
 		DialControl:             dialControl,
+		StatsWindow:             configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
+		StatsQuantum:            configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
 		Tracing:                 traceHooks,
 		Logger:                  d.Slog(),
 	})
@@ -527,6 +529,12 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 		case <-ctx.Done():
 		}
 	}()
+
+	// The collector ad (CCB_ADVERTISE), which reports a carrier still
+	// coming up as well as one that is up. On the way out its loop
+	// invalidates the ad, which stop waits for.
+	adv := newAdvertiser(ctx, d, srv)
+	defer adv.stop()
 
 	awaitCarrierReady(ctx, d, srv)
 	return d.ServeListeners(ctx, serve, lns...)
