@@ -35,15 +35,25 @@ type ServerConfig struct {
 	Window int
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
+	// MaxSessions caps the HTTPS carrier sessions held at once, within the
+	// listener's own session limit (default DefaultMaxSessions). An HTTPS
+	// session costs the broker more than a WebSocket pipe -- a request per
+	// exchange, and the used-ID set behind the stateless SYN -- and is the
+	// fallback for the few nodes that cannot upgrade.
+	MaxSessions int
 }
+
+// DefaultMaxSessions is ServerConfig.MaxSessions's default.
+const DefaultMaxSessions = 512
 
 // Server serves the HTTPS carrier: SYN requests on the carrier path, and the
 // requests of established sessions on <path>/<id>.
 type Server struct {
-	cfg     ServerConfig
-	path    string
-	maxBody int64
-	window  uint64
+	cfg         ServerConfig
+	maxSessions int
+	path        string
+	maxBody     int64
+	window      uint64
 	// authMaxBody and authWindow are a session's once its peer is authorized;
 	// maxBody and window are where a session without a token starts.
 	authMaxBody int64
@@ -72,8 +82,12 @@ func Handler(cfg ServerConfig) *Server {
 		window:   uint64(cfg.Window),
 		log:      cfg.Logger,
 		sessions: make(map[string]*session),
-		used:     newUsedIDs(usedIDLimit(cfg.Admission.MaxSessions), time.Now()),
 	}
+	s.maxSessions = cfg.MaxSessions
+	if s.maxSessions <= 0 {
+		s.maxSessions = DefaultMaxSessions
+	}
+	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -285,6 +299,11 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
+	if s.Sessions() >= s.maxSessions {
+		wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
+		return
+	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
 	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: s.sessionKey(id[:])}
 	w.Header().Set("Content-Type", contentType)
@@ -389,6 +408,11 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		return nil, errSessionUnknown
 	}
 	if s.used.full() {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errBusy
+	}
+	if len(s.sessions) >= s.maxSessions {
 		s.mu.Unlock()
 		ticket.Done()
 		return nil, errBusy

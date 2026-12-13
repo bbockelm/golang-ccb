@@ -97,9 +97,13 @@ Requests within an established HTTPS carrier session are not admitted again.
 | Check | Refused how |
 |---|---|
 | The source is locked out | 503, `Retry-After` |
-| Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After` |
+| Connections per class and broker-wide (`CCB_LIMIT_CONNECT_CLASS_RATE`, `CCB_LIMIT_CONNECT_TOTAL_RATE`), if set | 503, `Retry-After` |
 | Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` |
 | Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` |
+
+The per-source connection rate (`CCB_LIMIT_CONNECT_RATE`) does not apply to
+pipes: a pipe is one inside broker, and a site of thousands behind one
+address reconnects them all at once after a broker restart.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until

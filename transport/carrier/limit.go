@@ -7,8 +7,9 @@ import (
 )
 
 // DefaultMaxSessions caps concurrently-held carrier pipes on a listener that
-// does not set its own. One pipe per inside broker, so this is a node count.
-const DefaultMaxSessions = 1024
+// does not set its own. One pipe per inside broker, so this is a node count:
+// enough for a few large sites through one broker.
+const DefaultMaxSessions = 32768
 
 // LimitListener bounds how many pipes a carrier listener holds at once, and
 // optionally how many come from one peer address.

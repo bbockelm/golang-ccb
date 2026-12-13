@@ -80,7 +80,8 @@ func (u *usedIDs) prune(now time.Time) int {
 	return visited
 }
 
-// usedIDLimit sizes the used-ID set: 64 IDs per session slot, and at least
-// 100,000 -- a sustained rate of sessions started and ended of
+// usedIDLimit sizes the used-ID set from the HTTPS carrier's own session
+// limit, whose sessions are all it holds IDs for: 64 IDs per session slot,
+// and at least 100,000 -- a sustained rate of sessions started and ended of
 // limit/sessionIDLifetime a second, past which new sessions wait.
 func usedIDLimit(maxSessions int) int { return max(100_000, 64*maxSessions) }

@@ -415,3 +415,41 @@ func TestCarrierReconnectBurstsAreNotScored(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+// CarrierMaxUnauthorized and CarrierHTTPSMaxSessions reach the carrier
+// listener: past the first, a pipe not yet authorized is refused; past the
+// second, an HTTPS session is, while a WebSocket pipe still opens.
+func TestCarrierSessionLimitsReachTheListener(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	refused := func(err error) bool {
+		var de *wscarrier.DialError
+		var se *httpcarrier.StatusError
+		return (errors.As(err, &de) && de.StatusCode == http.StatusServiceUnavailable) ||
+			(errors.As(err, &se) && se.StatusCode == http.StatusServiceUnavailable)
+	}
+
+	_, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) { c.CarrierMaxUnauthorized = 1 })
+	openPipe(t, wsURL)
+	if _, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Unauthenticated: true, Proxy: wscarrier.NoProxy}); !refused(err) {
+		t.Fatalf("a second pipe not yet authorized, past CarrierMaxUnauthorized = 1: %v", err)
+	}
+
+	_, wsURL2 := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) { c.CarrierHTTPSMaxSessions = 1 })
+	first := openPipe(t, pollURL(wsURL2))
+	st, err := first.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	handshake(t, st, ccb.CommandProxyConnect) // the broker holds the first session now
+	sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+	defer scancel()
+	if c, err := httpcarrier.Dial(sctx, httpcarrier.DialConfig{URL: pollURL(wsURL2), Unauthenticated: true, Proxy: wscarrier.NoProxy}); err == nil {
+		_ = c.Close()
+		t.Fatal("a second HTTPS session was opened past CarrierHTTPSMaxSessions = 1")
+	} else if !refused(err) {
+		t.Fatalf("a second HTTPS session: %v, want the broker's 503", err)
+	}
+	openPipe(t, wsURL2) // a WebSocket pipe is not counted against the HTTPS limit
+}
