@@ -345,9 +345,9 @@ func TestMismatchedWindowsStillCarryData(t *testing.T) {
 }
 
 // A broker restart: 300 nodes without tokens, all from one address (as behind
-// a site proxy or an ingress), redial within one round trip. Those past the
-// limit on sessions not yet in use are told to retry, and Dial does, so every
-// one gets in within seconds.
+// a site proxy or an ingress), redial within one round trip. The broker keeps
+// nothing for a session until its first request, so none is turned away for
+// arriving together, and every one gets in within seconds.
 func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
 	ts := startServer(t, serverOpts{})
 	go func() {
@@ -456,4 +456,23 @@ func TestClientRedialsAfterABrokerRestart(t *testing.T) {
 	c2 := dial(t, ts, DialConfig{URL: u, Hold: time.Second})
 	echo(ts.accept(t))
 	roundTrip(t, c2, []byte("after"), 10*time.Second)
+}
+
+// A first request that finds no slot free is retried after the broker's
+// Retry-After rather than on the client's own, quicker backoff.
+func TestFirstRequestRetryHonoursRetryAfter(t *testing.T) {
+	var full atomic.Bool
+	full.Store(true)
+	ts := startServer(t, serverOpts{refuse: full.Load})
+	_ = dial(t, ts, DialConfig{Hold: time.Second})
+	start := ts.requests.Load()
+	time.Sleep(1200 * time.Millisecond) // the window being measured
+	n := ts.requests.Load() - start
+	full.Store(false)
+	// Retry-After: 1, with jitter of half either way: the first request and at
+	// most two retries. The client's own backoff alone would make five.
+	if n > 3 {
+		t.Fatalf("%d first requests in 1.2 s against Retry-After: 1; want at most 3", n)
+	}
+	_ = ts.accept(t)
 }

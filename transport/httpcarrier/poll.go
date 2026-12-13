@@ -479,7 +479,13 @@ func (c *client) retry(what string, err error, backoff *time.Duration) bool {
 		return false
 	}
 	c.log.Debug("carrier request failed; retrying", "request", what, "error", err, "since_last_success", since.Round(time.Millisecond))
-	t := time.NewTimer(*backoff)
+	wait := *backoff
+	if se != nil && se.StatusCode == http.StatusServiceUnavailable && se.FromBroker && se.RetryAfter > 0 {
+		// The broker said when to come back -- a first request that found no
+		// slot, say -- so wait that long, with jitter, as Dial does for a SYN.
+		wait = se.RetryAfter/2 + rand.N(se.RetryAfter)
+	}
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-t.C:
