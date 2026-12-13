@@ -289,7 +289,11 @@ var errBusy = errors.New("httpcarrier: no carrier session slot is free")
 // slot is free.
 func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.Request) (*session, error) {
 	expiry := idExpiry(raw)
-	if time.Now().After(expiry) {
+	now := time.Now()
+	if now.After(expiry) || expiry.Sub(now) > sessionIDLifetime+time.Second {
+		// Expired, or expiring further ahead than an ID issued now would:
+		// issued before the clock stepped back, and possibly forgotten by
+		// the used set since.
 		return nil, errSessionUnknown
 	}
 	select {

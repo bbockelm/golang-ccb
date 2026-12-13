@@ -35,10 +35,12 @@ func (u *usedIDs) full() bool { return len(u.ids) >= u.max }
 
 func (u *usedIDs) len() int { return len(u.ids) }
 
-// add remembers id until expiry.
+// add remembers id until expiry. An expiry second prune has already passed
+// (the clock stepped back) goes in the next second prune will visit, so the ID
+// is still forgotten, no earlier than its expiry.
 func (u *usedIDs) add(id string, expiry time.Time) {
 	u.ids[id] = struct{}{}
-	sec := expiry.Unix()
+	sec := max(expiry.Unix(), u.next)
 	u.buckets[sec] = append(u.buckets[sec], id)
 }
 
@@ -46,7 +48,24 @@ func (u *usedIDs) add(id string, expiry time.Time) {
 // it visited: only those, whatever the size of the set.
 func (u *usedIDs) prune(now time.Time) int {
 	visited := 0
-	for ; u.next < now.Unix(); u.next++ {
+	end := now.Unix()
+	if end-u.next > int64(len(u.buckets)) {
+		// A gap wider than the buckets held (the clock stepped forward, or
+		// was set long after the broker started): visit the buckets rather
+		// than every second in between.
+		for sec, ids := range u.buckets {
+			if sec < end {
+				for _, id := range ids {
+					delete(u.ids, id)
+					visited++
+				}
+				delete(u.buckets, sec)
+			}
+		}
+		u.next = end
+		return visited
+	}
+	for ; u.next < end; u.next++ {
 		for _, id := range u.buckets[u.next] {
 			delete(u.ids, id)
 			visited++
