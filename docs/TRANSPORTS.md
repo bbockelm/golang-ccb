@@ -204,7 +204,10 @@ not a requirement.
   connection each time it goes quiet. The message read limit is lifted when a
   token is required (authenticated peer; yamux bounds its own windows) and
   bounded at 1 MiB when it is not — yamux's default stream window is 256 KiB,
-  so that is ample headroom while still bounding per-connection buffers.
+  so that is ample headroom while still bounding per-connection buffers —
+  until the pipe's peer is authorized: a `CCB_REGISTER` or `CCB_PROXY_CONNECT`
+  over it authorized at `DAEMON` or an `ADVERTISE_*` level for a peer that
+  authenticated. Then it is lifted as with a token.
 - **TLS**: `wss://` requires a server `CarrierTLS` and (client) `CarrierClientTLS`
   for CA roots; `ws://` is plaintext, for test/dev only.
 
@@ -405,7 +408,9 @@ every request safe to repeat.
 - A poll arriving while another is held ends the held one, which covers a client
   that gave up on a poll a proxy was still holding.
 - Each direction has a window, 8 MiB (unauthenticated sessions use the same
-  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`), and
+  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`, until
+  their peer is authorized as the WebSocket carrier's is; then 8 MiB, which the
+  broker announces in its next `ACK`, and the client follows), and
   `Write` blocks while it is full. Each
   `ACK` and `POLL` carries the receiver's limit (bytes consumed plus window); data
   past it is not sent. The window bounds the retransmit buffer on both sides.
@@ -471,14 +476,17 @@ restarts no longer recognises the IDs it handed out: their requests are answered
 `404`, and the client dials again. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
-capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
+capped at 1 MiB unauthenticated and 4 MiB with a token, or once the peer is
+authorized; every `ACK` from the broker carries its current limit in an optional
+trailing field, which an older peer ignores. Sessions are per process:
 a load balancer in front of several brokers must route by the session path.
 
 **Throughput.** Upstream is one request of up to the body cap in flight, so about
 20 MiB/s at a 50 ms round trip through a proxy. Downstream, a streamed poll is
 limited only by the 4 MiB response cap; buffered mode moves up to 4 MiB per round
-trip. Unauthenticated, the 1 MiB window bounds both directions: about 10 MiB/s
-each way with 50 ms added per exchange on loopback.
+trip. Unauthenticated and not yet authorized, the 1 MiB window bounds both
+directions: about 10 MiB/s each way with 50 ms added per exchange on loopback,
+against about 35 MiB/s from the node and 65 MiB/s to it once authorized.
 
 **Redirects** are not followed. A carrier request answered with one fails, naming
 where it pointed; the health check's `session` stage says so.

@@ -775,8 +775,8 @@ is off by default; `-carrier-check` (§6) tells you whether it would help.
 **What it costs.** A quiet tunnel makes one request every 25 seconds, plus one
 per keepalive. Through a proxy that buffers responses, the carrier notices and
 switches to one round trip per burst of data. Data from the node travels one
-request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`,
-which also uses a 1 MiB window, as the WebSocket carrier does). Redirects are
+request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`
+until the broker is authorized, with a 1 MiB window, §8). Redirects are
 not followed: if your broker's URL moved, update the next hop. While jobs run the node holds two
 connections to the proxy rather than one (one, if the path speaks HTTP/2).
 
@@ -1008,10 +1008,22 @@ Two things to check when you turn it on:
 The upgrade endpoint is open in this mode, so it carries its own limits:
 `CCB_CARRIER_MAX_SESSIONS` (default 1024 — one per glidein broker, so raise it
 if you tunnel more nodes than that through one broker),
-`CCB_CARRIER_PIPE_PROBATION` (default 60s — drops a connection that never
-registers; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE` (default off:
-behind an intercepting proxy every glidein arrives from the proxy's address, so
-this limit would fall on the one source that must not be limited).
+`CCB_CARRIER_PIPE_PROBATION` (default 60s — drops a connection whose broker has
+not been authorized by then; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE`
+(default off: behind an intercepting proxy every glidein arrives from the
+proxy's address, so this limit would fall on the one source that must not be
+limited).
+
+In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
+requests of up to 1 MiB. It gets the full buffers -- 8 MiB, and 4 MiB requests --
+once the glidein's broker is authorized: its `CCB_REGISTER`, or a
+`CCB_PROXY_CONNECT`, is authorized at `DAEMON` or an `ADVERTISE_*` level after
+the CEDAR handshake authenticated it. A broker that does not authenticate never
+gets them, and is dropped at the end of `CCB_CARRIER_PIPE_PROBATION`. Connections
+not yet authorized have a limit of their own, half `CCB_CARRIER_MAX_SESSIONS`
+(at least 256); past it a new connection is refused with `Retry-After` and the
+glidein's broker tries again shortly. With a token none of this applies: the
+token was checked when the connection was made.
 
 Expect a different symptom from a bad credential. It used to fail the dial with
 `unauthorized`; now the carrier comes up and registration never completes, so
@@ -1044,7 +1056,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (1024) |
 | `CCB_CARRIER_MAX_PER_SOURCE` | concurrent tunnels from one address (0 = off; leave off behind a proxy) |
-| `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may sit without registering (60; `0` disables) |
+| `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may stay open before its broker is authorized -- without a token -- or, with one, before it opens a connection (60; `0` disables) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |
 | `CCB_CARRIER_RETRY_INITIAL` / `CCB_CARRIER_RETRY_MAX` | seconds before, and the ceiling on, retrying a `cmd:` carrier (1 / 60) |
