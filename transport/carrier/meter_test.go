@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/hashicorp/yamux"
 )
 
 // fakeBudget is a Budget with an optional limit that records what it holds.
@@ -73,6 +75,9 @@ func TestMeterCountsUnreadStreamData(t *testing.T) {
 	d, _ := b.dial(t)
 	b.timers.await(t)
 	client, srv := b.stream(t, d)
+	if n := srv.(*pipeConn).state.meter.queued(); n != 0 {
+		t.Fatalf("the listener accepted the stream and the meter still awaits %d", n)
+	}
 	if _, err := client.Write(make([]byte, 100<<10)); err != nil {
 		t.Fatal(err)
 	}
@@ -397,9 +402,105 @@ func TestMeterKeepsAPipeThroughARefusedBurst(t *testing.T) {
 	}
 }
 
+// queued is how many tracked streams await accept.
+func (m *meter) queued() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.unaccepted)
+}
+
 // tracked is how many streams the meter tracks.
 func (m *meter) tracked() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.streams)
+}
+
+// Streams yamux resets because its accept backlog is full stop counting once
+// a stream opened after them is accepted: yamux queues accepted streams in
+// the order their SYNs arrive, and discards what is sent on a reset one.
+func TestMeterForgetsStreamsYamuxReset(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	srvEnd, cliEnd := net.Pipe()
+	t.Cleanup(func() { _ = srvEnd.Close(); _ = cliEnd.Close() })
+	m := newMeter(srvEnd, fb)
+	cfg := yamuxConfig(0)
+	cfg.AcceptBacklog = 2
+	srv, err := yamux.Server(m, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	cli, err := yamux.Client(cliEnd, yamuxConfig(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	open := func() *yamux.Stream {
+		st, err := cli.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reset streams may refuse the write; the frames that do go out
+		// are what the meter must stop counting.
+		_, _ = st.Write(make([]byte, 100))
+		return st
+	}
+	for range 4 { // two fill the backlog; yamux resets two
+		open()
+	}
+	accept := func() uint32 {
+		raw, err := srv.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.accepted(raw.StreamID())
+		return raw.StreamID()
+	}
+	accept()
+	accept()
+	open()
+	if id := accept(); id != 9 {
+		t.Fatalf("accepted stream %d after the backlog, want 9", id)
+	}
+	waitFor(t, "only the accepted streams' unread bytes to count", fb.heldIs(300))
+	if n := m.tracked(); n != 3 {
+		t.Fatalf("the meter tracks %d streams, want the 3 accepted", n)
+	}
+}
+
+// The order rule in isolation: a tracked stream opened before the one
+// accepted, and not accepted itself, is forgotten and what it held released;
+// what is sent on it after is not counted.
+func TestMeterAcceptedOrder(t *testing.T) {
+	const typeWindowUpdate = 1
+	fb := &fakeBudget{t: t}
+	var wire bytes.Buffer
+	for _, id := range []uint32{1, 3, 5, 7} {
+		wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, id, 0, nil))
+	}
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 50, make([]byte, 50)))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 3, 100, make([]byte, 100)))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 5, 200, make([]byte, 200)))
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	m.accepted(99) // a stream the meter never saw opened: nothing to infer
+	m.accepted(1)
+	if h, _, _ := fb.state(); h != 350 {
+		t.Fatalf("after the first stream was accepted %d held, want 350", h)
+	}
+	m.accepted(7)
+	if h, _, _ := fb.state(); h != 50 {
+		t.Fatalf("after stream 7 was accepted %d held, want 50: 3 and 5 were reset", h)
+	}
+	m.Conn = &chunkConn{r: bytes.NewReader(yamuxFrame(yamuxTypeData, 0, 3, 300, make([]byte, 300))), chunk: 4096}
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	m.accepted(3)
+	if h, _, _ := fb.state(); h != 50 || m.tracked() != 2 {
+		t.Fatalf("%d held over %d streams, want 50 over 2", h, m.tracked())
+	}
 }

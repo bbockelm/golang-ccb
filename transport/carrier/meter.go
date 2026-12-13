@@ -70,6 +70,9 @@ type meter struct {
 
 	mu      sync.Mutex
 	streams map[uint32]*meteredStream
+	// unaccepted are the tracked streams the listener has not yet accepted,
+	// in the order their SYNs arrived (see accepted).
+	unaccepted []*meteredStream
 	// outstanding is what the meter has reserved and not released.
 	outstanding int64
 }
@@ -81,6 +84,7 @@ type meteredStream struct {
 	// released by a read from the stream or by a close.
 	held        int64
 	pending     int64
+	accepted    bool
 	localClosed bool
 	peerClosed  bool
 }
@@ -147,6 +151,7 @@ func (m *meter) abandon() {
 	m.outstanding = 0
 	m.stopped.Store(true)
 	m.streams = nil
+	m.unaccepted = nil
 	m.mu.Unlock()
 	if out > 0 {
 		m.budget.Release(int(out))
@@ -191,6 +196,7 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 			}
 			s = &meteredStream{id: id}
 			m.streams[id] = s
+			m.queueLocked(s)
 		}
 		m.target = nil
 		if typ == yamuxTypeData {
@@ -217,6 +223,58 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 		}
 	}
 	return charge, release, nil
+}
+
+// queueLocked adds a newly opened stream to those awaiting accept,
+// dropping from the queue, now and then, the streams no longer tracked.
+// The caller holds m.mu.
+func (m *meter) queueLocked(s *meteredStream) {
+	if len(m.unaccepted) >= 2*maxMeteredStreams {
+		kept := m.unaccepted[:0]
+		for _, q := range m.unaccepted {
+			if m.streams[q.id] == q {
+				kept = append(kept, q)
+			}
+		}
+		m.unaccepted = kept
+	}
+	m.unaccepted = append(m.unaccepted, s)
+}
+
+// accepted notes that the listener accepted stream id from yamux. yamux
+// queues the streams it accepts in the order their SYNs arrive, and resets
+// a stream whose SYN finds its accept backlog full, dropping it and
+// discarding what is sent on it. So a tracked stream whose SYN came before
+// id's and that was not accepted first was reset: the meter forgets it,
+// releasing what it counted, and counts nothing sent on it after.
+func (m *meter) accepted(id uint32) {
+	if m.stopped.Load() {
+		return
+	}
+	m.mu.Lock()
+	s := m.streams[id]
+	if m.stopped.Load() || s == nil || s.accepted {
+		m.mu.Unlock()
+		return
+	}
+	var release int64
+	for len(m.unaccepted) > 0 {
+		q := m.unaccepted[0]
+		m.unaccepted[0] = nil
+		m.unaccepted = m.unaccepted[1:]
+		if q == s {
+			s.accepted = true
+			break
+		}
+		if m.streams[q.id] == q && !q.accepted {
+			release += m.forget(q.id, q)
+		}
+	}
+	m.outstanding -= release
+	m.mu.Unlock()
+	if release > 0 {
+		m.budget.Release(int(release))
+	}
 }
 
 // forget stops tracking a stream, returning what it held. The caller holds
@@ -282,6 +340,7 @@ func (m *meter) stop() {
 	defer m.mu.Unlock()
 	m.stopped.Store(true)
 	m.streams = nil
+	m.unaccepted = nil
 }
 
 // held is what the meter counts against the budget now, for tests.
