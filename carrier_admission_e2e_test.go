@@ -223,7 +223,8 @@ func TestCarrierUnauthorizedStreamCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = idle.Close() })
-	// The second stream authorizes the pipe; until then a third is refused.
+	// The second stream registers, authorizing the pipe; until then a third
+	// is refused.
 	cmd, err := md.Open(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +239,7 @@ func TestCarrierUnauthorizedStreamCap(t *testing.T) {
 		t.Fatalf("a third stream on a pipe capped at 2 read %v, want EOF", err)
 	}
 	_ = extra.Close()
-	handshake(t, cmd, ccb.CommandProxyConnect)
+	registerOver(t, cmd)
 	for range 3 {
 		st, err := md.Open(t.Context())
 		if err != nil {
@@ -249,16 +250,69 @@ func TestCarrierUnauthorizedStreamCap(t *testing.T) {
 	}
 }
 
-// handshake runs an authenticated CEDAR handshake for command over conn.
-func handshake(t *testing.T, conn net.Conn, command int) {
+// handshake runs an authenticated CEDAR handshake for command over conn, and
+// returns the stream. cedar answers the handshake before the command's
+// handler runs, so the pipe may not yet be authorized when it returns.
+func handshake(t *testing.T, conn net.Conn, command int) *stream.Stream {
 	t.Helper()
 	cfg := *claimSec()
 	cfg.Command = command
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := security.NewAuthenticator(&cfg, stream.NewStream(conn)).ClientHandshake(ctx); err != nil {
+	st := stream.NewStream(conn)
+	if _, err := security.NewAuthenticator(&cfg, st).ClientHandshake(ctx); err != nil {
 		t.Fatalf("handshake for command %d: %v", command, err)
 	}
+	return st
+}
+
+// registerOver registers a daemon over conn, as an inside broker does,
+// returning once the broker has answered: by then the registration has
+// authorized the pipe.
+func registerOver(t *testing.T, conn net.Conn) {
+	t.Helper()
+	st := handshake(t, conn, ccb.CommandRegister)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ad := ccb.NewAd(map[string]any{ccb.AttrCommand: ccb.CommandRegister, ccb.AttrName: "inside-broker"})
+	if err := ccb.WriteControlAd(ctx, st, ad); err != nil {
+		t.Fatalf("sending the registration: %v", err)
+	}
+	reply, err := ccb.ReadControlAd(ctx, st)
+	if err != nil {
+		t.Fatalf("reading the registration's reply: %v", err)
+	}
+	if ccb.AdString(reply, ccb.AttrCCBID) == "" {
+		t.Fatalf("the registration was not accepted: %v", reply)
+	}
+}
+
+// An inside broker opens its other connections as soon as its registration
+// is answered. The broker authorizes the pipe before it answers, so a stream
+// opened at once is served, not refused at the stream cap -- here one, held
+// by the registration itself. The registration's handler is held just after
+// its reply until that stream has been served, so nothing it does afterwards
+// can be what let the stream in.
+func TestCarrierStreamRightAfterRegistering(t *testing.T) {
+	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
+		c.CarrierMaxUnauthorizedStreams = 1
+	})
+	release := make(chan struct{})
+	srv.afterRegisterReply = func() { <-release }
+	md := openPipe(t, wsURL)
+	reg, err := md.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	registerOver(t, reg)
+	next, err := md.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = next.Close() })
+	handshake(t, next, ccb.CommandProxyConnect)
+	close(release)
 }
 
 // With the probation off, pipes that are never authorized do not hold their

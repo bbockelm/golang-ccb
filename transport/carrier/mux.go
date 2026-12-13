@@ -86,14 +86,16 @@ const DefaultUnauthorizedStreams = 4
 
 // A stream refused over the cap is closed and then drained, so what its peer
 // sends does not stay buffered, until its peer closes it too -- which a CEDAR
-// client does as soon as it reads the close, a round trip later. A pipe whose
-// peer sends more than overrunBytes on one refused stream is closed
-// (PipeHooks.Overrun). One with more than maxRefusedOpen refused streams
-// still open is closed too, as yamux resets a stream past its accept
-// backlog: that bounds what the refused streams hold, and is not reported.
+// client does as soon as it reads the close, a round trip later. A pipe not
+// yet authorized whose peer sends more than overrunBytes on one refused
+// stream is closed (PipeHooks.Overrun). While maxRefusedDraining refused
+// streams are being drained the pipe accepts no more streams: new ones wait
+// in yamux's accept backlog, which resets those past it, until some of the
+// refused are closed or the pipe is authorized. A burst never closes the
+// pipe.
 const (
-	overrunBytes   = 64 << 10
-	maxRefusedOpen = 256
+	overrunBytes       = 64 << 10
+	maxRefusedDraining = 4096
 )
 
 // PipeHooks observe the lifetime of individual pipes behind a MuxListener.
@@ -179,8 +181,8 @@ type pipeState struct {
 	// counts the streams handed out and not yet closed by the broker.
 	authorized atomic.Bool
 	open       atomic.Int32
-	// refused counts the streams closed for being over the cap.
-	refused atomic.Int64
+	// authorizedCh is closed when the pipe is authorized.
+	authorizedCh chan struct{}
 }
 
 const (
@@ -202,6 +204,9 @@ func (p *pipeState) authorize() {
 	p.started()
 	p.authorized.Store(true)
 	p.once.Do(func() {
+		if p.authorizedCh != nil {
+			close(p.authorizedCh)
+		}
 		if p.onAuth != nil {
 			p.onAuth()
 		}
@@ -282,8 +287,8 @@ func WithFirstBytesTimeout(d time.Duration) MuxOption {
 // WithUnauthorizedStreams caps the streams a pipe whose peer must still be
 // authorized (an Authorizer not authorized on arrival) may hold open at
 // once: a stream past the cap is closed as it is accepted, not queued. A pipe
-// that keeps sending on a refused stream is closed (PipeHooks.Overrun). The
-// cap lifts when the pipe is authorized. Zero or negative is no cap; unset means
+// not yet authorized that keeps sending on a refused stream is closed
+// (PipeHooks.Overrun). The cap lifts when the pipe is authorized. Zero or negative is no cap; unset means
 // DefaultUnauthorizedStreams.
 func WithUnauthorizedStreams(n int) MuxOption {
 	return func(l *MuxListener) { l.unauthStreams = n }
@@ -301,6 +306,10 @@ type MuxListener struct {
 	firstBytes  time.Duration
 	// unauthStreams caps the open streams of a pipe not yet authorized.
 	unauthStreams int
+	// refused, if set, is told of each stream refused over the cap, and
+	// maxDraining is maxRefusedDraining. For tests.
+	refused     func()
+	maxDraining int32
 	// afterFunc starts the first-bytes timer: time.AfterFunc, except in tests.
 	afterFunc func(d time.Duration, f func()) (stop func() bool)
 	hooks     PipeHooks
@@ -321,6 +330,7 @@ func NewMuxListener(inner net.Listener, opts ...MuxOption) *MuxListener {
 		cancel:        cancel,
 		firstStream:   DefaultFirstStreamTimeout,
 		unauthStreams: DefaultUnauthorizedStreams,
+		maxDraining:   maxRefusedDraining,
 		afterFunc: func(d time.Duration, f func()) func() bool {
 			return time.AfterFunc(d, f).Stop
 		},
@@ -362,33 +372,10 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 	// Probation: a pipe that never opens a stream is dropped, and so is one
 	// whose peer must be authorized and is not, in time. Stopping the timer
 	// leaves an established carrier untouched.
-	state := &pipeState{pipe: pipe}
+	state := &pipeState{pipe: pipe, authorizedCh: make(chan struct{})}
 	mustAuthorize := mustAuthorize(pipe)
 	limited := mustAuthorize && l.unauthStreams > 0
-	var lingering atomic.Int32
-	var overrun sync.Once
-	refuse := func(raw *yamux.Stream) {
-		_ = raw.Close()
-		state.refused.Add(1)
-		if lingering.Add(1) > maxRefusedOpen {
-			lingering.Add(-1)
-			_ = sess.Close()
-			return
-		}
-		l.wg.Add(1)
-		go func() {
-			defer l.wg.Done()
-			defer lingering.Add(-1)
-			if n, _ := io.Copy(io.Discard, io.LimitReader(raw, overrunBytes+1)); n > overrunBytes {
-				overrun.Do(func() {
-					if l.hooks.Overrun != nil {
-						l.hooks.Overrun(pipe)
-					}
-					_ = sess.Close()
-				})
-			}
-		}()
-	}
+	refused := &refusedStreams{l: l, sess: sess, pipe: pipe, state: state, room: make(chan struct{}, 1)}
 	var probation *time.Timer
 	if l.firstStream > 0 {
 		probation = time.AfterFunc(l.firstStream, func() { _ = sess.Close() })
@@ -410,13 +397,16 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 		defer state.fbStop()
 	}
 	for {
+		if limited && !refused.waitForRoom() {
+			return
+		}
 		raw, err := sess.AcceptStream()
 		if err != nil {
 			return // session died
 		}
 		if limited && !state.authorized.Load() && int(state.open.Load()) >= l.unauthStreams {
 			// Over the cap: closed, not queued.
-			refuse(raw)
+			refused.refuse(raw)
 			continue
 		}
 		state.open.Add(1)
@@ -439,6 +429,69 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 			return
 		}
 	}
+}
+
+// refusedStreams are the streams a pipe not yet authorized opened over its
+// cap: each is closed and drained until its peer closes it too.
+type refusedStreams struct {
+	l        *MuxListener
+	sess     *yamux.Session
+	pipe     net.Conn
+	state    *pipeState
+	draining atomic.Int32
+	room     chan struct{} // a drain ended
+	overrun  sync.Once
+}
+
+func (r *refusedStreams) refuse(raw *yamux.Stream) {
+	_ = raw.Close()
+	if r.l.refused != nil {
+		r.l.refused()
+	}
+	r.draining.Add(1)
+	r.l.wg.Add(1)
+	go r.drain(raw)
+}
+
+func (r *refusedStreams) drain(raw *yamux.Stream) {
+	defer r.l.wg.Done()
+	defer func() {
+		r.draining.Add(-1)
+		select {
+		case r.room <- struct{}{}:
+		default:
+		}
+	}()
+	n, _ := io.Copy(io.Discard, io.LimitReader(raw, overrunBytes+1))
+	if n <= overrunBytes {
+		return
+	}
+	if r.state.authorized.Load() {
+		// Authorized since: what it sends is no longer limited.
+		_, _ = io.Copy(io.Discard, raw)
+		return
+	}
+	r.overrun.Do(func() {
+		if r.l.hooks.Overrun != nil {
+			r.l.hooks.Overrun(r.pipe)
+		}
+		_ = r.sess.Close()
+	})
+}
+
+// waitForRoom holds the accept loop while too many refused streams are being
+// drained, until one ends, the pipe is authorized, or it closes, which it
+// reports as false.
+func (r *refusedStreams) waitForRoom() bool {
+	for !r.state.authorized.Load() && r.draining.Load() >= r.l.maxDraining {
+		select {
+		case <-r.room:
+		case <-r.state.authorizedCh:
+		case <-r.sess.CloseChan():
+			return false
+		}
+	}
+	return true
 }
 
 // handOff gives st to Accept, reporting false (having closed st) when the
