@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -259,5 +260,67 @@ func staticVerifier(good string) TokenVerifier {
 			return "", errors.New("bad token")
 		}
 		return "node", nil
+	}
+}
+
+// Refusals for capacity -- the session limit, or an Admit refusal that is
+// Busy -- get a Retry-After that grows with how many are refused.
+func TestBusyRetryAfterGrows(t *testing.T) {
+	clk := newFakeClock()
+	ra := newRecordingAdmit()
+	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, MaxSessions: 1, Admit: ra.admit, Pressure: NewPressure(clk.now)})
+	c, err := dialUnauth(t, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { go c.Close() }()
+	acceptOne(t, ln)
+	var first, last string
+	for i := range 150 {
+		a := upgradeRequest(t, base, "")
+		if a.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("upgrade %d past the session limit got %d", i, a.StatusCode)
+		}
+		if i == 0 {
+			first = a.Header.Get("Retry-After")
+		}
+		last = a.Header.Get("Retry-After")
+	}
+	if first != "1" || last != "4" {
+		t.Fatalf("Retry-After went from %q to %q over 150 refusals in an instant, want 1 to 4", first, last)
+	}
+	ra.mu.Lock()
+	ra.refuse = busyErr{}
+	ra.mu.Unlock()
+	if a := upgradeRequest(t, base, ""); a.Header.Get("Retry-After") != "4" {
+		t.Fatalf("a busy Admit refusal got Retry-After %q, want 4", a.Header.Get("Retry-After"))
+	}
+}
+
+type busyErr struct{}
+
+func (busyErr) Error() string { return "at its cap" }
+func (busyErr) Busy() bool    { return true }
+
+// A dial refused by the broker reports its Retry-After; a 503 from something
+// else in the path does not count as the broker's.
+func TestDialReportsBrokerRetryAfter(t *testing.T) {
+	ra := newRecordingAdmit()
+	ra.refuse = waitErr{90 * time.Second}
+	_, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, Admit: ra.admit})
+	_, err := dialUnauth(t, base)
+	var de *DialError
+	if !errors.As(err, &de) || de.BrokerRetryAfter() != 90*time.Second {
+		t.Fatalf("Dial = %v, want the broker's Retry-After of 90s", err)
+	}
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer proxy.Close()
+	_, err = dialUnauth(t, strings.Replace(proxy.URL, "http://", "ws://", 1)+DefaultPath)
+	if !errors.As(err, &de) || de.RetryAfter != 30*time.Second || de.BrokerRetryAfter() != 0 {
+		t.Fatalf("Dial = %v (%+v), want a Retry-After of 30s that is not the broker's", err, de)
 	}
 }

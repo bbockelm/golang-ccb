@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -200,6 +201,62 @@ type carrierClient struct {
 	md       *carrier.MuxDialer
 	lastPipe net.Conn
 	done     bool
+
+	// notBefore is when the broker's most recent Retry-After, with jitter,
+	// lets a new pipe be dialed.
+	paceMu    sync.Mutex
+	notBefore time.Time
+}
+
+// brokerRetryAfter is how long a broker asked to be left before the next
+// pipe, as a refused dial, or a pipe that failed on a refusal, reports it.
+type brokerRetryAfter interface{ BrokerRetryAfter() time.Duration }
+
+// noteRetryAfter records a broker's Retry-After of d: no new pipe is dialed
+// for d, and up to half as long again, so that inside brokers refused
+// together do not return together.
+func (c *carrierClient) noteRetryAfter(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	nb := time.Now().Add(d + rand.N(d/2+1))
+	c.paceMu.Lock()
+	defer c.paceMu.Unlock()
+	if nb.After(c.notBefore) {
+		c.notBefore = nb
+	}
+}
+
+func retryAfterOf(err error) time.Duration {
+	var ra brokerRetryAfter
+	if errors.As(err, &ra) {
+		return ra.BrokerRetryAfter()
+	}
+	return 0
+}
+
+// awaitPacing waits out the broker's most recent Retry-After, or returns an
+// error if ctx ends first.
+func (c *carrierClient) awaitPacing(ctx context.Context) error {
+	c.paceMu.Lock()
+	wait := time.Until(c.notBefore)
+	c.paceMu.Unlock()
+	if wait <= 0 {
+		return nil
+	}
+	c.log.Info("waiting before opening a carrier session, as the broker asked", "carrier", c.describe(),
+		"wait", wait.Round(time.Second))
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("carrier %s: the broker asked for %s before the next session: %w",
+			c.describe(), wait.Round(time.Second), ctx.Err())
+	case <-c.closed:
+		return net.ErrClosed
+	}
 }
 
 func newCarrierClient(ref carrierRef, cfg Config, log *slog.Logger, gate *carrier.HumanGate) (*carrierClient, error) {
@@ -486,8 +543,12 @@ func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error)
 	if md, err := c.liveSession(); md != nil || err != nil {
 		return md, err
 	}
+	if err := c.awaitPacing(ctx); err != nil {
+		return nil, err
+	}
 	pipe, err := c.src.Pipe(ctx)
 	if err != nil {
+		c.noteRetryAfter(retryAfterOf(err))
 		if errors.Is(err, carrier.ErrPipeExhausted) {
 			c.log.Error("the carrier pipe has closed and cannot be re-established; this broker can no longer reach its outside CCB",
 				"carrier", c.describe())
@@ -532,6 +593,10 @@ func (c *carrierClient) liveSession() (*carrier.MuxDialer, error) {
 	if c.md != nil {
 		_ = c.md.Close()
 		c.md = nil
+		// A pipe that failed on the broker's refusal says how long to wait.
+		if ra, ok := c.lastPipe.(brokerRetryAfter); ok {
+			c.noteRetryAfter(ra.BrokerRetryAfter())
+		}
 	}
 	return nil, nil
 }

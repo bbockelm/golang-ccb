@@ -77,8 +77,9 @@ func TestSessionIDFromBeforeAClockStepBack(t *testing.T) {
 	}
 }
 
-// A first request refused 503 with a long Retry-After fails the pipe at Grace,
-// not after the wait the broker asked for.
+// A first request refused 503 with a Retry-After longer than Grace fails the
+// pipe at once, neither waiting out Grace nor retrying early, and the pipe
+// reports the broker's ask.
 func TestRetryAfterDoesNotOutlastGrace(t *testing.T) {
 	var key [sessionKeyLen]byte
 	id := newSessionID(time.Now().Add(time.Minute))
@@ -95,12 +96,15 @@ func TestRetryAfterDoesNotOutlastGrace(t *testing.T) {
 		_, _ = w.Write(errorFrame("busy").AppendTo(nil))
 	}))
 	t.Cleanup(hs.Close)
-	c := dial(t, &testServer{url: hs.URL + wscarrier.DefaultPath}, DialConfig{Grace: 2 * time.Second, Hold: time.Second})
-	_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
+	c := dial(t, &testServer{url: hs.URL + wscarrier.DefaultPath}, DialConfig{Grace: 30 * time.Second, Hold: time.Second})
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	start := time.Now()
 	_, err := c.Read(make([]byte, 1))
-	if !strings.Contains(fmt.Sprint(err), "no exchange") {
-		t.Errorf("Read returned %v after %s, want the grace failure", err, time.Since(start).Round(100*time.Millisecond))
+	if !strings.Contains(fmt.Sprint(err), "past this pipe's grace") {
+		t.Errorf("Read returned %v after %s, want the pipe failed on the broker's ask", err, time.Since(start).Round(100*time.Millisecond))
+	}
+	if d := asClient(t, c).BrokerRetryAfter(); d != time.Hour {
+		t.Errorf("the failed pipe reports a Retry-After of %v, want 1h", d)
 	}
 }
 

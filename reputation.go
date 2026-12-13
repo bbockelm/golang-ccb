@@ -512,6 +512,7 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 		Source: key.source,
 		Limit:  "until " + refuse.until.UTC().Format(time.RFC3339),
 		Track:  refuse.key.track.String(),
+		Until:  refuse.until,
 	}
 }
 

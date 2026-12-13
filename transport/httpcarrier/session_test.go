@@ -430,7 +430,7 @@ func TestRetryAfterIsCapped(t *testing.T) {
 		if !errors.As(statusError("https://broker/ccb/tunnel", resp, nil), &se) {
 			t.Fatalf("Retry-After %s: not a StatusError", h)
 		}
-		if want := time.Duration(maxRetryAfterSecs) * time.Second; se.RetryAfter != want {
+		if want := wscarrier.MaxRetryAfter; se.RetryAfter != want {
 			t.Errorf("Retry-After %s recorded as %v, want %v", h, se.RetryAfter, want)
 		}
 	}

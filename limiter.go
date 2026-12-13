@@ -69,7 +69,29 @@ type LimitError struct {
 	// Track is the lockout track ("probe" or "auth") for a connection
 	// refused because its source is locked out (Scope "locked-out").
 	Track string
+
+	// Until is when the lockout ends, for Scope "locked-out".
+	Until time.Time
+	// Wait is how long until the rate limit would admit the operation, when
+	// it is known.
+	Wait time.Duration
+	// AtCap marks a refusal by a cap on what is held at once.
+	AtCap bool
 }
+
+// RetryAfter is how long the refused peer should wait: until its lockout
+// ends, or until the rate limit admits it. It is 0 for a cap, which is
+// Busy instead.
+func (e *LimitError) RetryAfter() time.Duration {
+	if e.Scope == scopeLockedOut {
+		return max(time.Until(e.Until), 0)
+	}
+	return e.Wait
+}
+
+// Busy reports a refusal by a cap: the wait depends on how many others are
+// refused, not on this peer.
+func (e *LimitError) Busy() bool { return e.AtCap }
 
 func (e *LimitError) Error() string {
 	if e.Scope == scopeLockedOut {
@@ -433,7 +455,9 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	}
 	if delay > maxWait {
 		cancelAll()
-		return l.refuse(kind, worst, eps)
+		e := l.refuse(kind, worst, eps)
+		e.Wait = delay
+		return e
 	}
 	if delay <= 0 {
 		return nil
@@ -551,6 +575,7 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 				Class:  h.key.class,
 				Source: h.key.source,
 				Limit:  fmt.Sprintf("%d at once", h.cap),
+				AtCap:  true,
 			}
 			if e.Source == "" {
 				e.Source = firstSource(eps)

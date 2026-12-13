@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -144,6 +143,31 @@ func (e *StatusError) Error() string {
 
 // Redirect reports whether the answer was a redirect.
 func (e *StatusError) Redirect() bool { return e.StatusCode >= 300 && e.StatusCode < 400 }
+
+// BrokerRetryAfter is how long the broker asked this node to wait: the
+// Retry-After of a 503 the broker itself sent, or 0.
+func (e *StatusError) BrokerRetryAfter() time.Duration {
+	if e.FromBroker && e.StatusCode == http.StatusServiceUnavailable {
+		return e.RetryAfter
+	}
+	return 0
+}
+
+// brokerRetryAfter is the broker's Retry-After carried by err, or 0.
+func brokerRetryAfter(err error) time.Duration {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.BrokerRetryAfter()
+	}
+	return 0
+}
+
+// retryWait is how long to wait for a Retry-After of d: d, and up to half as
+// long again so that peers refused together do not return together. Never
+// less than d: the broker's Retry-After is a minimum.
+func retryWait(d time.Duration) time.Duration {
+	return d + rand.N(d/2+1)
+}
 
 // final reports whether retrying cannot help: the broker itself refused.
 func (e *StatusError) final() bool {
@@ -301,9 +325,11 @@ func newClient(ctx context.Context, cfg DialConfig) (*client, error) {
 }
 
 // openSessionRetrying opens a session, retrying a SYN the broker refuses as
-// busy (503) after the Retry-After it gives, with jitter, for up to
+// busy (503) no sooner than the Retry-After it gives, with jitter, for up to
 // synRetryBudget in all. A node refused in a burst -- many redialling after a
-// broker restart -- gets in within seconds rather than at its next redial.
+// broker restart -- gets in within seconds rather than at its next redial. A
+// Retry-After longer than what is left of the budget ends the retries at
+// once: the error returned carries it, for the caller to honour.
 func openSessionRetrying(ctx context.Context, cfg DialConfig, hc *http.Client) (synParams, error) {
 	deadline := time.Now().Add(cfg.synRetryBudget)
 	for {
@@ -312,14 +338,15 @@ func openSessionRetrying(ctx context.Context, cfg DialConfig, hc *http.Client) (
 		if err == nil || !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || !se.FromBroker {
 			return syn, err
 		}
-		wait := se.RetryAfter
-		if wait <= 0 {
-			wait = time.Second
+		ask := se.RetryAfter
+		if ask <= 0 {
+			ask = time.Second
 		}
-		wait = wait/2 + rand.N(wait) // jitter: 0.5 to 1.5 times the broker's ask
-		if time.Now().Add(wait).After(deadline) {
+		left := time.Until(deadline)
+		if ask > left {
 			return syn, err
 		}
+		wait := min(retryWait(ask), left)
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
@@ -403,10 +430,6 @@ func newRequest(ctx context.Context, u, key string, body []byte) (*http.Request,
 
 const contentType = "application/octet-stream"
 
-// maxRetryAfterSecs caps the Retry-After the client records, so a large value
-// cannot overflow a time.Duration.
-const maxRetryAfterSecs = 3600
-
 // statusError returns nil for a 200 from the broker, and otherwise describes
 // the answer. A 200 without the marker is something in the path pretending
 // (a captive portal, a proxy's block page served as success).
@@ -415,10 +438,8 @@ func statusError(u string, resp *http.Response, body []byte) error {
 	if resp.StatusCode == http.StatusOK && fromBroker {
 		return nil
 	}
-	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker, Location: resp.Header.Get("Location")}
-	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-		e.RetryAfter = time.Duration(min(secs, maxRetryAfterSecs)) * time.Second
-	}
+	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker, Location: resp.Header.Get("Location"),
+		RetryAfter: wscarrier.ParseRetryAfter(resp.Header)}
 	if fromBroker {
 		if frames, err := decodeAll(body); err == nil {
 			for _, f := range frames {
@@ -457,6 +478,11 @@ func (c *client) closing() {
 	}()
 }
 
+// BrokerRetryAfter is how long the broker asked this node to wait before
+// opening another session, when the pipe failed on a request the broker
+// refused with a Retry-After; 0 otherwise.
+func (c *client) BrokerRetryAfter() time.Duration { return brokerRetryAfter(c.failure()) }
+
 func (c *client) markOK() { c.lastOK.Store(time.Now().UnixNano()) }
 
 // retry decides what a failed exchange means: false when the pipe has failed
@@ -485,10 +511,17 @@ func (c *client) retry(what string, err error, backoff *time.Duration) bool {
 	}
 	c.log.Debug("carrier request failed; retrying", "request", what, "error", err, "since_last_success", since.Round(time.Millisecond))
 	wait := *backoff
-	if se != nil && se.StatusCode == http.StatusServiceUnavailable && se.FromBroker && se.RetryAfter > 0 {
+	if ask := brokerRetryAfter(err); ask > 0 {
 		// The broker said when to come back -- a first request that found no
-		// slot, say -- so wait that long, with jitter, as Dial does for a SYN.
-		wait = se.RetryAfter/2 + rand.N(se.RetryAfter)
+		// slot, say -- so wait at least that long, with jitter, as Dial does
+		// for a SYN. If that is past Grace, the pipe fails now, carrying the
+		// broker's ask for whoever dials the next one.
+		if ask > c.cfg.Grace-since {
+			c.fail(fmt.Errorf("httpcarrier: the broker asked for %s before the next request, past this pipe's grace: %w", ask, err))
+			c.cancel()
+			return false
+		}
+		wait = max(retryWait(ask), ask)
 	}
 	// Never wait past Grace: the pipe fails then, whatever the broker asked.
 	wait = max(min(wait, c.cfg.Grace-since), 0)

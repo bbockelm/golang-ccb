@@ -129,6 +129,9 @@ type ListenConfig struct {
 	// sets them on a connection with SetReadBuffer and SetWriteBuffer (a
 	// *net.TCPConn) and does nothing to any other. For tests.
 	SetSocketBuffer func(c net.Conn, size int)
+	// Pressure sets the Retry-After of refusals for capacity (see Busy). Nil
+	// means one of the listener's own, on the system clock.
+	Pressure *Pressure
 	// Mount, if set, builds a handler for the requests on Path that are not
 	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
 	// how a second carrier shares this listener's port, session limits,
@@ -178,6 +181,9 @@ type Admission struct {
 	Admit    func(remote string) (Ticket, error)
 	Screen   func(remote string) error
 	Rejected func(remote string, why Rejection)
+	// Pressure is the listener's: a mounted carrier refusing for capacity
+	// sends the Retry-After it gives (RetryAfterFor).
+	Pressure *Pressure
 	// Deliver hands an established pipe to Accept, blocking until it is taken.
 	// It fails, and the caller still owns the pipe, when the listener is
 	// closing or ctx ends first.
@@ -305,6 +311,23 @@ const DefaultRetryAfter = time.Second
 // MaxRetryAfter caps the Retry-After the listener sends.
 const MaxRetryAfter = time.Hour
 
+// Busy reports whether err (or an error it wraps) is a refusal for capacity,
+// through a Busy() bool method.
+func Busy(err error) bool {
+	var b interface{ Busy() bool }
+	return errors.As(err, &b) && b.Busy()
+}
+
+// RetryAfterFor is the Retry-After for a refusal with err: for a refusal for
+// capacity (Busy), the one p gives as it counts the refusal; otherwise
+// RetryAfterOf.
+func RetryAfterFor(p *Pressure, err error) time.Duration {
+	if Busy(err) {
+		return p.Refuse()
+	}
+	return RetryAfterOf(err)
+}
+
 // RetryAfterOf is how long a peer refused with err should wait: the value
 // err (or an error it wraps) gives through a RetryAfter() time.Duration
 // method, or DefaultRetryAfter.
@@ -316,6 +339,16 @@ func RetryAfterOf(err error) time.Duration {
 		}
 	}
 	return DefaultRetryAfter
+}
+
+// ParseRetryAfter reads a Retry-After given in seconds, as the carrier
+// listener sends it, capped at MaxRetryAfter; 0 when there is none.
+func ParseRetryAfter(h http.Header) time.Duration {
+	secs, err := strconv.ParseInt(strings.TrimSpace(h.Get("Retry-After")), 10, 64)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(min(secs, int64(MaxRetryAfter/time.Second))) * time.Second
 }
 
 // SetRetryAfter sets a response's Retry-After to d in whole seconds, rounded
@@ -427,6 +460,7 @@ type Listener struct {
 
 	admit    func(remote string) (Ticket, error)
 	rejected func(remote string, why Rejection)
+	pressure *Pressure
 }
 
 // UnauthorizedLimit is how many pipes whose peers are not yet authorized a
@@ -473,6 +507,10 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		perSource:    make(map[string]int),
 		admit:        cfg.Admit,
 		rejected:     cfg.Rejected,
+		pressure:     cfg.Pressure,
+	}
+	if l.pressure == nil {
+		l.pressure = NewPressure(nil)
 	}
 	l.maxUnauthorized = UnauthorizedLimit(maxSessions)
 	if cfg.MaxUnauthorized > 0 {
@@ -513,6 +551,7 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 			Screen:           cfg.Screen,
 			Rejected:         cfg.Rejected,
 			RaiseBuffers:     raiseBuffers,
+			Pressure:         l.pressure,
 			Deliver:          l.deliver,
 			Done:             ctx.Done(),
 		})
@@ -556,7 +595,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	// the token check.
 	ticket, err := AdmitPipe(l.admit, r.RemoteAddr)
 	if err != nil {
-		SetRetryAfter(w.Header(), RetryAfterOf(err))
+		SetRetryAfter(w.Header(), RetryAfterFor(l.pressure, err))
 		http.Error(w, "carrier pipe refused: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -585,14 +624,14 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	source := SourceOf(r)
 	if !l.acquire(source) {
 		ticket.Done()
-		SetRetryAfter(w.Header(), DefaultRetryAfter)
+		SetRetryAfter(w.Header(), l.pressure.Refuse())
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
 		return
 	}
 	if !l.holdUnauthorized() {
 		ticket.Done()
 		l.release(source)
-		SetRetryAfter(w.Header(), DefaultRetryAfter)
+		SetRetryAfter(w.Header(), l.pressure.Refuse())
 		http.Error(w, "too many carrier sessions not yet authorized", http.StatusServiceUnavailable)
 		return
 	}
@@ -776,6 +815,9 @@ func Dial(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 		if resp != nil {
 			de.StatusCode = resp.StatusCode
 			de.FromBroker = resp.Header.Get(MarkerHeader) == "1"
+			if de.StatusCode == http.StatusServiceUnavailable {
+				de.RetryAfter = ParseRetryAfter(resp.Header)
+			}
 		}
 		return nil, de
 	}
@@ -806,7 +848,18 @@ type DialError struct {
 	Route      string
 	StatusCode int
 	FromBroker bool
+	// RetryAfter is the Retry-After of a 503, whoever sent it.
+	RetryAfter time.Duration
 	Err        error
+}
+
+// BrokerRetryAfter is how long the broker asked this node to wait before
+// dialing again: the Retry-After of a 503 the broker itself sent, or 0.
+func (e *DialError) BrokerRetryAfter() time.Duration {
+	if e.FromBroker && e.StatusCode == http.StatusServiceUnavailable {
+		return e.RetryAfter
+	}
+	return 0
 }
 
 func (e *DialError) Error() string {

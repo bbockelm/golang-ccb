@@ -165,26 +165,35 @@ func TestCarrierFirstBytesDeadline(t *testing.T) {
 }
 
 // A locked-out source is refused at the carrier port, over both carriers,
-// with the broker's 503.
+// with the broker's 503 and the time left on its lockout; the HTTPS dial
+// returns it at once rather than retrying within its budget.
 func TestCarrierPortRefusesLockedOutSource(t *testing.T) {
 	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
 	lockOut(t, srv.limits, "127.0.0.1")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	ban := DefaultProbeLockout.BanTime
+	near := func(d time.Duration) bool { return d > ban-time.Minute && d <= ban }
 
 	_, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Unauthenticated: true, Proxy: wscarrier.NoProxy})
 	var de *wscarrier.DialError
 	if !errors.As(err, &de) || de.StatusCode != http.StatusServiceUnavailable || !de.FromBroker {
 		t.Fatalf("WebSocket dial = %v, want the broker's 503", err)
 	}
-	// The HTTPS client retries a refused SYN within its budget; a short
-	// context ends that with the refusal in hand.
-	sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
-	defer scancel()
-	_, err = httpcarrier.Dial(sctx, httpcarrier.DialConfig{URL: pollURL(wsURL), Unauthenticated: true, Proxy: wscarrier.NoProxy})
+	if !near(de.BrokerRetryAfter()) {
+		t.Fatalf("WebSocket dial: Retry-After %v, want the lockout's %v", de.BrokerRetryAfter(), ban)
+	}
+	start := time.Now()
+	_, err = httpcarrier.Dial(ctx, httpcarrier.DialConfig{URL: pollURL(wsURL), Unauthenticated: true, Proxy: wscarrier.NoProxy})
 	var se *httpcarrier.StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || !se.FromBroker {
 		t.Fatalf("HTTPS dial = %v, want the broker's 503", err)
+	}
+	if !near(se.BrokerRetryAfter()) {
+		t.Fatalf("HTTPS dial: Retry-After %v, want the lockout's %v", se.BrokerRetryAfter(), ban)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("the HTTPS dial took %v; a Retry-After past its budget should end it at once", d)
 	}
 }
 

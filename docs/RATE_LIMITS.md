@@ -96,10 +96,17 @@ Requests within an established HTTPS carrier session are not admitted again.
 
 | Check | Refused how |
 |---|---|
-| The source is locked out | 503, `Retry-After` |
-| Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After` |
-| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` |
-| Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` |
+| The source is locked out | 503, `Retry-After`: the time left on the lockout |
+| Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After`: the time until the rate admits it |
+| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` by refusal rate (below) |
+| Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` by refusal rate |
+
+A refusal because a limit on what is held at once is full -- these, and the
+carrier's own session and not-yet-authorized limits -- carries a `Retry-After`
+of one second plus one more for every five such refusals a second over the
+last ten seconds, up to a minute. When every inside broker reconnects at once,
+those refused later are told to wait longer. Inside brokers wait at least the
+`Retry-After` before opening another pipe.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until

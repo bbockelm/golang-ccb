@@ -237,7 +237,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// anything else is done for it.
 	if screen := s.cfg.Admission.Screen; screen != nil {
 		if err := screen(r.RemoteAddr); err != nil {
-			wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+			wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.Pressure, err))
 			refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
 			return
 		}
@@ -281,7 +281,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// a slot taken and the session made. A broker with no slot free says so
 	// now, though, rather than at the first request.
 	if avail := s.cfg.Admission.Available; avail != nil && !avail(wscarrier.SourceOf(r)) {
-		wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
@@ -507,10 +507,10 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			var refused *refusedError
 			switch {
 			case errors.As(err, &refused):
-				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.Pressure, err))
 				refuse(w, http.StatusServiceUnavailable, err.Error())
 			case errors.Is(err, errBusy):
-				wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 			default:
 				unknown()

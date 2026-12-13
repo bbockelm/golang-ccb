@@ -476,9 +476,23 @@ admitted again. A `SYN` from a locked-out source is answered `503` with
 The broker remembers up to 64 used IDs per `CCB_CARRIER_MAX_SESSIONS` slot (at
 least 100,000); at that limit new sessions wait until some expire. A first
 request that finds no slot free, or the limit reached, is answered `503` with
-`Retry-After`; nothing has been made, so the client retries it after that long. A `SYN` that finds the
-broker full is answered the same way, and the client retries the `SYN` after
-that long, with jitter, for up to 10 s before the dial fails. A broker that
+`Retry-After`; nothing has been made, so the client retries it after that long,
+or, if that is longer than what is left of its grace, fails the pipe at once. A
+`SYN` that finds the broker full is answered the same way, and the client
+retries the `SYN` after that long, with jitter, for up to 10 s before the dial
+fails; a `Retry-After` longer than what is left of the 10 s fails the dial at
+once. The client treats every `Retry-After` from the broker as a minimum: its
+jitter adds up to half again, never less.
+
+**Reconnect pacing.** After the broker refuses a pipe with a `Retry-After` --
+a WebSocket upgrade answered `503`, an HTTPS `SYN` or first request answered
+`503` -- the inside broker opens no new pipe until that long has passed, plus
+up to half again, whichever carrier it uses. A `503` without the broker's
+`X-HTC-CCB` header came from something in the path and does not count. The
+broker's `Retry-After` is the time left on a lockout, the time until a rate
+limit admits, or, for a full limit (sessions, pipes not yet authorized,
+pending, used IDs), one second plus one more for every five such refusals a
+second over the last ten seconds, up to a minute. A broker that
 restarts no longer recognises the IDs it handed out: their requests are answered
 `404`, and the client dials again. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped

@@ -91,6 +91,7 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 			Class:  key.class,
 			Source: key.source,
 			Limit:  fmt.Sprintf("%d at once", a.maxUnauthPerSource),
+			AtCap:  true,
 		}
 		a.lim.refusals.note(e)
 		return nil, e
