@@ -459,7 +459,7 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	cfg.Authorizer = az.Authorize
 	// Rate limits come from the configuration (CCB_LIMIT_*) and follow it on
 	// reconfig, as the authorization policy does.
-	limits, err := brokerLimits(d.Config(), cfg.Upstream != nil || len(cfg.OutboundNextHops) > 0)
+	limits, err := brokerLimits(d.Config(), cfg.Inside())
 	if err != nil {
 		return nil, nil, fmt.Errorf("rate limits: %w", err)
 	}
@@ -479,8 +479,10 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 		return nil, nil, fmt.Errorf("creating CCB server: %w", err)
 	}
 	logLimits(d.Logger(), srv.Limits()) // with the prefix-to-AS table the server loaded
+	warnPreenedSpoolFiles(d.Logger(), d.Config(), srv.Limits().ASNDownload)
 	d.OnReconfig(func(c *config.Config) {
 		reloadLimits(d.Logger(), srv, c)
+		warnPreenedSpoolFiles(d.Logger(), c, srv.Limits().ASNDownload)
 		srv.SetAuditEvents(auditEvents(c))
 	})
 	cs := srv.CommandServer()

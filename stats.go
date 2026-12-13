@@ -628,8 +628,12 @@ func isEnvAssignment(w string) bool {
 func (s *Server) PublicAddress() string { return s.cfg.PublicAddress }
 
 // Inside reports whether this is an inside broker: one with an upstream
-// broker or an outbound next hop.
-func (s *Server) Inside() bool { return s.cfg.Upstream != nil || s.cfg.OutboundNextHop != "" }
+// broker or an outbound next hop (Config.Inside).
+func (s *Server) Inside() bool { return s.cfg.Inside() }
+
+// Inside reports whether c describes an inside broker: one with an
+// upstream broker or an outbound next hop, in either of its spellings.
+func (c *Config) Inside() bool { return c.Upstream != nil || len(c.nextHops()) > 0 }
 
 // publishASNDownload describes the AS organizations table and the
 // downloads.

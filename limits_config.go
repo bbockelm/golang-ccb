@@ -305,14 +305,18 @@ func asnDownloadFromConfig(lookup func(string) (string, bool), haveFiles bool) (
 		return d, nil
 	}
 	dir, ok := lookup(knobASNDownloadDir)
+	if ok && !filepath.IsAbs(dir) {
+		return d, fmt.Errorf("%s: want an absolute path, not %q", knobASNDownloadDir, dir)
+	}
 	if !ok {
-		if spool, ok := lookup("SPOOL"); ok {
+		if spool, ok := lookup("SPOOL"); ok && filepath.IsAbs(spool) {
 			dir = filepath.Join(spool, ASNDownloadDirName)
 		}
 	}
 	if dir == "" {
 		if (prefixes && setP) || (orgs && setO) {
-			return d, fmt.Errorf("%s: downloading needs a directory: set %s or SPOOL", knobASNDownload, knobASNDownloadDir)
+			return d, fmt.Errorf("%s: downloading needs a directory: set %s, or SPOOL to an absolute path",
+				knobASNDownload, knobASNDownloadDir)
 		}
 		return d, nil
 	}

@@ -107,7 +107,7 @@ a value for it.
 |---|---|
 | `CCBASNDownloadLastAttempt`, `CCBASNOrgDownloadLastAttempt` | When the prefix-to-AS files, or the AS Organizations file, were last checked. |
 | `CCBASNDownloadLastSuccess`, `CCBASNOrgDownloadLastSuccess` | When a check last succeeded, whether or not it found a new file. |
-| `CCBASNDownloadFailures`, `CCBASNOrgDownloadFailures` | Checks that failed in a row since the last success. |
+| `CCBASNDownloadFailures`, `CCBASNOrgDownloadFailures` | Checks that failed in a row since the last success. A check that finds the newest file still one the broker refused counts. |
 | `CCBASNDownloadNextAttempt`, `CCBASNOrgDownloadNextAttempt` | When the next check is due. |
 | `CCBASNDownloadFileV4`, `CCBASNDownloadFileV6` | The name of the prefix-to-AS file in use, as the server lists it, e.g. `routeviews-rv2-20261212-1200.pfx2as.gz`. |
 | `CCBASNDownloadFileTimeV4`, `CCBASNDownloadFileTimeV6` | When the server says it made that file. |

@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -101,8 +102,8 @@ func (d ASNDownload) validate() error {
 	if !d.active() {
 		return nil
 	}
-	if d.Dir == "" {
-		return errors.New("ccbserver: downloading the ASN data needs a directory to keep it in")
+	if !filepath.IsAbs(d.Dir) {
+		return fmt.Errorf("ccbserver: downloading the ASN data needs an absolute directory to keep it in, not %q", d.Dir)
 	}
 	for _, iv := range []time.Duration{d.Interval, d.OrgInterval} {
 		if iv != 0 && iv < MinASNDownloadInterval {
@@ -212,6 +213,9 @@ type asnJobState struct {
 	LastAttempt time.Time `json:"last_attempt,omitzero"`
 	LastSuccess time.Time `json:"last_success,omitzero"`
 	Failures    int       `json:"failures,omitempty"`
+	// NotBefore is when a failed job may next be attempted: the backoff,
+	// a Retry-After, or the next scheduled check. Zero after a success.
+	NotBefore time.Time `json:"not_before,omitzero"`
 }
 
 type asnFileState struct {
@@ -230,6 +234,7 @@ type asnFileState struct {
 	// creation log's time, or the server's Last-Modified), the server's
 	// validators for it, its SHA-256, and how many records it has.
 	Source       string    `json:"source,omitempty"`
+	SourceURL    string    `json:"source_url,omitempty"`
 	Seq          int64     `json:"seq,omitempty"`
 	Generated    int64     `json:"generated,omitempty"`
 	ETag         string    `json:"etag,omitempty"`
@@ -309,12 +314,13 @@ func syncDir(dir string) error {
 	return nil
 }
 
-// Download limits. A prefix-to-AS file is about 3 MB compressed and 25 MB
-// not; the organizations file about 4 MB and 15 MB.
+// Download limits. A prefix-to-AS file is about 4 MB compressed and 25 MB
+// not; the organizations file about 4 MB and 15 MB. The limits leave an
+// order of magnitude and more of headroom.
 const (
 	maxASNLogBytes       = 1 << 20
-	maxASNFileBytes      = 256 << 20
-	maxASNExpandedBytes  = 1 << 30
+	maxASNFileBytes      = 64 << 20
+	maxASNExpandedBytes  = 512 << 20
 	asnLogTimeout        = 2 * time.Minute
 	asnFileTimeout       = 15 * time.Minute
 	asnHeaderTimeout     = time.Minute
@@ -327,6 +333,8 @@ const (
 	asnStartupSpread     = 10 * time.Minute
 	asnSlotJitterMax     = time.Hour
 	asnFailureLogEvery   = time.Hour
+	asnMaxFutureSkew     = 48 * time.Hour // a creation-log entry dated further ahead is ignored
+	asnLockFile          = ".lock"
 	asnProjectURL        = "https://github.com/bbockelm/golang-ccb"
 	asnModulePath        = "github.com/bbockelm/golang-ccb"
 	asnCollapseDivisor   = 2 // a file with fewer than 1/2 the records of the one it replaces is refused
@@ -413,8 +421,35 @@ func asnRetry(err error) (retry bool, after time.Duration) {
 	if errors.As(err, &ce) {
 		return false, 0
 	}
-	// The network, or the local disk.
+	var de *asnDirError
+	if errors.As(err, &de) {
+		return false, 0
+	}
+	// The network, damage in transit, or the local disk.
 	return true, 0
+}
+
+// asnDirError is a download directory the broker will not write in: not a
+// directory, or one others can write. It stands until an administrator
+// fixes it, so it waits for the next scheduled check.
+type asnDirError struct{ err error }
+
+func (e *asnDirError) Error() string { return "download directory: " + e.err.Error() }
+func (e *asnDirError) Unwrap() error { return e.err }
+
+// errASNDirBusy is a download directory another process is downloading
+// into.
+var errASNDirBusy = errors.New("another process is downloading into the directory")
+
+// asnDamaged reports whether a downloaded file failed verification because
+// its compressed stream is damaged -- cut short, or corrupt -- rather than
+// because a complete file has the wrong contents. Damage is what a dropped
+// connection or a meddling proxy does, so it is retried, and the file is
+// not remembered as refused.
+func asnDamaged(err error) bool {
+	var ce flate.CorruptInputError
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, gzip.ErrChecksum) ||
+		errors.Is(err, gzip.ErrHeader) || errors.As(err, &ce)
 }
 
 // parseRetryAfter reads a Retry-After header: seconds, or an HTTP date.
@@ -478,9 +513,15 @@ type asnDownloader struct {
 	randN   func(int64) int64
 	updated func() // called, without blocking, after a file is installed
 
+	// wake makes the schedule look again at when each job is due.
+	wake chan struct{}
+
 	mu   sync.Mutex
 	st   asnState
 	jobs []*asnJob
+	// busyLogged: that another process is downloading into the
+	// directory has been logged.
+	busyLogged bool
 }
 
 func newASNDownloader(cfg ASNDownload, log *slog.Logger, hooks *asnDownloadHooks, updated func()) *asnDownloader {
@@ -493,6 +534,7 @@ func newASNDownloader(cfg ASNDownload, log *slog.Logger, hooks *asnDownloadHooks
 		log:     log,
 		randN:   cryptoRandN,
 		updated: updated,
+		wake:    make(chan struct{}, 1),
 	}
 	if hooks != nil {
 		if hooks.client != nil {
@@ -617,12 +659,20 @@ func (d *asnDownloader) firstAttempt(j *asnJob, now time.Time) time.Time {
 	for _, ds := range j.sets {
 		fresh = fresh && d.installedOK(ds, d.fileState(ds))
 	}
+	var next time.Time
 	if fresh {
-		return d.slot(j, maxTime(now, js.LastSuccess.Add(j.interval/2)))
+		next = d.slot(j, maxTime(now, js.LastSuccess.Add(j.interval/2)))
+	} else {
+		next = now.Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
+		if js.Failures > 0 && !js.LastAttempt.IsZero() && !js.LastAttempt.After(now) {
+			next = maxTime(next, js.LastAttempt.Add(d.backoff(js.Failures)))
+		}
 	}
-	next := now.Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
-	if js.Failures > 0 && !js.LastAttempt.IsZero() && !js.LastAttempt.After(now) {
-		next = maxTime(next, js.LastAttempt.Add(d.backoff(js.Failures)))
+	// A wait the last attempt was told to keep (a Retry-After, or the
+	// next scheduled check) outlives a restart. One implausibly far off --
+	// a clock that was wrong when it was written -- is ignored.
+	if nb := js.NotBefore; nb.After(next) && nb.Sub(now) <= 2*j.interval {
+		next = nb
 	}
 	return next
 }
@@ -668,9 +718,32 @@ func (d *asnDownloader) run(ctx context.Context) {
 		case <-ctx.Done():
 			t.Stop()
 			return
+		case <-d.wake:
+			t.Stop()
+			continue
 		case <-t.C:
 		}
 		d.attempt(ctx, j)
+	}
+}
+
+// recheck brings job's next attempt forward to a few minutes from now,
+// unless it is backing off: the files it installed no longer load.
+func (d *asnDownloader) recheck(job string) {
+	d.mu.Lock()
+	for _, j := range d.jobs {
+		if j.name != job || j.fails > 0 {
+			continue
+		}
+		soon := time.Now().Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
+		if soon.Before(j.next) {
+			j.next = soon
+		}
+	}
+	d.mu.Unlock()
+	select {
+	case d.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -683,39 +756,85 @@ func (d *asnDownloader) removeTemps() {
 }
 
 // attempt checks j's datasets for newer files and installs them, then
-// schedules j's next attempt.
+// schedules j's next attempt. It holds the directory's lock throughout; if
+// another process holds it, or checked within half an interval, it skips
+// the check and loads what that process downloaded.
 func (d *asnDownloader) attempt(ctx context.Context, j *asnJob) {
+	if err := d.prepareDir(); err != nil {
+		d.finish(j, err)
+		return
+	}
+	lock, err := lockASNDir(d.store.dir)
+	if errors.Is(err, errASNDirBusy) {
+		d.skipBusy(j)
+		return
+	}
+	if err != nil {
+		d.finish(j, &asnDirError{err})
+		return
+	}
+	defer func() { _ = lock.Close() }()
+	if d.checkedElsewhere(j) {
+		return
+	}
+
+	// The attempt counts as failed until it finishes, on disk: a broker
+	// that dies part-way (out of memory verifying a file, say) restarts
+	// into the backoff, not into another fetch a few minutes later.
 	now := time.Now()
 	d.mu.Lock()
-	d.jobState(j).LastAttempt = now
+	js := d.jobState(j)
+	before := *js
+	js.LastAttempt, js.Failures = now, j.fails+1
+	js.NotBefore = now.Add(d.backoff(j.fails + 1))
+	pending := d.cloneStateLocked()
 	d.mu.Unlock()
+	if err := d.store.writeState(pending); err != nil {
+		d.log.Debug("ASN download state not saved", "dir", d.store.dir, "error", err)
+	}
 
 	changed, err := d.sync(ctx, j)
-	if ctx.Err() != nil && err != nil {
-		return // stopped: not a failure
-	}
 	if changed && d.updated != nil {
 		d.updated()
 	}
+	if ctx.Err() != nil && err != nil {
+		// Stopped, not failed: put the record back as it was.
+		d.mu.Lock()
+		before.LastAttempt = now
+		*d.jobState(j) = before
+		st := d.cloneStateLocked()
+		d.mu.Unlock()
+		_ = d.store.writeState(st)
+		return
+	}
+	d.finish(j, err)
+}
 
-	now = time.Now()
+// finish records an attempt's outcome and schedules the next.
+func (d *asnDownloader) finish(j *asnJob, err error) {
+	now := time.Now()
 	d.mu.Lock()
 	js := d.jobState(j)
+	js.LastAttempt = now
 	if err == nil {
 		if j.fails > 0 {
 			d.log.Info(j.what+" download succeeded after failures", "failures", j.fails)
 		}
 		j.fails = 0
 		js.LastSuccess = now
+		js.NotBefore = time.Time{}
 		j.next = d.slot(j, now.Add(j.interval/2))
 	} else {
 		j.fails++
 		retry, after := asnRetry(err)
+		// A Retry-After is honoured up to one interval.
+		after = min(after, j.interval)
 		if retry {
 			j.next = now.Add(max(d.backoff(j.fails), after))
 		} else {
 			j.next = maxTime(d.slot(j, now.Add(j.interval/2)), now.Add(after))
 		}
+		js.NotBefore = j.next
 		attrs := []any{"error", err, "consecutive_failures", j.fails,
 			"next_attempt", j.next.UTC().Format(time.RFC3339)}
 		if j.fails == 1 || now.Sub(j.lastWarn) >= asnFailureLogEvery {
@@ -739,6 +858,90 @@ func (d *asnDownloader) attempt(ctx context.Context, j *asnJob) {
 	}
 }
 
+// prepareDir creates the download directory if it is missing, and refuses
+// one that is not safe to write in.
+func (d *asnDownloader) prepareDir() error {
+	dir := d.store.dir
+	err := os.Mkdir(dir, 0o755)
+	switch {
+	case err == nil:
+		// A umask could have left it writable by the group.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			return &asnDirError{err}
+		}
+	case !errors.Is(err, os.ErrExist):
+		return fmt.Errorf("creating the download directory: %w", err)
+	}
+	if err := checkASNDir(dir); err != nil {
+		return &asnDirError{err}
+	}
+	return nil
+}
+
+// skipBusy is an attempt that found another process downloading into the
+// directory: it loads what that process installs, and checks again at its
+// next scheduled time. It is not a failure.
+func (d *asnDownloader) skipBusy(j *asnJob) {
+	d.mu.Lock()
+	logged := d.busyLogged
+	d.busyLogged = true
+	j.next = d.slot(j, time.Now().Add(j.interval/2))
+	d.mu.Unlock()
+	msg := "another process is downloading the ASN data into this directory; this broker loads what it downloads"
+	if logged {
+		d.log.Debug(msg, "dir", d.store.dir)
+	} else {
+		d.log.Info(msg, "dir", d.store.dir)
+	}
+	if d.updated != nil {
+		d.updated()
+	}
+}
+
+// checkedElsewhere rereads the state file, which another process sharing
+// the directory may have written, and reports whether that process checked
+// j within half an interval. If so j is not checked now: its files are
+// loaded, and it is scheduled from that check.
+func (d *asnDownloader) checkedElsewhere(j *asnJob) bool {
+	disk, err := d.store.readState()
+	if err != nil {
+		return false
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mine := d.jobState(j).LastSuccess
+	if disk.Jobs != nil {
+		if theirs := disk.Jobs[j.name]; theirs != nil && theirs.LastSuccess.After(mine) &&
+			!theirs.LastSuccess.After(now) && now.Sub(theirs.LastSuccess) < j.interval/2 {
+			d.adoptLocked(disk)
+			j.fails = 0
+			j.next = d.slot(j, theirs.LastSuccess.Add(j.interval/2))
+			if d.updated != nil {
+				d.updated() // does not block
+			}
+			return true
+		}
+	}
+	d.adoptLocked(disk)
+	return false
+}
+
+// adoptLocked takes the state file's record of the files, which is what is
+// on disk, keeping this process's own job records where the file has none.
+func (d *asnDownloader) adoptLocked(disk asnState) {
+	for k, v := range disk.Files {
+		c := *v
+		d.st.Files[k] = &c
+	}
+	for k, v := range disk.Jobs {
+		if mine := d.st.Jobs[k]; mine == nil || v.LastSuccess.After(mine.LastSuccess) {
+			c := *v
+			d.st.Jobs[k] = &c
+		}
+	}
+}
+
 func (d *asnDownloader) cloneStateLocked() asnState {
 	st := asnState{Jobs: map[string]*asnJobState{}, Files: map[string]*asnFileState{}}
 	for k, v := range d.st.Jobs {
@@ -755,9 +958,6 @@ func (d *asnDownloader) cloneStateLocked() asnState {
 // sync brings j's datasets up to date. It stops at the first error a retry
 // may cure, and goes on past one that only the next scheduled check may.
 func (d *asnDownloader) sync(ctx context.Context, j *asnJob) (changed bool, err error) {
-	if err := os.Mkdir(d.store.dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-		return false, fmt.Errorf("creating the download directory: %w", err)
-	}
 	var errs []error
 	for _, ds := range j.sets {
 		var c bool
@@ -819,11 +1019,13 @@ type logEntry struct {
 
 var asnLogPath = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
 
-// newestLogEntry returns the entry of a creation log with the highest
-// sequence number: "<seq> <unix time> <path relative to the directory>",
-// after comment lines. Lines that do not parse, and paths that are not
-// plain relative paths, are skipped.
-func newestLogEntry(body []byte) (logEntry, error) {
+// newestLogEntry returns the newest entry of a creation log -- lines of
+// "<seq> <unix time> <path relative to the directory>" after comment lines
+// -- by time, the higher sequence number breaking a tie. Lines that do not
+// parse, paths that are not plain relative paths, and entries dated more
+// than asnMaxFutureSkew after now (a typo would otherwise win forever) are
+// skipped.
+func newestLogEntry(body []byte, now time.Time) (logEntry, error) {
 	var best logEntry
 	found := false
 	sc := bufio.NewScanner(bytes.NewReader(body))
@@ -840,7 +1042,10 @@ func newestLogEntry(body []byte) (logEntry, error) {
 			strings.Contains("/"+p+"/", "/../") || strings.Contains("/"+p+"/", "/./") {
 			continue
 		}
-		if !found || seq > best.seq {
+		if ts > now.Add(asnMaxFutureSkew).Unix() {
+			continue
+		}
+		if !found || ts > best.time || (ts == best.time && seq > best.seq) {
 			best, found = logEntry{seq, ts, p}, true
 		}
 	}
@@ -891,7 +1096,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 		if len(body) > maxASNLogBytes {
 			return false, &asnContentError{fmt.Errorf("GET %s: larger than %d bytes", logURL, maxASNLogBytes)}
 		}
-		e, err = newestLogEntry(body)
+		e, err = newestLogEntry(body, time.Now())
 		if err != nil {
 			return false, &asnContentError{fmt.Errorf("GET %s: %w", logURL, err)}
 		}
@@ -900,18 +1105,24 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 		d.saveFileState(ds, fs)
 	}
 
+	// From the directory the installed file came from, sequence numbers
+	// say what is older; from another (a mirror newly configured), times.
+	older := e.time < fs.Generated
+	if fs.SourceURL == base && fs.Seq > 0 {
+		older = e.seq < fs.Seq
+	}
 	switch {
 	case ok && e.path == fs.Source:
 		d.log.Debug(asnDescribePrefixes+" is up to date", "dataset", ds.key, "file", path.Base(e.path))
 		return false, nil
-	case ok && e.time < fs.Generated:
+	case ok && older:
 		d.log.Debug(asnDescribePrefixes+": the server lists an older file than the one installed", "dataset", ds.key,
 			"listed", e.path, "installed", fs.Source)
 		return false, nil
 	case e.path == fs.Rejected:
-		d.log.Debug(asnDescribePrefixes+": the newest file was refused before; waiting for a newer one", "dataset", ds.key,
-			"file", e.path)
-		return false, nil
+		// Still a failure: the data is not current.
+		return false, &asnContentError{fmt.Errorf("the newest IP%s file, %s, was refused; waiting for a newer one",
+			ds.key, e.path)}
 	}
 
 	fileURL := base + "/" + e.path
@@ -923,6 +1134,9 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 	n, err := verifyPrefixFile(got.tmp, ds.key)
 	if err == nil {
 		err = checkCollapse(n, &fs, ok, "prefixes")
+	}
+	if err != nil && asnDamaged(err) {
+		return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
 	}
 	if err != nil {
 		fs.Rejected = e.path
@@ -937,7 +1151,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 	if err := d.install(ds, got, ok, mtime); err != nil {
 		return false, err
 	}
-	fs.Source, fs.Seq, fs.Generated = e.path, e.seq, e.time
+	fs.Source, fs.SourceURL, fs.Seq, fs.Generated = e.path, base, e.seq, e.time
 	fs.ETag, fs.LastModified = got.header.Get("ETag"), got.header.Get("Last-Modified")
 	fs.SHA256, fs.Records, fs.Installed, fs.Rejected = got.sum, n, time.Now(), ""
 	d.saveFileState(ds, fs)
@@ -956,19 +1170,18 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 	ok := d.installedOK(ds, &fs)
 
 	fileURL := base + "/" + ds.latest
+	// Conditional on the file refused, if one was, so that a 304 means it
+	// is still the one being served; otherwise on the file installed.
 	hdr := http.Header{}
-	if fs.URL == base {
-		var tags []string
-		if ok && fs.ETag != "" {
-			tags = append(tags, fs.ETag)
+	rejected := fs.URL == base && fs.RejectedETag != ""
+	switch {
+	case rejected:
+		hdr.Set("If-None-Match", fs.RejectedETag)
+	case fs.URL == base && ok:
+		if fs.ETag != "" {
+			hdr.Set("If-None-Match", fs.ETag)
 		}
-		if fs.RejectedETag != "" {
-			tags = append(tags, fs.RejectedETag)
-		}
-		if len(tags) > 0 {
-			hdr.Set("If-None-Match", strings.Join(tags, ", "))
-		}
-		if ok && fs.LastModified != "" && fs.RejectedETag == "" {
+		if fs.LastModified != "" {
 			hdr.Set("If-Modified-Since", fs.LastModified)
 		}
 	}
@@ -977,19 +1190,26 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 		return false, err
 	}
 	defer got.discard()
+	if got.notModified && rejected {
+		// Still a failure: the data is not current.
+		return false, &asnContentError{fmt.Errorf("%s is still the file refused; waiting for a newer one", fileURL)}
+	}
 	if got.notModified {
 		d.log.Debug(asnDescribeOrgs + " is up to date")
 		return false, nil
 	}
 	etag, lm := got.header.Get("ETag"), got.header.Get("Last-Modified")
 	if ok && got.sum == fs.SHA256 {
-		fs.URL, fs.ETag, fs.LastModified = base, etag, lm
+		fs.URL, fs.ETag, fs.LastModified, fs.RejectedETag = base, etag, lm, ""
 		d.saveFileState(ds, fs)
 		return false, nil
 	}
 	n, err := verifyOrgFile(got.tmp)
 	if err == nil {
 		err = checkCollapse(n, &fs, ok, "AS numbers")
+	}
+	if err != nil && asnDamaged(err) {
+		return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
 	}
 	if err != nil {
 		fs.URL, fs.RejectedETag = base, etag
@@ -1004,7 +1224,7 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 	if err := d.install(ds, got, ok, mtime); err != nil {
 		return false, err
 	}
-	fs.URL, fs.Source, fs.Generated = base, ds.latest, mtime.Unix()
+	fs.URL, fs.Source, fs.SourceURL, fs.Generated = base, ds.latest, base, mtime.Unix()
 	fs.ETag, fs.LastModified, fs.RejectedETag = etag, lm, ""
 	fs.SHA256, fs.Records, fs.Installed = got.sum, n, time.Now()
 	d.saveFileState(ds, fs)
@@ -1096,7 +1316,7 @@ func (d *asnDownloader) install(ds asnDataset, got *fetched, keepPrev bool, mtim
 		return err
 	}
 	if keepPrev {
-		ptmp := prev + ".tmp"
+		ptmp := filepath.Join(d.store.dir, ".download-prev-"+ds.key+".tmp") // asnTempPattern
 		_ = os.Remove(ptmp)
 		if err := os.Link(cur, ptmp); err != nil {
 			if err := copyASNFile(cur, ptmp); err != nil {
@@ -1197,8 +1417,19 @@ func openVerify(p string) (io.Reader, func(), error) {
 		_ = f.Close()
 		return nil, nil, err
 	}
-	return &boundedReader{r: r, left: maxASNExpandedBytes}, func() { done(); _ = f.Close() }, nil
+	closeAll := func() { done(); _ = f.Close() }
+	// The parsers decompress a stream that starts as gzip does, with no
+	// bound of their own: a gzip inside the gzip would escape this one.
+	br := bufio.NewReaderSize(&boundedReader{r: r, left: maxASNExpandedBytes}, 64<<10)
+	if magic, err := br.Peek(2); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		closeAll()
+		return nil, nil, errNestedGzip
+	}
+	return br, closeAll, nil
 }
+
+// errNestedGzip is a gzip stream whose contents are another.
+var errNestedGzip = errors.New("a gzip stream inside a gzip stream")
 
 // verifyPrefixFile checks a downloaded prefix-to-AS file: it decompresses
 // in full, parses, and has prefixes of its family. It returns how many.

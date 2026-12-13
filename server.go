@@ -1372,6 +1372,9 @@ func (s *Server) loadOrgs(d ASNDownload) {
 	t, fresh, errs := s.asnOrgs.load(paths)
 	if len(errs) > 0 {
 		s.asnOrgFailures.Add(1)
+		if dl := s.asnDL.Load(); dl != nil {
+			dl.recheck(asnJobOrgs)
+		}
 		if t != nil {
 			s.log.Warn("AS organization file did not load; using the previous one", "error", errors.Join(errs...),
 				"file", t.Info().File.Path)
@@ -1396,9 +1399,13 @@ type asnLoad struct {
 	fresh bool      // table was just loaded and was not in force before
 	err   error     // the files could not be loaded; table is the one kept
 	reset bool      // no files: empty the loader once the policy is installed
-	// fallbackErr is why the current downloaded files did not load, when
-	// the previous ones were loaded in their place.
-	fallbackErr error
+	// partialErr is why the first choice of files did not load, when
+	// others were loaded in their place: the previous downloads, or one
+	// source without the other.
+	partialErr error
+	// downloadDamaged: a current downloaded file did not load, and the
+	// table came from other files.
+	downloadDamaged bool
 	// waiting: downloading, with no file yet and no table in force.
 	waiting bool
 	// asnClasses: a class lists ASNs.
@@ -1408,28 +1415,38 @@ type asnLoad struct {
 
 // prepareASN fills in l.ASNTable through loader, unless l already has a
 // table, from l.ASNFiles and, when l.ASNDownload.Prefixes is on, from the
-// downloaded files -- the previous download of each standing in for a
-// current one that does not load. inForce is the table of the policy in
-// force. With no files it asks for loader to be reset once the policy is
-// installed, so that a later failure cannot bring back a table no longer in
-// force. A failed load keeps inForce; with none, it is an error only if a
-// class lists ASNs and nothing is downloaded.
+// downloaded files. It tries, in order: both sources with the current
+// downloads; both with the previous downloads in place of the current ones;
+// the downloads alone, current then previous; and the administrator's
+// files alone -- so that one source that does not load does not keep the
+// other out. inForce is the table of the policy in force. With no files it
+// asks for loader to be reset once the policy is installed, so that a later
+// failure cannot bring back a table no longer in force. A failed load keeps
+// inForce; with none, it is an error only if a class lists ASNs and nothing
+// is downloaded.
 func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error) {
 	if l.ASNTable != nil {
 		return asnLoad{}, nil
 	}
 	downloading := l.ASNDownload.Prefixes
-	primary := slices.Clone(l.ASNFiles)
-	var fallback []string
+	admin := slices.Clone(l.ASNFiles)
+	var cur, prev []string
 	if downloading {
-		p, f := asnStore{dir: l.ASNDownload.Dir}.loadPaths(asnSetV4, asnSetV6)
-		primary = append(primary, p...)
-		if f != nil {
-			fallback = append(slices.Clone(l.ASNFiles), f...)
-		}
+		cur, prev = asnStore{dir: l.ASNDownload.Dir}.loadPaths(asnSetV4, asnSetV6)
 	}
-	load := asnLoad{files: primary, asnClasses: classesListASNs(l.Classes), dir: l.ASNDownload.Dir}
-	if len(primary) == 0 {
+	candidates := [][]string{append(slices.Clone(admin), cur...)}
+	if prev != nil {
+		candidates = append(candidates, append(slices.Clone(admin), prev...))
+	}
+	if len(admin) > 0 && len(cur) > 0 {
+		candidates = append(candidates, cur)
+		if prev != nil {
+			candidates = append(candidates, prev)
+		}
+		candidates = append(candidates, admin)
+	}
+	load := asnLoad{files: candidates[0], asnClasses: classesListASNs(l.Classes), dir: l.ASNDownload.Dir}
+	if len(candidates[0]) == 0 {
 		if !downloading {
 			return asnLoad{reset: true}, nil
 		}
@@ -1437,10 +1454,15 @@ func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error
 		l.ASNTable = inForce
 		return load, nil
 	}
-	t, err := loader.Load(primary)
-	if err != nil && fallback != nil {
-		if t2, err2 := loader.Load(fallback); err2 == nil {
-			load.fallbackErr, load.files, t, err = err, fallback, t2, nil
+	t, err := loader.Load(candidates[0])
+	for _, c := range candidates[1:] {
+		if err == nil {
+			break
+		}
+		if t2, err2 := loader.Load(c); err2 == nil {
+			load.partialErr, load.files, t, err = err, c, t2, nil
+			// The current downloads are not all in use.
+			load.downloadDamaged = !containsAll(c, cur)
 		}
 	}
 	if err != nil {
@@ -1456,6 +1478,15 @@ func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error
 	return load, nil
 }
 
+func containsAll(have, want []string) bool {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
+}
+
 func classesListASNs(classes []NetworkClass) bool {
 	for _, c := range classes {
 		if len(c.ASNs) > 0 {
@@ -1468,10 +1499,13 @@ func classesListASNs(classes []NetworkClass) bool {
 // reportASN logs and counts what loading the prefix-to-AS files came to.
 func (s *Server) reportASN(load asnLoad) {
 	files := strings.Join(load.files, ",")
-	if load.fallbackErr != nil {
+	if load.partialErr != nil {
 		s.asnFailures.Add(1)
-		s.log.Warn("downloaded prefix-to-AS file did not load; using the previous download", "error", load.fallbackErr,
+		s.log.Warn("prefix-to-AS files did not all load; using the ones that did", "error", load.partialErr,
 			"files", files)
+		if dl := s.asnDL.Load(); dl != nil && load.downloadDamaged {
+			dl.recheck(asnJobPrefixes)
+		}
 	}
 	switch {
 	case load.waiting && load.asnClasses:

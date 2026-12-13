@@ -216,10 +216,27 @@ true` turns it on in either case. Add the directory to
 VALID_SPOOL_FILES = $(VALID_SPOOL_FILES) htc-ccb-asn
 ```
 
+The packaged `htc-ccb.conf` has this line, but an upgrade keeps a copy of
+that file you have edited as it was. At startup and on reconfig the broker
+logs `condor_preen will remove this file from SPOOL; add its name to
+VALID_SPOOL_FILES` for the download directory, and for
+`CCB_SESSION_CACHE_FILE`, when either is directly in SPOOL and not listed.
+
+The directory must be an absolute path. The broker creates it if its parent
+exists, and does not download into it if it is a symbolic link, is owned
+by another user, or can be written by its group or others: whoever can
+write there chooses the table sources are classified by. One process at a
+time downloads into a directory; another broker sharing it loads what the
+first downloads, and does not check again what the first checked within
+half an interval.
+
 What it fetches:
 
 - Once a day, each prefix-to-AS directory's `pfx2as-creation.log`, and the
-  newest file it lists if that is not the one the broker has.
+  newest file it lists if that is not the one the broker has. The newest is
+  the latest by the log's time; an entry dated more than two days ahead is
+  ignored. A file listed with a lower sequence number than the one
+  installed from the same directory is older, and is not fetched.
 - Once a week, the AS Organizations directory's
   `latest.as-org2info.txt.gz`, if it has changed.
 
@@ -228,7 +245,8 @@ Each request after the first is conditional (`If-None-Match` and
 bytes. Requests go through the proxy named by `HTTPS_PROXY`, `HTTP_PROXY`
 and `NO_PROXY`, and name the software and nothing else:
 `User-Agent: htc-ccb/<version> (+https://github.com/bbockelm/golang-ccb)`.
-A redirect from https to http is refused.
+A redirect from https to http is refused. A file may be at most 64 MiB, and
+decompress to at most 512 MiB.
 
 When it checks:
 
@@ -239,21 +257,30 @@ When it checks:
   not fetch until its next scheduled check. One that starts with none, or
   with stale or damaged ones, first checks one to eleven minutes after
   starting.
-- After a network error, a 408, 429 or 5xx response, or a write that
-  failed, it retries after a random wait of up to 5 minutes, doubling with
-  each failure in a row up to 12 hours (at least a minute each time), and
-  never before a `Retry-After` the server sent. A success resets it.
+- After a network error, a 408, 429 or 5xx response, a file damaged in
+  transit (cut short, or a corrupt gzip stream), or a write that failed, it
+  retries after a random wait of up to 5 minutes, doubling with each
+  failure in a row up to 12 hours (at least a minute each time). A success
+  resets it.
 - After any other 4xx, or a file it refused, it waits for its next
   scheduled check.
-- The failure count and the time of the last attempt are kept across
-  restarts, so a broker that restarts often does not fetch more often.
+- It never tries before a `Retry-After` the server sent, up to one
+  interval.
+- An attempt is recorded as a failure, with its backoff, before its first
+  request, and the outcome replaces that record. The failure count and when
+  the next attempt may be made are kept across restarts, so a broker that
+  restarts often, or dies part-way through an attempt, does not fetch more
+  often.
 - One request is in flight at a time.
 
 Each file is checked before it is used: it must decompress in full, parse,
 have prefixes of its family (or, for the organizations file, AS numbers
-that name an organization), and have at least half as many as the file it
-would replace. A refused file is logged, counted as a failure, and not
-downloaded again; the broker waits for a newer one.
+that name an organization), have at least half as many as the file it
+would replace, and not be a gzip stream inside another. A complete file
+that fails these checks is refused: it is logged and not downloaded again,
+and every check that finds it still the newest counts as a failure until a
+newer one is published. A file damaged in transit is not refused; it is
+fetched again.
 
 What it keeps, in the download directory:
 
@@ -261,18 +288,21 @@ What it keeps, in the download directory:
 |---|---|
 | `pfx2as-v4.gz`, `pfx2as-v6.gz`, `as2org.gz` | The files in use, with the server's modification time. |
 | `pfx2as-v4.prev.gz`, `pfx2as-v6.prev.gz`, `as2org.prev.gz` | The files they replaced. |
-| `state.json` | Where each file came from, the server's validators, its SHA-256, and the time of the last attempt and the last success. |
+| `state.json` | Where each file came from, the server's validators, its SHA-256, and the times of the last attempt, the last success and the next attempt allowed. |
+| `.lock` | Held while a process downloads. |
 
 A new file is written to a temporary file in the directory, flushed to disk
 and renamed into place, so the files in use are never partly written.
 
 At startup, and on reconfig, the broker loads the files in the directory
 before it downloads anything. If a current file does not load it uses the
-previous one, logs `downloaded prefix-to-AS file did not load; using the
-previous download` (or `AS organization file did not load; using the
-previous one`), counts the failure, and fetches again soon. After a download
-it loads the new file at once; no reconfig is needed, and rate-limit state
-is kept.
+previous one, logs `prefix-to-AS files did not all load; using the ones
+that did` (or `AS organization file did not load; using the previous
+one`), and counts the failure. A file that no longer matches what was
+downloaded is fetched again one to eleven minutes after the startup or
+reconfig that found it, unless a backoff is in force.
+After a download the broker loads the new file at once; no reconfig is
+needed, and rate-limit state is kept.
 
 A broker with no files and no network starts without them. Classes that
 list ASNs then match no source, and the broker logs `prefix-to-AS data not
@@ -281,7 +311,9 @@ is`. Failed downloads are logged at warning level once an hour at most, and
 counted in the collector ad ([MONITORING.md](MONITORING.md)).
 
 `CCB_LIMIT_ASN_FILES` and the download together build one table from both;
-a file of your own can add prefixes the public data lacks.
+a file of your own can add prefixes the public data lacks. Each source is
+loaded on its own if the two do not load together, so a missing file of
+yours does not keep out the downloaded data, nor the reverse.
 
 #### A mirror
 
@@ -711,7 +743,7 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_ASN_FILES` | | RouteViews prefix-to-AS files of your own, IPv4 and IPv6, gzip-compressed or not. `_ASNS` needs these or the download. |
 | `CCB_LIMIT_ASN_DOWNLOAD` | | Download the prefix-to-AS files from CAIDA and keep them current. Default `true`, unless `CCB_LIMIT_ASN_FILES` is set or `CCB_OUTBOUND_NEXT_HOP` is. |
 | `CCB_LIMIT_ASN_ORG_DOWNLOAD` | | Download CAIDA's AS Organizations file, to name ASNs' holders in log lines. Default: as `CCB_LIMIT_ASN_DOWNLOAD`. |
-| `CCB_LIMIT_ASN_DOWNLOAD_DIR` | | Where the downloads are kept. Default `$(SPOOL)/htc-ccb-asn`. |
+| `CCB_LIMIT_ASN_DOWNLOAD_DIR` | | Where the downloads are kept: an absolute path. Default `$(SPOOL)/htc-ccb-asn`. |
 | `CCB_LIMIT_ASN_DOWNLOAD_URL_V4`, `CCB_LIMIT_ASN_DOWNLOAD_URL_V6` | | The prefix-to-AS dataset directories. Default CAIDA's `routeviews-prefix2as` and `routeviews6-prefix2as`. |
 | `CCB_LIMIT_ASN_ORG_DOWNLOAD_URL` | | The AS Organizations dataset directory. Default CAIDA's `as-organizations`. |
 | `CCB_LIMIT_ASN_DOWNLOAD_INTERVAL` | | Seconds between checks for new prefix-to-AS files. Default 86400; at least 3600. |

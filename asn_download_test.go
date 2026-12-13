@@ -223,24 +223,43 @@ func readFile(t *testing.T, p string) []byte {
 var t0 = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
 func TestNewestLogEntry(t *testing.T) {
-	e, err := newestLogEntry([]byte("# Format: 1\n# 9999 1 x\n" +
-		"6828\t1797095889\t2026/12/routeviews-rv2-20261211-1200.pfx2as.gz\n" +
-		"6829\t1797182273\t2026/12/routeviews-rv2-20261212-1200.pfx2as.gz\n" +
-		"6827\t1797009461\t2026/12/routeviews-rv2-20261210-1200.pfx2as.gz\n" +
-		"9000\t1\t../../etc/passwd\n" +
-		"9001\t1\t/etc/passwd\n" +
-		"9002\t1\t2026/../x.gz\n" +
-		"9003\t1\thttps://elsewhere.example/x.gz\n" +
-		"9004\t1\t2026//x.gz\n" +
-		"9005\tnot-a-time\t2026/12/x.gz\n" +
-		"short line\n"))
+	now := time.Unix(1797200000, 0)
+	e, err := newestLogEntry([]byte("# Format: 1\n# 9999 1 x\n"+
+		"6828\t1797095889\t2026/12/routeviews-rv2-20261211-1200.pfx2as.gz\n"+
+		"6829\t1797182273\t2026/12/routeviews-rv2-20261212-1200.pfx2as.gz\n"+
+		"6827\t1797009461\t2026/12/routeviews-rv2-20261210-1200.pfx2as.gz\n"+
+		"9000\t1\t../../etc/passwd\n"+
+		"9001\t1\t/etc/passwd\n"+
+		"9002\t1\t2026/../x.gz\n"+
+		"9003\t1\thttps://elsewhere.example/x.gz\n"+
+		"9004\t1\t2026//x.gz\n"+
+		"9005\tnot-a-time\t2026/12/x.gz\n"+
+		"short line\n"), now)
 	if err != nil || e.seq != 6829 || e.time != 1797182273 || e.path != "2026/12/routeviews-rv2-20261212-1200.pfx2as.gz" {
 		t.Errorf("newest = %+v, %v", e, err)
 	}
 	for _, body := range []string{"", "# Format: 1\n", "<html>Not Found</html>\n"} {
-		if _, err := newestLogEntry([]byte(body)); err == nil {
+		if _, err := newestLogEntry([]byte(body), now); err == nil {
 			t.Errorf("%q: no error", body)
 		}
+	}
+	// Newest by time: a back-filled old file with a higher sequence number
+	// does not win, nor does an entry dated far in the future; a tie in
+	// time goes to the higher sequence number.
+	e, err = newestLogEntry([]byte(
+		"10\t1797100000\t2026/12/new.gz\n"+
+			"11\t1700000000\t2023/11/backfill.gz\n"+
+			"12\t9999999999\t2286/11/typo.gz\n"+
+			"13\t1797300000\t2026/12/tomorrow.gz\n"), now)
+	if err != nil || e.path != "2026/12/tomorrow.gz" {
+		t.Errorf("newest = %+v, %v; want the entry a day ahead, within the skew", e, err)
+	}
+	e, _ = newestLogEntry([]byte("10\t1797100000\t2026/12/a.gz\n11\t1797100000\t2026/12/b.gz\n"), now)
+	if e.path != "2026/12/b.gz" {
+		t.Errorf("a tie in time went to %q", e.path)
+	}
+	if _, err := newestLogEntry([]byte("12\t9999999999\t2286/11/typo.gz\n"), now); err == nil {
+		t.Error("an entry dated centuries ahead was taken")
 	}
 }
 
@@ -361,17 +380,14 @@ func checkConditionalOnly(t *testing.T, reqs []fakeReq) {
 // is not downloaded again.
 func TestASNDownloadRefusesBadFiles(t *testing.T) {
 	good := gz(t, prefixData("v4", 100, 64500))
-	truncated := gz(t, prefixData("v4", 200, 64500))
-	truncated = truncated[:len(truncated)-8]
 	for _, c := range []struct {
 		name string
 		data []byte
 	}{
-		{"truncated gzip", truncated},
 		{"not a pfx2as file", []byte("<html><body>Service unavailable</body></html>\n")},
 		{"wrong family", gz(t, prefixData("v6", 100, 64500))},
 		{"collapse", gz(t, prefixData("v4", 49, 64500))},
-		{"gzip then garbage", append(gz(t, prefixData("v4", 100, 64500)), []byte("junk")...)},
+		{"gzip inside gzip", gz(t, string(gz(t, prefixData("v4", 100, 64500))))},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newDLFixture(t)
@@ -409,8 +425,10 @@ func TestASNDownloadRefusesBadFiles(t *testing.T) {
 					t.Error("a refused file was downloaded again")
 				}
 			}
-			if j.fails != 0 {
-				t.Errorf("failures %d after a check with nothing new", j.fails)
+			// Waiting on a refused file is not a success: the data is
+			// not current.
+			if j.fails != 2 || !d.jobState(j).LastSuccess.Before(before) {
+				t.Errorf("failures %d while the newest file is one refused; want 2, and no success", j.fails)
 			}
 		})
 	}
@@ -461,7 +479,8 @@ func TestASNDownloadRetryPolicy(t *testing.T) {
 		{"500", http.StatusInternalServerError, "", true, asnRetryBase - time.Second, false},
 		{"404", http.StatusNotFound, "", false, 12 * time.Hour, false},
 		{"403", http.StatusForbidden, "", false, 12 * time.Hour, false},
-		{"404 with Retry-After past the slot", http.StatusNotFound, "172800", false, 48 * time.Hour, false},
+		{"404 with Retry-After past the slot, capped at the interval", http.StatusNotFound, "172800", false, 24 * time.Hour, false},
+		{"503 with a week's Retry-After, capped", http.StatusServiceUnavailable, "604800", true, 24 * time.Hour, false},
 		{"short body", 0, "", true, asnRetryBase - time.Second, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -493,6 +512,9 @@ func TestASNDownloadRetryPolicy(t *testing.T) {
 			}
 			if c.retry && c.header == "" && wait > asnRetryBase+time.Minute {
 				t.Errorf("next in %v; want a first backoff of at most %v", wait, asnRetryBase)
+			}
+			if wait > 37*time.Hour {
+				t.Errorf("next in %v: a Retry-After honoured past one interval", wait)
 			}
 			if reqs := f.caida.requests(); c.retry && len(reqs) != map[bool]int{true: 2, false: 1}[c.shortBody] {
 				t.Errorf("a retryable failure went on to other requests: %+v", reqs)
@@ -753,13 +775,21 @@ func TestASNOrgDownload(t *testing.T) {
 	f.caida.requests()
 	d.attempt(ctx, j)
 	reqs = f.caida.requests()
-	if len(reqs) != 1 || reqs[0].status != http.StatusNotModified || !strings.Contains(reqs[0].ifNoneMatch, ",") {
-		t.Errorf("after a refusal %+v: want If-None-Match naming both copies, answered 304", reqs)
+	if len(reqs) != 1 || reqs[0].status != http.StatusNotModified || reqs[0].ifNoneMatch != d.st.Files["org"].RejectedETag ||
+		reqs[0].ifModifiedSince != "" {
+		t.Errorf("after a refusal %+v: want If-None-Match naming the refused copy alone, answered 304", reqs)
 	}
-	if j.fails != 0 {
-		t.Errorf("failures %d", j.fails)
+	if j.fails != 2 {
+		t.Errorf("failures %d while the server still has the refused file; want 2", j.fails)
 	}
-	if st := d.status(); st.files["org"].source != asnSetOrg.latest || !st.files["org"].generated.Equal(t0.Add(30*24*time.Hour)) {
+	// A newer file ends the wait.
+	c := gz(t, orgFile(64500, 130))
+	f.caida.setOrg(c, t0.Add(90*24*time.Hour))
+	d.attempt(ctx, j)
+	if !bytes.Equal(readFile(t, d.store.current(asnSetOrg)), c) || j.fails != 0 || d.st.Files["org"].RejectedETag != "" {
+		t.Errorf("a newer file after a refusal: failures %d, rejected %q", j.fails, d.st.Files["org"].RejectedETag)
+	}
+	if st := d.status(); st.files["org"].source != asnSetOrg.latest || !st.files["org"].generated.Equal(t0.Add(90*24*time.Hour)) {
 		t.Errorf("status %+v", st.files["org"])
 	}
 }
@@ -823,6 +853,8 @@ func TestASNDownloadLoop(t *testing.T) {
 // fetched in parallel.
 func TestASNDownloadNoNetworkStartup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		// The bubble's clock starts in 2000; the data is a day old by it.
+		t0 := time.Now().Add(-24 * time.Hour)
 		caida := newFakeCAIDA()
 		caida.publish("v4", 1, "a.pfx2as.gz", gz(t, prefixData("v4", 10, 64500)), t0)
 		caida.publish("v6", 1, "a6.pfx2as.gz", gz(t, prefixData("v6", 10, 64500)), t0)
@@ -831,7 +863,13 @@ func TestASNDownloadNoNetworkStartup(t *testing.T) {
 		cfg := ASNDownload{Prefixes: true, Orgs: true, Dir: dir, URLV4: "http://caida.test/v4",
 			URLV6: "http://caida.test/v6", OrgURL: "http://caida.test/org"}
 		var updates atomic.Int32
-		d := newASNDownloader(cfg, slog.New(&logCatcher{}),
+		dlog := &logCatcher{}
+		defer func() {
+			if t.Failed() {
+				t.Logf("log: %q", dlog.lines)
+			}
+		}()
+		d := newASNDownloader(cfg, slog.New(dlog),
 			&asnDownloadHooks{client: &http.Client{Transport: handlerTransport{caida}}, randN: maxRand},
 			func() { updates.Add(1) })
 		ctx, cancel := context.WithCancel(context.Background())
@@ -935,7 +973,7 @@ func TestServerFallsBackToPreviousDownload(t *testing.T) {
 	if srv.limits.rep.orgs.Load() == nil {
 		t.Error("the previous organizations file was not used")
 	}
-	if len(lc.linesWith("downloaded prefix-to-AS file did not load; using the previous download")) != 1 ||
+	if len(lc.linesWith("prefix-to-AS files did not all load; using the ones that did")) != 1 ||
 		len(lc.linesWith("AS organization file did not load; using the previous one")) != 1 {
 		t.Errorf("logs %q", lc.lines)
 	}
@@ -990,6 +1028,8 @@ func TestServerStartsWithoutDownloadedData(t *testing.T) {
 // into the lockout log lines and not the journal records.
 func TestServerReloadsAfterDownload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		// The bubble's clock starts in 2000; the data is a day old by it.
+		t0 := time.Now().Add(-24 * time.Hour)
 		caida := newFakeCAIDA()
 		caida.publish("v4", 1, "a.pfx2as.gz", gz(t, prefixData("v4", 10, 64500)), t0)
 		caida.publish("v6", 1, "a6.pfx2as.gz", gz(t, prefixData("v6", 10, 64500)), t0)
