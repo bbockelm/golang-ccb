@@ -33,6 +33,9 @@ const (
 	// kindPipeChurn is spent by a carrier pipe that closes before its peer
 	// is authorized (ClassLimits.PipeChurn).
 	kindPipeChurn limitKind = "carrier pipes closed before authorization"
+	// kindPipeChurnVouched is kindPipeChurn for a source a real identity
+	// vouches for: vouchedChurnFactor times the rate and the burst.
+	kindPipeChurnVouched limitKind = "carrier pipes closed before authorization, vouched source"
 
 	kindPending       limitKind = "pending connections"
 	kindPendingPipes  limitKind = "pending carrier pipes"
@@ -378,6 +381,12 @@ func rateFor(lim *ClassLimits, kind limitKind, scope limitScope) Rate {
 		return pick(src, lim.Bandwidth, lim.BandwidthClass)
 	case kindPipeChurn:
 		return pick(src, lim.PipeChurn, Rate{})
+	case kindPipeChurnVouched:
+		r := lim.PipeChurn
+		if !src || !r.Limited() {
+			return Rate{}
+		}
+		return Rate{PerSecond: vouchedChurnFactor * r.PerSecond, Burst: vouchedChurnFactor * r.opBurst()}
 	}
 	return Rate{}
 }
@@ -725,6 +734,19 @@ func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 	return release, nil
 }
 
+// vouchedChurnFactor is how many times the pipe churn's rate and burst a
+// source a real identity vouches for gets.
+const vouchedChurnFactor = 4
+
+// churnKind is the pipe-churn bucket ep's source draws on now: the larger
+// one while a real identity vouches for it (reputation.realVouched).
+func (l *limiter) churnKind(ep endpoint) limitKind {
+	if l.rep.realVouched(ep) {
+		return kindPipeChurnVouched
+	}
+	return kindPipeChurn
+}
+
 // pipeChurnRoom refuses a new carrier pipe from ep's source while the
 // source's pipe-churn bucket holds less than one token. It spends nothing: a
 // pipe spends its token only if it closes before it is authorized
@@ -733,31 +755,34 @@ func (l *limiter) pipeChurnRoom(ep endpoint) error {
 	if ep.exempt || !ep.addr.IsValid() {
 		return nil
 	}
+	kind := l.churnKind(ep)
 	eps := []endpoint{ep}
 	l.mu.Lock()
-	bs := l.bucketsFor(kindPipeChurn, eps)
+	bs := l.bucketsFor(kind, eps)
 	l.mu.Unlock()
 	now := time.Now()
 	for _, b := range bs {
 		if b.lim.TokensAt(now) < 1 {
-			return l.refuse(kindPipeChurn, b, eps)
+			return l.refuse(kind, b, eps)
 		}
 	}
 	return nil
 }
 
 // spendPipeChurn spends a token of ep's source's pipe churn for a pipe that
-// closed soon after it was established, before it was authorized, unless
-// the source is excused (reputation.churnExempt). The bucket may go below
-// empty, so that pipes established together and closed together all pay,
-// but no further than one burst below: a source then waits at most
-// (burst+1)/rate for the bucket to admit again.
-func (l *limiter) spendPipeChurn(ep endpoint) {
-	if ep.exempt || !ep.addr.IsValid() || l.rep.churnExempt(ep) {
+// closed soon after it was established, before it was authorized. A pipe
+// the broker closed by its own deadline (brokerClosed) spends nothing while
+// the broker may be the slow one (reputation.brokerCrowded); a pipe its
+// peer closed always spends. The bucket may go below empty, so that pipes
+// established together and closed together all pay, but no further than
+// one burst below: a source then waits at most (burst+1)/rate for the
+// bucket to admit again.
+func (l *limiter) spendPipeChurn(ep endpoint, brokerClosed bool) {
+	if ep.exempt || !ep.addr.IsValid() || (brokerClosed && l.rep.brokerCrowded(ep)) {
 		return
 	}
 	l.mu.Lock()
-	bs := l.bucketsFor(kindPipeChurn, []endpoint{ep})
+	bs := l.bucketsFor(l.churnKind(ep), []endpoint{ep})
 	l.mu.Unlock()
 	now := time.Now()
 	for _, b := range bs {

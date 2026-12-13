@@ -1008,11 +1008,12 @@ holds one tunnel.
   they are authorized, within the probation plus 10 s of opening; past that
   it is refused new tunnels until the bucket refills, at most 40 s. A tunnel
   that is authorized, one the broker refused for its own limits, and one
-  that lived longer cost nothing, and nothing is counted while the broker is
-  saturated or while a glidein behind the address has been authorized
-  lately. So a site reaches it only if its glideins fail to authorize faster
-  than 50 a second, past a burst of 2000, while none behind its address has
-  been authorized lately.
+  that lived longer cost nothing, nor does one the broker's own deadline
+  closed while the broker is saturated. An address from which a real
+  identity (a token or other credential, not `CLAIMTOBE`) was authorized
+  within `CCB_LIMIT_VOUCH_TIME` (an hour) gets four times the budget: 200 a second, burst
+  8000. So a site reaches it only if its glideins fail to authorize faster
+  than that.
 - **File descriptors.** Plan for one per WebSocket or `tcp://` tunnel, one or
   two per HTTPS session, one per daemon registered over plain TCP, and one per
   relayed connection's TCP end (two for a relay with neither end on a
