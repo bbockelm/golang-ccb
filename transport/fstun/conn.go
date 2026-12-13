@@ -217,7 +217,7 @@ func (c *Conn) emit(typ frameType, payload []byte) error {
 	if c.sendClosed && typ != frameFIN && typ != frameError {
 		return net.ErrClosed
 	}
-	f := &frame{typ: typ, seq: c.sendSeq, dataOff: c.sentData, payload: payload}
+	f := &frame{Type: typ, Seq: c.sendSeq, DataOff: c.sentData, Payload: payload}
 	c.sendSeq++
 	dataEnd := c.sentData
 	if typ == frameDATA {
@@ -308,7 +308,7 @@ func (c *Conn) recvLoop() {
 			c.lastRecv.set(time.Now())
 			cur = base // got data; poll fast again
 			c.dispatch(f)
-			if f.typ == frameError {
+			if f.Type == frameError {
 				return
 			}
 			continue
@@ -333,14 +333,14 @@ func (c *Conn) recvLoop() {
 }
 
 func (c *Conn) dispatch(f frame) {
-	switch f.typ {
+	switch f.Type {
 	case frameDATA:
 		c.recvMu.Lock()
-		c.recvBuf = append(c.recvBuf, f.payload...)
+		c.recvBuf = append(c.recvBuf, f.Payload...)
 		c.recvMu.Unlock()
 		c.signal(c.dataSig)
 	case frameACK:
-		if v, err := decodeUint64(f.payload); err == nil {
+		if v, err := decodeUint64(f.Payload); err == nil {
 			c.sendMu.Lock()
 			if v > c.peerAck {
 				c.peerAck = v
@@ -356,7 +356,7 @@ func (c *Conn) dispatch(f frame) {
 		c.recvMu.Unlock()
 		c.signal(c.dataSig)
 	case frameError:
-		msg := string(f.payload)
+		msg := string(f.Payload)
 		if msg == "" {
 			msg = "peer signalled error"
 		}

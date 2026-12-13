@@ -96,6 +96,7 @@ func (s *Server) startUpstream(ctx context.Context) {
 	})
 	s.upstream = lis
 	go func() { _ = lis.Run(ctx) }()
+	go s.watchUpstream(ctx, s.stats.addUpstream(up.BrokerAddr), lis.Contact)
 	go s.watchTunnelReady(ctx, lis)
 }
 

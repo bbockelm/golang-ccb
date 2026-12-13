@@ -38,6 +38,14 @@ import (
 // explicitly when something on it is tighter than about a minute.
 const DefaultKeepalive = 20 * time.Second
 
+// PingWait is how long a keepalive ping over a carrier with this keepalive
+// interval waits for its answer before the session is declared dead (yamux's
+// ConnectionWriteTimeout, as yamuxConfig sets it). A carrier that can delay
+// bytes must keep any delay below it. keepalive <= 0 means DefaultKeepalive.
+func PingWait(keepalive time.Duration) time.Duration {
+	return yamuxConfig(keepalive).ConnectionWriteTimeout
+}
+
 // yamuxConfig returns a yamux config with logging silenced and the keepalive
 // interval set. keepalive <= 0 uses DefaultKeepalive.
 func yamuxConfig(keepalive time.Duration) *yamux.Config {

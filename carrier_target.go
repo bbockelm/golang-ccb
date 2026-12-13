@@ -86,10 +86,12 @@ func (s *Server) CarrierHooks() carrier.PipeHooks {
 			id := s.nextID
 			s.mu.Unlock()
 			s.carriers.open(pipeID, id)
+			s.stats.gaugeAdd(gaugeCarriersConnected, 1)
 			s.log.Info("carrier attached", "carrier", id, "pipe", pipeID)
 		},
 		Close: func(pipeID uint64) {
 			if id, ok := s.carriers.closePipe(pipeID); ok {
+				s.stats.gaugeAdd(gaugeCarriersConnected, -1)
 				s.log.Info("carrier detached", "carrier", id, "pipe", pipeID)
 			}
 		},

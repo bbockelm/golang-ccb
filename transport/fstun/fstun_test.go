@@ -230,8 +230,8 @@ func TestReadDeadline(t *testing.T) {
 // incomplete (wait), and reads it once the tail arrives -- the core NFS
 // partial-visibility tolerance.
 func TestDecodeFrameTornTail(t *testing.T) {
-	f := frame{typ: frameDATA, seq: 7, dataOff: 100, payload: []byte("some payload bytes")}
-	full := f.appendTo(nil)
+	f := frame{Type: frameDATA, Seq: 7, DataOff: 100, Payload: []byte("some payload bytes")}
+	full := f.AppendTo(nil)
 
 	for cut := 1; cut < len(full); cut++ {
 		if _, _, err := decodeFrame(full[:cut]); !errors.Is(err, errIncompleteFrame) {
@@ -242,7 +242,7 @@ func TestDecodeFrameTornTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full decode: %v", err)
 	}
-	if n != len(full) || dec.seq != 7 || dec.dataOff != 100 || string(dec.payload) != "some payload bytes" {
+	if n != len(full) || dec.Seq != 7 || dec.DataOff != 100 || string(dec.Payload) != "some payload bytes" {
 		t.Fatalf("bad decode: n=%d %+v", n, dec)
 	}
 

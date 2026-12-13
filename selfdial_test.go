@@ -75,9 +75,11 @@ func TestBrokerProxyDialsItsOwnAddress(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if !rec.saw("proxy-connect splice established") {
-		t.Error("the connect returned but the broker logged no splice; the far end may not be the broker")
-	}
+	// The broker logs the splice after it replies, so the connect can return
+	// first.
+	waitFor(t, "the broker to log the splice (the far end may not be the broker)", func() bool {
+		return rec.saw("proxy-connect splice established")
+	})
 }
 
 // TestBrokerProxyRefusesItsOwnLoopbackAddress is the control. The same request

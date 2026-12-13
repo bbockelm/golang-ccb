@@ -7,7 +7,7 @@ import (
 )
 
 func TestBindCarrierListenerBindsAWebSocketCarrier(t *testing.T) {
-	for _, scheme := range []string{"ws", "wss"} {
+	for _, scheme := range []string{"ws", "wss", "http", "https"} {
 		t.Run(scheme, func(t *testing.T) {
 			cfg := proxyConfig(t, "CCB_CARRIER_LISTEN = "+scheme+"://127.0.0.1:0/ccb/tunnel")
 			ln, err := bindCarrierListener(cfg)
