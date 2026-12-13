@@ -166,7 +166,9 @@ type session struct {
 	// until its peer is authorized or it ends.
 	holdsUnauth bool
 	// ticket is the session's admission (Admission.Admit); never nil.
-	ticket    *wscarrier.PipeTicket
+	ticket *wscarrier.PipeTicket
+	// created is when the session was made, by its schedules' clock.
+	created   time.Time
 	removeErr error // why the session was removed, if not a clean close
 }
 
@@ -179,6 +181,8 @@ func (sess *session) freeUnauthorized() {
 	sess.mu.Unlock()
 	if free := sess.srv.cfg.Admission.FreeUnauthorized; held && free != nil {
 		free()
+		sched := sess.srv.cfg.Admission.UnauthorizedSchedule
+		sched.Held(sched.Now().Sub(sess.created))
 	}
 }
 
@@ -284,7 +288,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// anything else is done for it.
 	if screen := s.cfg.Admission.Screen; screen != nil {
 		if err := screen(r.RemoteAddr); err != nil {
-			wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.Pressure, err))
+			wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.UnauthorizedSchedule, err))
 			refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
 			return
 		}
@@ -328,7 +332,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	// a slot taken and the session made. A broker with no slot free says so
 	// now, though, rather than at the first request.
 	if avail := s.cfg.Admission.Available; avail != nil && !avail(wscarrier.SourceOf(r)) {
-		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
+		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.SessionSchedule.Refuse())
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
@@ -377,8 +381,22 @@ func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
 	return k
 }
 
-// errBusy is a first request that found no slot free.
-var errBusy = errors.New("httpcarrier: no carrier session slot is free")
+// errBusy is a first request that found no session slot free, and
+// errBusyUnauth one that found the sessions not yet authorized at their
+// limit.
+var (
+	errBusy       = errors.New("httpcarrier: no carrier session slot is free")
+	errBusyUnauth = errors.New("httpcarrier: too many carrier sessions not yet authorized")
+)
+
+// usedFullError is a first request refused because the used-ID set is full:
+// a session can start once the earliest IDs in it expire, in wait.
+type usedFullError struct{ wait time.Duration }
+
+func (e *usedFullError) Error() string {
+	return "httpcarrier: too many sessions started lately; one can start in " + e.wait.String()
+}
+func (e *usedFullError) RetryAfter() time.Duration { return e.wait }
 
 // refusedError is a first request Admission.Admit refused.
 type refusedError struct{ err error }
@@ -417,8 +435,9 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		return nil, errSessionUnknown
 	}
 	if s.used.full() {
+		wait := s.used.untilFree(now)
 		s.mu.Unlock()
-		return nil, errBusy // until some used IDs expire
+		return nil, &usedFullError{wait} // until some used IDs expire
 	}
 	s.mu.Unlock()
 	// Admission runs once per session, at its first request, and outside the
@@ -440,9 +459,10 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		return nil, errSessionUnknown
 	}
 	if s.used.full() {
+		wait := s.used.untilFree(now)
 		s.mu.Unlock()
 		ticket.Done()
-		return nil, errBusy
+		return nil, &usedFullError{wait}
 	}
 	if !s.cfg.Admission.Acquire(source) {
 		s.mu.Unlock()
@@ -455,7 +475,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.cfg.Admission.Release(source)
 		s.mu.Unlock()
 		ticket.Done()
-		return nil, errBusy
+		return nil, errBusyUnauth
 	}
 	sess := &session{
 		id:       id,
@@ -464,6 +484,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		source:   source,
 		srv:      s,
 		lastSeen: time.Now(),
+		created:  s.cfg.Admission.SessionSchedule.Now(),
 		pollCh:   make(chan struct{}),
 		ticket:   ticket,
 	}
@@ -560,10 +581,16 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			var refused *refusedError
 			switch {
 			case errors.As(err, &refused):
-				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.Pressure, err))
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.UnauthorizedSchedule, err))
 				refuse(w, http.StatusServiceUnavailable, err.Error())
+			case errors.As(err, new(*usedFullError)):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+			case errors.Is(err, errBusyUnauth):
+				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
+				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet authorized")
 			case errors.Is(err, errBusy):
-				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
+				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.SessionSchedule.Refuse())
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 			default:
 				unknown()
@@ -583,11 +610,6 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 	// here on, while the rest of its body arrives.
 	sess.begin()
 	defer sess.end()
-	if raise := s.cfg.Admission.RaiseBuffers; raise != nil && sess.p.Authorized() {
-		// The session's peer is authorized: the connection this request
-		// came on gets an authorized pipe's socket buffers.
-		raise(r.Context())
-	}
 	limit := sess.p.requestLimit()
 	var body io.Reader = http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0))
 	unauthorized := !sess.p.Authorized()
@@ -693,12 +715,13 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 }
 
 // refuseHeld answers a request whose bytes the session's budget refused.
-// Refused for capacity (wscarrier.Busy), the client is told to retry after
-// the listener's Retry-After; the session stays. Refused because the
+// Refused for capacity (wscarrier.Busy), the client is told to retry at a
+// time on the listener's schedule for pipes not yet authorized; the session
+// stays. Refused because the
 // session's source holds all it may, the session ends.
 func (s *Server) refuseHeld(w http.ResponseWriter, sess *session, err error) {
 	if wscarrier.Busy(err) {
-		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
+		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
 		refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
 		return
 	}
@@ -947,8 +970,9 @@ func (sess *session) supersededBy(gen uint64) bool {
 func (sess *session) closedLocally() {
 	// Closed before its peer was authorized -- its probation ran out, say --
 	// the session never will be: its place among those not yet authorized is
-	// free from now.
+	// free from now, and so is what its admission holds.
 	sess.freeUnauthorized()
+	sess.ticket.Done()
 	if sess.p.finished() {
 		sess.srv.remove(sess, net.ErrClosed)
 	}
@@ -998,6 +1022,7 @@ func (s *Server) remove(sess *session, err error) {
 	}
 	sess.freeUnauthorized()
 	s.cfg.Admission.Release(sess.source)
+	s.cfg.Admission.SessionSchedule.Held(s.cfg.Admission.SessionSchedule.Now().Sub(sess.created))
 	sess.ticket.Done()
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }

@@ -43,9 +43,10 @@ type serverOpts struct {
 	admit    func(string) (wscarrier.Ticket, error)
 	screen   func(string) error
 	rejected func(string, wscarrier.Rejection)
-	raise    func(context.Context)
 	// tight is ServerConfig.Tight.
 	tight func() bool
+	// unauthSched is the listener's schedule for pipes not yet authorized.
+	unauthSched *wscarrier.Schedule
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -73,11 +74,12 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 					return net.ErrClosed
 				}
 			},
-			Done:         ts.done,
-			Admit:        o.admit,
-			Screen:       o.screen,
-			Rejected:     o.rejected,
-			RaiseBuffers: o.raise,
+			Done:     ts.done,
+			Admit:    o.admit,
+			Screen:   o.screen,
+			Rejected: o.rejected,
+
+			UnauthorizedSchedule: o.unauthSched,
 		},
 		Window: o.window,
 		Tight:  o.tight,

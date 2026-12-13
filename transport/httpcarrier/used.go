@@ -40,6 +40,22 @@ func (u *usedIDs) full() bool { return len(u.ids) >= u.max }
 
 func (u *usedIDs) len() int { return len(u.ids) }
 
+// untilFree is how long from now until the earliest IDs held expire and
+// prune can forget them: at least a second.
+func (u *usedIDs) untilFree(now time.Time) time.Duration {
+	earliest := int64(-1)
+	for sec := range u.buckets {
+		if earliest < 0 || sec < earliest {
+			earliest = sec
+		}
+	}
+	if earliest < 0 {
+		return time.Second
+	}
+	// prune forgets a second's IDs once the clock is past that second.
+	return max(time.Unix(earliest+1, 0).Sub(now), time.Second)
+}
+
 // add remembers id until expiry. An expiry second prune has already passed
 // (the clock stepped back) goes in the next second prune will visit, so the ID
 // is still forgotten, no earlier than its expiry.

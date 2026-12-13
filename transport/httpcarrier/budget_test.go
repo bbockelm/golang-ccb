@@ -190,11 +190,23 @@ func TestBudgetRefusal(t *testing.T) {
 			b := &budgetTicket{limit: 1 << 10, busy: busy}
 			var mu sync.Mutex
 			var rej []wscarrier.Rejection
-			ts := startServer(t, budgetOpts(b, &rej, &mu))
+			o := budgetOpts(b, &rej, &mu)
+			// A schedule already 10 s deep: a refusal for capacity is given
+			// a time on it, and one at the source's own cap is not.
+			now := time.Unix(1_800_000_000, 0)
+			o.unauthSched = wscarrier.NewSchedule(func() time.Time { return now }, 1)
+			for range 30 {
+				o.unauthSched.Refuse()
+			}
+			ts := startServer(t, o)
 			syn, hc, url := rawSession(t, ts)
 			resp, body := post(t, hc, url, syn.sessionKey(), make([]byte, 8<<10))
 			if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
 				t.Fatalf("got %d Retry-After %q, want 503 with one", resp.StatusCode, resp.Header.Get("Retry-After"))
+			}
+			fromSchedule := resp.Header.Get("Retry-After") != "1"
+			if fromSchedule != busy {
+				t.Fatalf("Retry-After %q: from the shared schedule = %v, want %v", resp.Header.Get("Retry-After"), fromSchedule, busy)
 			}
 			if !bytes.Contains(body, []byte("over the test budget")) {
 				t.Fatalf("the refusal does not say why: %q", body)

@@ -167,7 +167,7 @@ not a requirement.
   limits (`CCB_CARRIER_MAX_SESSIONS`, `CCB_CARRIER_MAX_PER_SOURCE`,
   `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, `CCB_CARRIER_PIPE_PROBATION`,
   `CCB_CARRIER_PIPE_FIRST_BYTES`, `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`,
-  `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER`, the broker's per-source rate limits and
+  the broker's per-source rate limits and
   lockouts as RATE_LIMITS.md "Carrier pipes" describes, plus HTTP read
   timeouts that apply in both modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
   than at the dial, so the symptom of a misconfiguration moves from a 401 to a
@@ -482,17 +482,23 @@ or, if that is longer than what is left of its grace, fails the pipe at once. A
 retries the `SYN` after that long, with jitter, for up to 10 s before the dial
 fails; a `Retry-After` longer than what is left of the 10 s fails the dial at
 once. The client treats every `Retry-After` from the broker as a minimum: its
-jitter adds up to half again, never less.
+jitter adds up to a tenth again, at most 30 s, never less.
 
 **Reconnect pacing.** After the broker refuses a pipe with a `Retry-After` --
 a WebSocket upgrade answered `503`, an HTTPS `SYN` or first request answered
-`503` -- the inside broker opens no new pipe until that long has passed, plus
-up to half again, whichever carrier it uses. A `503` without the broker's
-`X-HTC-CCB` header came from something in the path and does not count. The
-broker's `Retry-After` is the time left on a lockout, the time until a rate
-limit admits, or, for a full limit (sessions, pipes not yet authorized,
-pending, used IDs), one second plus one more for every five such refusals a
-second over the last ten seconds, up to a minute. A broker that
+`503` -- the inside broker opens no new pipe until that long after the
+refusal has passed, plus up to a tenth again (at most 30 s), whichever carrier
+it uses; a caller whose deadline falls before then is told at once. When a
+WebSocket dial fell back to the HTTPS carrier, the longer of the two
+refusals' `Retry-After` counts. A `503` without the broker's `X-HTC-CCB`
+header came from something in the path and does not count. The broker's
+`Retry-After` is the time left on a lockout; the time until a rate limit
+admits, spread at the rate for one a class or the broker shares; the time
+until the earliest used ID expires, when the used-ID set is full; or, for a
+full limit (sessions, pipes not yet authorized, and a source's own pending
+and not-yet-authorized caps), a time on that limit's schedule, as
+RATE_LIMITS.md "Carrier pipes" describes. `Retry-After` is read in seconds
+or as an HTTP date. A broker that
 restarts no longer recognises the IDs it handed out: their requests are answered
 `404`, and the client dials again. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,40 +17,74 @@ import (
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
-// The wait for a Retry-After is never shorter than it, and at most half as
-// long again.
+// The wait for a Retry-After is never shorter than it, and at most a tenth
+// longer, capped at wscarrier.RetryJitterMax.
 func TestRetryWaitIsAMinimum(t *testing.T) {
-	for _, d := range []time.Duration{time.Second, 7 * time.Second, time.Minute} {
+	for _, d := range []time.Duration{time.Second, 7 * time.Second, time.Minute, time.Hour} {
 		for range 2000 {
-			if w := retryWait(d); w < d || w > d+d/2+1 {
-				t.Fatalf("retryWait(%v) = %v, want %v to %v", d, w, d, d+d/2)
+			if w := retryWait(d); w < d || w > d+min(d/10, wscarrier.RetryJitterMax) {
+				t.Fatalf("retryWait(%v) = %v", d, w)
 			}
 		}
 	}
 }
 
-// First requests refused for want of a slot get a Retry-After that grows with
-// how many are refused: 1 s at first, one more second per five refusals a
-// second over the last ten seconds.
-func TestBusyRetryAfterGrows(t *testing.T) {
+// secs renders d as the Retry-After the broker sends for it.
+func secs(d time.Duration) string {
+	return strconv.FormatInt(int64((max(d, time.Second)+time.Second-1)/time.Second), 10)
+}
+
+// Refusals for capacity are given the times of the schedule for the limit
+// that refused them: a first request with no session slot free, and a SYN
+// with none, the session schedule; a first request with the sessions not yet
+// authorized at their limit, the schedule for those.
+func TestBusyRetryAfterIsScheduled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
-		b.srv.cfg.Admission.Pressure = wscarrier.NewPressure(nil) // the bubble's frozen clock
+		// The bubble's clock is frozen; ref replays what each schedule gives.
+		b.srv.cfg.Admission.SessionSchedule = wscarrier.NewSchedule(nil, 1)
+		b.srv.cfg.Admission.UnauthorizedSchedule = wscarrier.NewSchedule(nil, 1)
+		ref := wscarrier.NewSchedule(nil, 1)
 		b.refuse.Store(true)
-		var first, last string
-		for i := range 300 {
+		for i := range 30 {
 			rec := b.post(t, b.open(t), ackParams{limit: DefaultWindow}.frame())
-			if rec.Code != http.StatusServiceUnavailable {
-				t.Fatalf("first request %d answered %d, want 503", i, rec.Code)
+			if want := secs(ref.Refuse()); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+				t.Fatalf("first request %d answered %d, Retry-After %q; want 503, %q", i, rec.Code, rec.Header().Get("Retry-After"), want)
 			}
-			if i == 0 {
-				first = rec.Header().Get("Retry-After")
-			}
-			last = rec.Header().Get("Retry-After")
 		}
-		if first != "1" || last != "7" {
-			t.Fatalf("Retry-After went from %q to %q over 300 refusals in an instant, want 1 to 7", first, last)
+		b.srv.cfg.Admission.Available = func(string) bool { return false }
+		if rec, want := b.syn(t, bubbleSession{}), secs(ref.Refuse()); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+			t.Fatalf("a SYN with no slot free answered %d, Retry-After %q; want 503, %q", rec.Code, rec.Header().Get("Retry-After"), want)
+		}
+		b.srv.cfg.Admission.Available = nil
+		b.refuse.Store(false)
+		b.full.Store(true)
+		unauth := wscarrier.NewSchedule(nil, 1)
+		for i := range 5 {
+			rec := b.post(t, b.open(t), ackParams{limit: DefaultWindow}.frame())
+			if want := secs(unauth.Refuse()); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != want {
+				t.Fatalf("unauthorized refusal %d answered %d, Retry-After %q; want 503, %q", i, rec.Code, rec.Header().Get("Retry-After"), want)
+			}
+		}
+	})
+}
+
+// A first request refused because too many sessions started lately is told
+// when the earliest of them can no longer be replayed, and a session can
+// start.
+func TestUsedIDsFullRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		b.srv.mu.Lock()
+		b.srv.used = newUsedIDs(1, time.Now())
+		b.srv.used.add("an earlier session", time.Now().Add(20*time.Second))
+		b.srv.mu.Unlock()
+		rec := b.post(t, s, ackParams{limit: DefaultWindow}.frame())
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "21" {
+			t.Fatalf("with the used-ID set full: %d, Retry-After %q; want 503, 21", rec.Code, rec.Header().Get("Retry-After"))
 		}
 	})
 }

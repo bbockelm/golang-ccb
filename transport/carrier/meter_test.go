@@ -112,8 +112,8 @@ func TestMeterCountsRefusedStreamUntilDrained(t *testing.T) {
 		held, reserved, _ := fb.state()
 		return held == 0 && reserved >= 32<<10
 	})
-	if n := b.flooded.Load(); n != 0 {
-		t.Fatalf("Flooded ran %d times", n)
+	if n := b.overrun.Load(); n != 0 {
+		t.Fatalf("Overrun ran %d times", n)
 	}
 }
 

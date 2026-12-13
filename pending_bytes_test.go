@@ -2,9 +2,11 @@ package ccbserver
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
@@ -401,5 +403,39 @@ func TestReceiveBudget(t *testing.T) {
 	tcp.Release(30)
 	if b := lm.receiveBudget(addrConn{remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}}); b != nil {
 		t.Fatalf("a loopback connection got budget %v, want none", b)
+	}
+}
+
+// A new pipe refused at its source's byte cap is given a time on the
+// source's own schedule, not the shared one; refused at its class's cap it
+// is busy, for the shared schedule of pipes not yet authorized.
+func TestByteCapRefusalSchedules(t *testing.T) {
+	a, lm, _ := newAdmitter(t, byteLimits(), 0)
+	_ = lm.newByteAccount(ep("198.51.100.1"), "").Reserve(100)
+	var last time.Duration
+	for i := range 3 {
+		_, err := a.admit(fmt.Sprintf("198.51.100.1:%d", i+1))
+		var le *LimitError
+		if !errors.As(err, &le) || le.What != string(kindPendingBytes) || le.Scope != scopeSource.String() {
+			t.Fatalf("admit = %v, want a per-source pending-bytes refusal", err)
+		}
+		if wscarrier.Busy(err) {
+			t.Fatal("a refusal at the source's own byte cap is busy")
+		}
+		d := wscarrier.RetryAfterOf(err)
+		if d < wscarrier.MinRetryAfter || (i > 0 && d <= last) {
+			t.Fatalf("refusal %d at the source's byte cap asked for %v after %v, want spread from 1s", i, d, last)
+		}
+		last = d
+	}
+	_ = lm.newByteAccount(ep("198.51.100.2"), "").Reserve(100)
+	_ = lm.newByteAccount(ep("198.51.100.3"), "").Reserve(50)
+	_, err := a.admit("198.51.100.4:1")
+	var le *LimitError
+	if !errors.As(err, &le) || le.Scope != scopeClass.String() || !wscarrier.Busy(err) {
+		t.Fatalf("admit = %v, want a busy per-class pending-bytes refusal", err)
+	}
+	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != 0 {
+		t.Fatalf("refusals of new pipes scored %v", lv)
 	}
 }

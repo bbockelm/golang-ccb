@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -209,17 +208,22 @@ type carrierClient struct {
 }
 
 // brokerRetryAfter is how long a broker asked to be left before the next
-// pipe, as a refused dial, or a pipe that failed on a refusal, reports it.
+// pipe, as a refused dial reports it.
 type brokerRetryAfter interface{ BrokerRetryAfter() time.Duration }
 
-// noteRetryAfter records a broker's Retry-After of d: no new pipe is dialed
-// for d, and up to half as long again, so that inside brokers refused
-// together do not return together.
-func (c *carrierClient) noteRetryAfter(d time.Duration) {
-	if d <= 0 {
+// brokerNotBefore is when a broker said a new pipe may be dialed, as a pipe
+// that failed on its refusal reports it: counted from the refusal, not from
+// when the failure is noticed.
+type brokerNotBefore interface{ BrokerNotBefore() time.Time }
+
+// notePacing records that the broker asked for no new pipe before t, adding
+// wscarrier.RetryJitter.
+func (c *carrierClient) notePacing(t time.Time) {
+	d := time.Until(t)
+	if t.IsZero() || d <= 0 {
 		return
 	}
-	nb := time.Now().Add(d + rand.N(d/2+1))
+	nb := t.Add(wscarrier.RetryJitter(d))
 	c.paceMu.Lock()
 	defer c.paceMu.Unlock()
 	if nb.After(c.notBefore) {
@@ -227,22 +231,63 @@ func (c *carrierClient) noteRetryAfter(d time.Duration) {
 	}
 }
 
-func retryAfterOf(err error) time.Duration {
-	var ra brokerRetryAfter
-	if errors.As(err, &ra) {
-		return ra.BrokerRetryAfter()
+// maxBrokerRetryAfter is the longest broker Retry-After anywhere in err's
+// tree: a WebSocket dial that fell back to the HTTPS carrier fails with both
+// errors, and the one that carries the broker's ask may be either.
+func maxBrokerRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
 	}
-	return 0
+	var d time.Duration
+	if ra, ok := err.(brokerRetryAfter); ok {
+		d = ra.BrokerRetryAfter()
+	}
+	switch u := err.(type) { //nolint:errorlint // walks the tree itself, a level at a time
+	case interface{ Unwrap() error }:
+		d = max(d, maxBrokerRetryAfter(u.Unwrap()))
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			d = max(d, maxBrokerRetryAfter(e))
+		}
+	}
+	return d
 }
 
-// awaitPacing waits out the broker's most recent Retry-After, or returns an
-// error if ctx ends first.
-func (c *carrierClient) awaitPacing(ctx context.Context) error {
+// PacedError is a session not attempted because the broker asked for no new
+// pipe before NotBefore, and the caller could not wait that long.
+type PacedError struct {
+	Carrier   string
+	NotBefore time.Time
+	Err       error // the caller's context error, when it ended the wait
+}
+
+func (e *PacedError) Error() string {
+	msg := fmt.Sprintf("carrier %s: the broker asked for no new session before %s", e.Carrier,
+		e.NotBefore.UTC().Format(time.RFC3339))
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *PacedError) Unwrap() error { return e.Err }
+
+// pacingWait is how long until a new pipe may be dialed.
+func (c *carrierClient) pacingWait() (time.Duration, time.Time) {
 	c.paceMu.Lock()
-	wait := time.Until(c.notBefore)
-	c.paceMu.Unlock()
+	defer c.paceMu.Unlock()
+	return time.Until(c.notBefore), c.notBefore
+}
+
+// awaitPacing waits out the broker's most recent Retry-After. A caller whose
+// deadline falls before it is told at once, rather than waiting to fail.
+func (c *carrierClient) awaitPacing(ctx context.Context) error {
+	wait, nb := c.pacingWait()
 	if wait <= 0 {
 		return nil
+	}
+	if dl, ok := ctx.Deadline(); ok && dl.Before(nb) {
+		return &PacedError{Carrier: c.describe(), NotBefore: nb}
 	}
 	c.log.Info("waiting before opening a carrier session, as the broker asked", "carrier", c.describe(),
 		"wait", wait.Round(time.Second))
@@ -252,8 +297,7 @@ func (c *carrierClient) awaitPacing(ctx context.Context) error {
 	case <-t.C:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("carrier %s: the broker asked for %s before the next session: %w",
-			c.describe(), wait.Round(time.Second), ctx.Err())
+		return &PacedError{Carrier: c.describe(), NotBefore: nb, Err: ctx.Err()}
 	case <-c.closed:
 		return net.ErrClosed
 	}
@@ -533,22 +577,35 @@ func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error)
 		return md, err
 	}
 	c.establishingOnce.Do(func() { c.establishing = make(chan struct{}, 1) })
-	select {
-	case c.establishing <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("carrier %s: waiting for the session another caller is establishing: %w", c.describe(), ctx.Err())
+	for {
+		// Wait out the broker's Retry-After before queueing to establish,
+		// so a waiting caller holds nothing another caller needs.
+		if err := c.awaitPacing(ctx); err != nil {
+			return nil, err
+		}
+		select {
+		case c.establishing <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("carrier %s: waiting for the session another caller is establishing: %w", c.describe(), ctx.Err())
+		}
+		// Someone else may have established it while this caller waited,
+		// or been refused and told to wait.
+		if md, err := c.liveSession(); md != nil || err != nil {
+			<-c.establishing
+			return md, err
+		}
+		if wait, _ := c.pacingWait(); wait > 0 {
+			<-c.establishing
+			continue
+		}
+		break
 	}
 	defer func() { <-c.establishing }()
-	// Someone else may have established it while this caller waited.
-	if md, err := c.liveSession(); md != nil || err != nil {
-		return md, err
-	}
-	if err := c.awaitPacing(ctx); err != nil {
-		return nil, err
-	}
 	pipe, err := c.src.Pipe(ctx)
 	if err != nil {
-		c.noteRetryAfter(retryAfterOf(err))
+		if d := maxBrokerRetryAfter(err); d > 0 {
+			c.notePacing(time.Now().Add(d))
+		}
 		if errors.Is(err, carrier.ErrPipeExhausted) {
 			c.log.Error("the carrier pipe has closed and cannot be re-established; this broker can no longer reach its outside CCB",
 				"carrier", c.describe())
@@ -593,9 +650,10 @@ func (c *carrierClient) liveSession() (*carrier.MuxDialer, error) {
 	if c.md != nil {
 		_ = c.md.Close()
 		c.md = nil
-		// A pipe that failed on the broker's refusal says how long to wait.
-		if ra, ok := c.lastPipe.(brokerRetryAfter); ok {
-			c.noteRetryAfter(ra.BrokerRetryAfter())
+		// A pipe that failed on the broker's refusal says when it may be
+		// replaced.
+		if nb, ok := c.lastPipe.(brokerNotBefore); ok {
+			c.notePacing(nb.BrokerNotBefore())
 		}
 	}
 	return nil, nil
@@ -800,9 +858,6 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.pipes != nil {
 			lc.Admit, lc.Screen, lc.Rejected = s.pipes.admit, s.pipes.screen, s.pipes.rejected
 		}
-		lc.UnauthorizedSocketBuffer = s.unauthorizedSocketBuffer()
-		lc.AuthorizedSocketBuffer = s.cfg.CarrierSocketBuffer
-		lc.SetSocketBuffer = s.cfg.carrierSetSocketBuffer
 		return wscarrier.Listen(lc)
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", ref.scheme)
@@ -888,19 +943,4 @@ func (s *Server) unauthorizedStreams() int {
 		return 0
 	}
 	return carrier.DefaultUnauthorizedStreams
-}
-
-// unauthorizedSocketBuffer resolves wscarrier.ListenConfig's
-// UnauthorizedSocketBuffer: negative leaves the kernel's buffers alone,
-// which, as for the stream cap, is the default with the probation off.
-func (s *Server) unauthorizedSocketBuffer() int {
-	switch {
-	case s.cfg.CarrierSocketBuffersOff:
-		return -1
-	case s.cfg.CarrierUnauthorizedSocketBuffer > 0:
-		return s.cfg.CarrierUnauthorizedSocketBuffer
-	case s.pipeProbation() < 0:
-		return -1
-	}
-	return 0 // the wscarrier default
 }

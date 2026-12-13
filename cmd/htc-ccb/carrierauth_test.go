@@ -216,37 +216,34 @@ CCB_CARRIER_PIPE_FIRST_BYTES = 0
 	}
 }
 
-// The stream cap and the socket buffer sizes reach the settings; unset they
-// stay zero for the defaults, and an explicit 0 turns each off.
-func TestCarrierStreamAndBufferKnobsFromConfig(t *testing.T) {
+// The stream cap reaches the settings; unset it stays zero for the default,
+// and an explicit 0 turns it off.
+func TestCarrierStreamKnobFromConfig(t *testing.T) {
 	cc, err := buildSettings(t, `
 CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
 CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS = 6
-CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER = 16384
-CCB_CARRIER_SOCKET_BUFFER = 8388608
 `, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cc.unauthStreams != 6 || cc.unauthStreamsOff || cc.unauthSocketBuffer != 16384 || cc.socketBuffer != 8<<20 || cc.socketBuffersOff {
-		t.Fatalf("settings %d/%v/%d/%d/%v", cc.unauthStreams, cc.unauthStreamsOff, cc.unauthSocketBuffer, cc.socketBuffer, cc.socketBuffersOff)
+	if cc.unauthStreams != 6 || cc.unauthStreamsOff {
+		t.Fatalf("settings %d/%v", cc.unauthStreams, cc.unauthStreamsOff)
 	}
 	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bare.unauthStreams != 0 || bare.unauthStreamsOff || bare.unauthSocketBuffer != 0 || bare.socketBuffer != 0 || bare.socketBuffersOff {
+	if bare.unauthStreams != 0 || bare.unauthStreamsOff {
 		t.Fatal("unset knobs should stay zero so the defaults apply")
 	}
 	off, err := buildSettings(t, `
 CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
 CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS = 0
-CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER = 0
 `, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !off.unauthStreamsOff || !off.socketBuffersOff {
-		t.Fatal("an explicit 0 did not turn the stream cap and the socket buffers off")
+	if !off.unauthStreamsOff {
+		t.Fatal("an explicit 0 did not turn the stream cap off")
 	}
 }

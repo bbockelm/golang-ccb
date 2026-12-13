@@ -84,20 +84,16 @@ const DefaultFirstBytesTimeout = 15 * time.Second
 // carrier check or a first outbound connection.
 const DefaultUnauthorizedStreams = 4
 
-// unauthorizedBacklog is yamux's accept backlog for a pipe whose peer must
-// still be authorized: streams its peer opens past it are reset by yamux
-// before they are accepted. The accept loop takes them as fast as they come,
-// so the backlog only absorbs a burst.
-const unauthorizedBacklog = 64
-
 // A stream refused over the cap is closed and then drained, so what its peer
 // sends does not stay buffered, until its peer closes it too -- which a CEDAR
-// client does as soon as it reads the close. A pipe whose peer keeps more
-// than floodLingering refused streams open at once, or sends more than
-// floodDrain bytes on one, is closed.
+// client does as soon as it reads the close, a round trip later. A pipe whose
+// peer sends more than overrunBytes on one refused stream is closed
+// (PipeHooks.Overrun). One with more than maxRefusedOpen refused streams
+// still open is closed too, as yamux resets a stream past its accept
+// backlog: that bounds what the refused streams hold, and is not reported.
 const (
-	floodLingering = 16
-	floodDrain     = 64 << 10
+	overrunBytes   = 64 << 10
+	maxRefusedOpen = 256
 )
 
 // PipeHooks observe the lifetime of individual pipes behind a MuxListener.
@@ -110,10 +106,11 @@ type PipeHooks struct {
 	// Silent, if set, is called for a pipe the first-bytes deadline is about
 	// to close (WithFirstBytesTimeout), before it is closed.
 	Silent func(pipe net.Conn)
-	// Flooded, if set, is called for a pipe not yet authorized that kept
-	// opening streams past its cap (WithUnauthorizedStreams), before it is
-	// closed.
-	Flooded func(pipe net.Conn)
+	// Overrun, if set, is called for a pipe not yet authorized that sent
+	// data on a stream the broker refused for being over its cap
+	// (WithUnauthorizedStreams) well past what a CEDAR client sends before
+	// it reads the refusal, before the pipe is closed.
+	Overrun func(pipe net.Conn)
 }
 
 // pipeConn is a stream tagged with the pipe it arrived on.
@@ -190,6 +187,8 @@ type pipeState struct {
 	// counts the streams handed out and not yet closed by the broker.
 	authorized atomic.Bool
 	open       atomic.Int32
+	// refused counts the streams closed for being over the cap.
+	refused atomic.Int64
 
 	// meter counts what yamux holds for the pipe until it is authorized;
 	// nil when nothing is counted (WithPreAuthBudget).
@@ -297,9 +296,9 @@ func WithFirstBytesTimeout(d time.Duration) MuxOption {
 
 // WithUnauthorizedStreams caps the streams a pipe whose peer must still be
 // authorized (an Authorizer not authorized on arrival) may hold open at
-// once: a stream past the cap is closed as it is accepted, and a pipe that
-// keeps opening them is closed (PipeHooks.Flooded). The cap lifts when the
-// pipe is authorized. Zero or negative is no cap; unset means
+// once: a stream past the cap is closed as it is accepted, not queued. A pipe
+// that keeps sending on a refused stream is closed (PipeHooks.Overrun). The
+// cap lifts when the pipe is authorized. Zero or negative is no cap; unset means
 // DefaultUnauthorizedStreams.
 func WithUnauthorizedStreams(n int) MuxOption {
 	return func(l *MuxListener) { l.unauthStreams = n }
@@ -368,7 +367,7 @@ func (l *MuxListener) acceptPipes() {
 				conn = m
 			}
 		}
-		sess, err := yamux.Server(conn, l.serverConfig(pipe))
+		sess, err := yamux.Server(conn, yamuxConfig(0))
 		if err != nil {
 			_ = pipe.Close()
 			continue
@@ -394,15 +393,7 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 	mustAuthorize := mustAuthorize(pipe)
 	limited := mustAuthorize && l.unauthStreams > 0
 	var lingering atomic.Int32
-	var flooded sync.Once
-	flood := func() {
-		flooded.Do(func() {
-			if l.hooks.Flooded != nil {
-				l.hooks.Flooded(pipe)
-			}
-			_ = sess.Close()
-		})
-	}
+	var overrun sync.Once
 	refuse := func(raw *yamux.Stream) {
 		_ = raw.Close()
 		var drained io.Reader = raw
@@ -410,15 +401,23 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 			m.closedLocally(raw.StreamID())
 			drained = &meteredReader{r: raw, m: m, id: raw.StreamID()}
 		}
-		if lingering.Add(1) > floodLingering {
-			flood()
+		state.refused.Add(1)
+		if lingering.Add(1) > maxRefusedOpen {
+			lingering.Add(-1)
+			_ = sess.Close()
+			return
 		}
 		l.wg.Add(1)
 		go func() {
 			defer l.wg.Done()
 			defer lingering.Add(-1)
-			if n, _ := io.Copy(io.Discard, io.LimitReader(drained, floodDrain+1)); n > floodDrain {
-				flood()
+			if n, _ := io.Copy(io.Discard, io.LimitReader(drained, overrunBytes+1)); n > overrunBytes {
+				overrun.Do(func() {
+					if l.hooks.Overrun != nil {
+						l.hooks.Overrun(pipe)
+					}
+					_ = sess.Close()
+				})
 			}
 		}()
 	}
@@ -457,9 +456,10 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 		if probation != nil && !mustAuthorize {
 			probation.Stop()
 		}
-		if limited {
+		if limited && !state.authorized.Load() {
 			// Hand it on without waiting, so this loop keeps draining
-			// yamux's backlog and refusing what is over the cap.
+			// yamux's backlog and refusing what is over the cap. Once the
+			// pipe is authorized, streams are handed on in order again.
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
@@ -484,16 +484,6 @@ func (r *meteredReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.m.consumed(r.id, n)
 	return n, err
-}
-
-// serverConfig is the yamux config for pipe: a short accept backlog while
-// its streams are capped.
-func (l *MuxListener) serverConfig(pipe net.Conn) *yamux.Config {
-	cfg := yamuxConfig(0)
-	if mustAuthorize(pipe) && l.unauthStreams > 0 {
-		cfg.AcceptBacklog = unauthorizedBacklog
-	}
-	return cfg
 }
 
 // handOff gives st to Accept, reporting false (having closed st) when the

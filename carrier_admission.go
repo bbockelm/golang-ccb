@@ -1,9 +1,11 @@
 package ccbserver
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
@@ -20,10 +22,10 @@ import (
 
 // Scoring of the carrier listener's own outcomes.
 const (
-	reasonBadToken    = "bad_token"    // auth: a carrier token the verifier refused
-	reasonNoToken     = "no_token"     // auth: a carrier request with no token where one is required
-	reasonNotCarrier  = "not_carrier"  // probe: a request on the carrier path that is no carrier request
-	reasonStreamFlood = "stream_flood" // probe: kept refused streams open on a pipe not yet authorized
+	reasonBadToken      = "bad_token"      // auth: a carrier token the verifier refused
+	reasonNoToken       = "no_token"       // auth: a carrier request with no token where one is required
+	reasonNotCarrier    = "not_carrier"    // probe: a POST to the carrier path whose body is not a SYN
+	reasonStreamOverrun = "stream_overrun" // probe: kept sending on a stream refused over the cap
 
 	// carrierDetail is the detail recorded for the carrier's own outcomes,
 	// in place of an authentication method or a fingerprint.
@@ -50,12 +52,14 @@ func rejectionPenalty(why wscarrier.Rejection) (penalty, bool) {
 
 // silentPipePenalty scores a pipe closed by the first-bytes deadline: it held
 // a carrier open and sent no command over it, as reasonSilent does a
-// connection.
-var silentPipePenalty = penalty{track: trackProbe, reason: reasonSilent, weight: 2, detail: carrierDetail}
+// connection. It is saturable: a broker slow to read is not the peer's
+// doing.
+var silentPipePenalty = penalty{track: trackProbe, reason: reasonSilent, weight: 2, detail: carrierDetail, saturable: true}
 
-// floodPenalty scores a pipe not yet authorized that kept streams open past
-// its cap after the broker closed them: nothing an inside broker does.
-var floodPenalty = penalty{track: trackProbe, reason: reasonStreamFlood, weight: 5, detail: carrierDetail}
+// overrunPenalty scores a pipe not yet authorized that kept sending on a
+// stream the broker had closed for being over the cap, well past what a
+// CEDAR client sends before it reads the close.
+var overrunPenalty = penalty{track: trackProbe, reason: reasonStreamOverrun, weight: 5, detail: carrierDetail}
 
 // pipeAdmitter admits the carrier listener's pipes.
 type pipeAdmitter struct {
@@ -63,13 +67,25 @@ type pipeAdmitter struct {
 	// maxUnauthPerSource caps the pipes from one source whose peers are not
 	// yet authorized; 0 is no cap.
 	maxUnauthPerSource int
+	// holdPending keeps a pipe among its source's pending connections until
+	// it is authorized. Off when pipes that are never authorized are
+	// expected (probation off): they would hold the place for life.
+	holdPending bool
 
 	mu     sync.Mutex
 	unauth map[srcKey]int
+	// scheds spreads the Retry-After of refusals at a source's own caps,
+	// for the sources refused lately; a broker-wide schedule fed by one
+	// source's refusals would set every source's Retry-After.
+	scheds map[srcKey]*wscarrier.Schedule
 }
 
-func newPipeAdmitter(lim *limiter, maxUnauthPerSource int) *pipeAdmitter {
-	return &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, unauth: map[srcKey]int{}}
+// maxSourceSchedules bounds the per-source schedules kept.
+const maxSourceSchedules = 4096
+
+func newPipeAdmitter(lim *limiter, maxUnauthPerSource int, holdPending bool) *pipeAdmitter {
+	return &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, holdPending: holdPending,
+		unauth: map[srcKey]int{}, scheds: map[srcKey]*wscarrier.Schedule{}}
 }
 
 // admit is wscarrier.ListenConfig.Admit.
@@ -79,25 +95,22 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 	if ep.exempt || !ep.addr.IsValid() {
 		return t, nil
 	}
-	release, err := a.lim.admitEndpoint(ep)
-	if err != nil {
+	// A locked-out source first, then the caps on what is held, and the
+	// connect token last, so a refusal for a cap spends no token.
+	if err := a.lim.rep.admit(ep); err != nil {
 		return nil, err
 	}
-	t.releasePending = release
-	t.acct = a.lim.newByteAccount(ep, carrierDetail)
 	key := keyIn(a.lim.policy().classify(ep.addr), ep.addr)
 	a.mu.Lock()
 	if a.maxUnauthPerSource > 0 && a.unauth[key] >= a.maxUnauthPerSource {
 		a.mu.Unlock()
-		release()
-		t.acct.close()
 		e := &LimitError{
 			What:   "unauthorized carrier pipes",
 			Scope:  scopeSource.String(),
 			Class:  key.class,
 			Source: key.source,
 			Limit:  fmt.Sprintf("%d at once", a.maxUnauthPerSource),
-			AtCap:  true,
+			Wait:   a.sourceRefused(key, a.maxUnauthPerSource),
 		}
 		a.lim.refusals.note(e)
 		return nil, e
@@ -105,7 +118,57 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 	a.unauth[key]++
 	a.mu.Unlock()
 	t.unauthKey, t.holdsUnauth = key, true
+	release, err := a.lim.admitCapacity(ep)
+	if err != nil {
+		a.freeUnauth(key)
+		var le *LimitError
+		if errors.As(err, &le) && le.AtCap && le.Scope == scopeSource.String() {
+			// The source's own pending cap: its own schedule, not the
+			// broker-wide one.
+			le.AtCap, le.Wait = false, a.sourceRefused(key, a.lim.policy().classify(ep.addr).lim.MaxPending)
+		}
+		return nil, err
+	}
+	t.admitted = time.Now()
+	t.acct = a.lim.newByteAccount(ep, carrierDetail)
+	if a.holdPending {
+		t.releasePending = release
+	} else {
+		release()
+	}
 	return t, nil
+}
+
+// sourceRefused is the Retry-After for a refusal at one of key's own caps,
+// of capacity places: the next time on the source's own schedule.
+func (a *pipeAdmitter) sourceRefused(key srcKey, capacity int) time.Duration {
+	a.mu.Lock()
+	sch := a.scheds[key]
+	if sch == nil {
+		if len(a.scheds) >= maxSourceSchedules {
+			// Forget the sources whose refusals are all behind them.
+			for k, s := range a.scheds {
+				if s.RetryAfter() <= wscarrier.MinRetryAfter {
+					delete(a.scheds, k)
+				}
+			}
+		}
+		if len(a.scheds) < maxSourceSchedules {
+			sch = wscarrier.NewSchedule(nil, capacity)
+			a.scheds[key] = sch
+		}
+	}
+	a.mu.Unlock()
+	return sch.Refuse() // a nil Schedule gives DefaultRetryAfter
+}
+
+// sourceHeld notes how long a pipe from a source refused lately held its
+// places, for the source's schedule.
+func (a *pipeAdmitter) sourceHeld(key srcKey, d time.Duration) {
+	a.mu.Lock()
+	sch := a.scheds[key]
+	a.mu.Unlock()
+	sch.Held(d)
 }
 
 // screen is wscarrier.ListenConfig.Screen: it refuses a locked-out source.
@@ -132,10 +195,10 @@ func (a *pipeAdmitter) silent(pipe net.Conn) {
 	}
 }
 
-// flooded is carrier.PipeHooks.Flooded.
-func (a *pipeAdmitter) flooded(pipe net.Conn) {
+// overrun is carrier.PipeHooks.Overrun.
+func (a *pipeAdmitter) overrun(pipe net.Conn) {
 	if t := ticketOfPipe(pipe); t != nil && !t.isAuthorized() {
-		a.lim.rep.score(t.ep, floodPenalty)
+		a.lim.rep.score(t.ep, overrunPenalty)
 	}
 }
 
@@ -147,16 +210,6 @@ func (a *pipeAdmitter) freeUnauth(key srcKey) {
 	} else {
 		delete(a.unauth, key)
 	}
-}
-
-// unauthorizedFrom is how many pipes from the source at ip are not yet
-// authorized, for tests.
-func (a *pipeAdmitter) unauthorizedFrom(ip string) int {
-	ep := a.lim.endpointForString(ip)
-	key := keyIn(a.lim.policy().classify(ep.addr), ep.addr)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.unauth[key]
 }
 
 // pipeTicket is one admitted pipe: the address it was opened from, and what
@@ -176,6 +229,7 @@ type pipeTicket struct {
 	holdsUnauth    bool
 	unauthKey      srcKey
 	releaseReg     func()
+	admitted       time.Time // zero when the pipe counted against nothing
 }
 
 // Reserve and Release count the bytes the pipe's transport holds for it
@@ -224,6 +278,10 @@ func (t *pipeTicket) Done() {
 
 func (t *pipeTicket) releaseHeldLocked() {
 	t.acct.close()
+	if !t.admitted.IsZero() {
+		t.a.sourceHeld(t.unauthKey, time.Since(t.admitted))
+		t.admitted = time.Time{}
+	}
 	if t.releasePending != nil {
 		t.releasePending()
 		t.releasePending = nil
