@@ -156,6 +156,10 @@ func TestPipesHaveTheirOwnPendingCap(t *testing.T) {
 // behind one address shares the bucket), up to the schedule's cap. The
 // refusal is not Busy: it must not move the broker-wide schedule.
 func TestPipeChurnRefusalsAreSpread(t *testing.T) {
+	synctest.Test(t, churnRefusalsAreSpread) // no refill while it runs
+}
+
+func churnRefusalsAreSpread(t *testing.T) {
 	l := lockoutLimits(BanEnforce)
 	l.Default.PipeChurn = Rate{PerSecond: 2, Burst: 3}
 	a, _, _ := newAdmitter(t, l, 0)
@@ -174,7 +178,7 @@ func TestPipeChurnRefusalsAreSpread(t *testing.T) {
 			t.Fatal("a pipe-churn refusal is Busy")
 		}
 		want := min(time.Duration(i+1)*500*time.Millisecond, wscarrier.MaxScheduledRetryAfter)
-		if d := le.RetryAfter(); d < want-100*time.Millisecond || d > want+10*time.Millisecond {
+		if d := le.RetryAfter(); d != want {
 			t.Fatalf("refusal %d told %v, want about %v", i, d, want)
 		} else if d < prev {
 			t.Fatalf("refusal %d told %v, sooner than the one before (%v)", i, d, prev)
@@ -188,8 +192,8 @@ func TestPipeChurnRefusalsAreSpread(t *testing.T) {
 	}
 	_, err := a.admit("198.51.100.8:9")
 	var le *LimitError
-	if !errors.As(err, &le) || le.RetryAfter() > 600*time.Millisecond {
-		t.Fatalf("another source's first refusal: %v, want about 500ms", err)
+	if !errors.As(err, &le) || le.RetryAfter() != 500*time.Millisecond {
+		t.Fatalf("another source's first refusal: %v, want 500ms", err)
 	}
 }
 
@@ -314,6 +318,10 @@ func TestPipeChurnExemptions(t *testing.T) {
 // burst below empty next holds a token, (burst+1)/rate -- 40 s at the
 // defaults -- or the schedule's cap, if that is longer.
 func TestPipeChurnLongestRetryAfter(t *testing.T) {
+	synctest.Test(t, longestChurnRetryAfter) // no refill while it runs
+}
+
+func longestChurnRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		rate Rate
 		want time.Duration
@@ -335,7 +343,7 @@ func TestPipeChurnLongestRetryAfter(t *testing.T) {
 		for _, tk := range held {
 			tk.Done()
 		}
-		if tokens := churnTokens(lm, src); tokens > -float64(tc.rate.Burst)+0.1 {
+		if tokens := churnTokens(lm, src); tokens != -float64(tc.rate.Burst) {
 			t.Fatalf("%v: %.2f tokens, want the floor of %d", tc.rate, tokens, -tc.rate.Burst)
 		}
 		longest := time.Duration(0)
@@ -347,7 +355,7 @@ func TestPipeChurnLongestRetryAfter(t *testing.T) {
 			}
 			longest = max(longest, le.RetryAfter())
 		}
-		if longest > tc.want+10*time.Millisecond || longest < tc.want-200*time.Millisecond {
+		if longest != tc.want {
 			t.Fatalf("%v: the longest Retry-After was %v, want %v", tc.rate, longest, tc.want)
 		}
 	}
