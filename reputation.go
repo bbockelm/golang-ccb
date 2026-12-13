@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/htcondor/golang-htcondor/audit"
@@ -153,6 +154,10 @@ type reputation struct {
 	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
 	// classHits is when each class last hit its class-wide pending cap.
 	classHits map[string]time.Time
+
+	// orgs names the holders of ASNs in log lines; nil when there is no
+	// AS organizations table.
+	orgs atomic.Pointer[ASNOrgTable]
 
 	// Since the last sweep, for its summary.
 	untracked   int
@@ -300,6 +305,29 @@ func (r *reputation) levelOf(st *srcState, now time.Time) float64 {
 		hi = math.Max(hi, lvl/float64(lk.PenaltyBurst))
 	}
 	return hi
+}
+
+// churnExempt reports whether a carrier pipe from ep that closed before it
+// was authorized is excused its pipe churn: while the broker is saturated
+// or the source was at its pending cap within the minute, as a saturable
+// penalty is (the broker, not the peer, may be the slow one), or while the
+// source is vouched for (a real identity was authorized from it lately).
+func (r *reputation) churnExempt(ep endpoint) bool {
+	if r.saturated != nil && r.saturated(ep) {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return true
+	}
+	now := time.Now()
+	if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
+		return true
+	}
+	st := r.sources[key]
+	return st != nil && r.vouchedLocked(st, now)
 }
 
 // vouchedLocked reports whether a source is immune to lockout: it holds a
@@ -813,7 +841,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
-	asns := b.asns
+	asns, orgs := b.asns, r.orgs.Load()
 	return func() {
 		summary := scoreSummary(t, reasons, details)
 		if log != nil {
@@ -822,7 +850,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 				msg = "source would be locked out (observe mode)"
 			}
 			log.Warn(msg, withASN([]any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
-				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}, asns)...)
+				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}, asns, orgs)...)
 		}
 		if j == nil {
 			return
@@ -850,12 +878,18 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 }
 
 // withASN adds a source's origin ASNs to a log line's attributes, when the
-// prefix-to-AS table lists it.
-func withASN(attrs []any, asns []uint32) []any {
+// prefix-to-AS table lists it, and the organizations that hold them, when
+// the AS organizations table names them. Only log lines name the
+// organizations; journal records carry the ASNs alone.
+func withASN(attrs []any, asns []uint32, orgs *ASNOrgTable) []any {
 	if len(asns) == 0 {
 		return attrs
 	}
-	return append(attrs, "asn", originText(asns))
+	attrs = append(attrs, "asn", originText(asns))
+	if o := orgs.orgText(asns); o != "" {
+		attrs = append(attrs, "asn_org", o)
+	}
+	return attrs
 }
 
 // addASNDetail adds a source's origin ASNs to a journal record's Details,
@@ -870,11 +904,11 @@ func (r *reputation) endEffect(b *ban) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed, refused := b.start, b.until, b.strike, b.observed, b.refused
-	asns := b.asns
+	asns, orgs := b.asns, r.orgs.Load()
 	return func() {
 		if log != nil {
 			log.Info("source lockout ended", withASN([]any{"source", src, "class", class, "track", t.String(),
-				"mode", r.modeName(observed), "refused", refused}, asns)...)
+				"mode", r.modeName(observed), "refused", refused}, asns, orgs)...)
 		}
 		if j == nil {
 			return
@@ -904,11 +938,11 @@ func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	strike, observed, refused := b.strike, b.observed, b.refused
-	asns := b.asns
+	asns, orgs := b.asns, r.orgs.Load()
 	return func() {
 		if log != nil {
 			log.Info("source lockout lifted by reconfig", withASN([]any{"source", src, "class", class, "track", t.String(),
-				"cause", cause, "refused", refused}, asns)...)
+				"cause", cause, "refused", refused}, asns, orgs)...)
 		}
 		if j == nil {
 			return
@@ -935,13 +969,13 @@ func (r *reputation) vouchedEffect(bk banKey, addr netip.Addr, regs int, lastVou
 	reasons, details map[string]int, now time.Time) func() {
 	j, log := r.journal, r.log
 	class := bk.src.class
-	asns := r.pol.origins(addr)
+	asns, orgs := r.pol.origins(addr), r.orgs.Load()
 	return func() {
 		summary := scoreSummary(bk.track, reasons, details)
 		if log != nil {
 			log.Warn("source would be locked out, but is vouched for", withASN([]any{"source", bk.src.source, "class", class,
 				"track", bk.track.String(), "registrations", regs, "last_vouch", lastVouch.UTC().Format(time.RFC3339),
-				"score", summary}, asns)...)
+				"score", summary}, asns, orgs)...)
 		}
 		if j == nil {
 			return

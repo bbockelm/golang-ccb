@@ -104,6 +104,8 @@ func (b *testBroker) writeConfig(knobs map[string]string) {
 	b.t.Helper()
 	var sb strings.Builder
 	sb.WriteString("LOCAL_CONFIG_FILE =\nLOCAL_CONFIG_DIR =\n")
+	// Tests stay offline.
+	sb.WriteString("CCB_LIMIT_ASN_DOWNLOAD = false\n")
 	for k, v := range knobs {
 		fmt.Fprintf(&sb, "%s = %s\n", k, v)
 	}

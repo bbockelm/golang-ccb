@@ -513,16 +513,22 @@ func (l *limiter) receiveBudget(conn net.Conn) byteBudget {
 // over a carrier pipe -- had bytes refused for capacity, which closed it or
 // its pipe.
 func (l *limiter) closedForCapacity(conn net.Conn) bool {
-	now := time.Now()
 	if t := pipeTicketOf(conn); t != nil {
-		if t.acct == nil {
-			return false
-		}
-		at := t.acct.capacityAt.Load()
-		return at != 0 && now.Sub(time.Unix(0, at)) < capacityExcuseWindow
+		return t.acct.refusedForCapacity()
 	}
 	v, ok := l.capacityClosed.Load(conn)
-	return ok && now.Sub(v.(time.Time)) < capacityExcuseWindow
+	return ok && time.Since(v.(time.Time)) < capacityExcuseWindow
+}
+
+// refusedForCapacity reports whether the account was refused bytes at a
+// class's or the broker's cap, while its source held no more than its fair
+// share, within capacityExcuseWindow.
+func (a *byteAccount) refusedForCapacity() bool {
+	if a == nil {
+		return false
+	}
+	at := a.capacityAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) < capacityExcuseWindow
 }
 
 // forgetCapacityClosed forgets a TCP connection refused for capacity, once

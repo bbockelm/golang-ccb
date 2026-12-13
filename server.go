@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -349,6 +350,10 @@ type Config struct {
 	// carrier pipe vouch for its source whatever identity authenticated,
 	// or none: the test harness has no real credentials.
 	anyIdentityVouches bool
+
+	// asnHooks replace the ASN downloader's HTTP client and randomness in
+	// tests.
+	asnHooks *asnDownloadHooks
 }
 
 // SSHCarrierConfig configures an ssh:// carrier.
@@ -480,6 +485,26 @@ type Server struct {
 	asn         *ASNLoader
 	asnFailures atomic.Int64
 
+	// configured is the policy as last configured, before its prefix-to-AS
+	// table was filled in: what a reload after a download builds from.
+	// Guarded by setLimits.
+	configured Limits
+	// The ASN downloads (asn_download.go). asnDL downloads what asnDLCfg
+	// asks for, nil when it asks for nothing; asnDLStop stops it once it
+	// has started; asnBG is the context StartBackground was given, nil
+	// before. asnReload runs the reloads that follow a download. All but
+	// asnDL are guarded by setLimits.
+	asnDL     atomic.Pointer[asnDownloader]
+	asnDLCfg  ASNDownload
+	asnDLStop func()
+	asnBG     context.Context
+	asnReload *asnReloader
+	// asnOrgs loads the AS organizations file the downloads keep;
+	// asnOrgFailures counts the loads that failed. The table in use is
+	// limits.rep.orgs.
+	asnOrgs        asnOrgLoader
+	asnOrgFailures atomic.Int64
+
 	// Inbound tunneling (Config.Upstream). hops holds one registration per
 	// upstream (upstream.go). tunnelContacts are this inside CCB's own contacts
 	// via its upstreams ("<outside>#<id>"), the broker prefixes stamped into
@@ -587,6 +612,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.Logger = slog.Default()
 	}
 	asn := &ASNLoader{}
+	configured := cfg.Limits
 	asnLoad, err := prepareASN(&cfg.Limits, asn, nil)
 	if err != nil {
 		return nil, err
@@ -602,6 +628,8 @@ func New(cfg Config) (*Server, error) {
 	lim.setStats(st)
 	s := &Server{
 		asn:              asn,
+		configured:       configured,
+		asnReload:        newASNReloader(),
 		limits:           lim,
 		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource, !cfg.CarrierPipeProbationOff),
 		stats:            st,
@@ -615,7 +643,12 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	if s.pipes.holdPending {
+		s.pipes.churnWindow = s.pipeProbation() + churnSlack
+	}
 	s.reportASN(asnLoad)
+	s.loadOrgs(cfg.Limits.ASNDownload)
+	s.configureASNDownload(cfg.Limits.ASNDownload)
 	s.SetAuditEvents(cfg.AuditEvents)
 	for _, a := range cfg.nextHops() {
 		if err := checkBrokerAddr(a); err != nil {
@@ -761,6 +794,7 @@ func (s *Server) startBackground(ctx context.Context) {
 	}
 	s.srv.Audit = s.AuditHook(next)
 	go s.limits.run(ctx, time.Minute)
+	s.startASNDownload(ctx)
 	if s.cfg.ReconnectStore != nil {
 		go s.sweepLoop(ctx)
 	}
@@ -1298,10 +1332,15 @@ func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
 // they changed since they were last loaded. If they cannot be loaded, the
 // table in force stays in use; if there is none, SetLimits fails when a class
 // lists ASNs and otherwise goes on without a table. A failure SetLimits goes
-// on from is logged and counted once the policy is installed.
+// on from is logged and counted once the policy is installed. With
+// Limits.ASNDownload.Prefixes on, the downloaded files are loaded with
+// ASNFiles (the previous download of each standing in for a current one that
+// does not load), and a failure never refuses the policy. A changed
+// Limits.ASNDownload restarts the downloads.
 func (s *Server) SetLimits(l Limits) error {
 	s.setLimits.Lock()
 	defer s.setLimits.Unlock()
+	configured := l
 	load, err := prepareASN(&l, s.asn, s.limits.policy().limits.ASNTable)
 	if err != nil {
 		return err
@@ -1311,10 +1350,20 @@ func (s *Server) SetLimits(l Limits) error {
 		return err
 	}
 	s.limits.setPolicy(p)
+	s.configured = configured
 	if load.reset {
 		s.asn.Reset()
 	}
 	s.reportASN(load)
+	s.loadOrgs(l.ASNDownload)
+	s.configureASNDownload(l.ASNDownload)
+	s.refreshTargetLimits()
+	return nil
+}
+
+// refreshTargetLimits gives each registered target the limits of the
+// policy in force.
+func (s *Server) refreshTargetLimits() {
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))
 	for _, t := range s.targets {
@@ -1324,35 +1373,187 @@ func (s *Server) SetLimits(l Limits) error {
 	for _, t := range targets {
 		t.lim.Store(s.limits.targetLimitsFor(t.ep))
 	}
-	return nil
 }
 
-// asnLoad is what loading Limits.ASNFiles came to, reported once the
-// policy that uses it is installed.
+// configureASNDownload makes the downloads follow d, restarting them if it
+// changed. The caller holds setLimits.
+func (s *Server) configureASNDownload(d ASNDownload) {
+	if d == s.asnDLCfg {
+		return
+	}
+	if s.asnDLStop != nil {
+		s.asnDLStop()
+		s.asnDLStop = nil
+	}
+	s.asnDLCfg = d
+	if !d.active() {
+		s.asnDL.Store(nil)
+		return
+	}
+	dl := newASNDownloader(d, s.log, s.cfg.asnHooks, s.asnReload.notify)
+	s.asnDL.Store(dl)
+	if s.asnBG != nil {
+		s.asnDLStop = dl.start(s.asnBG)
+	}
+}
+
+// startASNDownload starts the downloads, and the reloads that follow them,
+// under ctx.
+func (s *Server) startASNDownload(ctx context.Context) {
+	s.setLimits.Lock()
+	defer s.setLimits.Unlock()
+	s.asnBG = ctx
+	go s.asnReload.run(ctx, s.reloadASN)
+	if dl := s.asnDL.Load(); dl != nil {
+		s.asnDLStop = dl.start(ctx)
+	}
+}
+
+// reloadASN rereads the downloaded files after a download installed one,
+// and puts a changed prefix-to-AS table in force without the rest of a
+// reconfig: rate buckets and per-source state stay.
+func (s *Server) reloadASN() {
+	s.setLimits.Lock()
+	defer s.setLimits.Unlock()
+	l := s.configured
+	s.loadOrgs(l.ASNDownload)
+	if l.ASNTable != nil {
+		return
+	}
+	inForce := s.limits.policy().limits.ASNTable
+	load, err := prepareASN(&l, s.asn, inForce)
+	if err != nil {
+		s.log.Error("prefix-to-AS data not reloaded", "error", err)
+		return
+	}
+	if l.ASNTable != inForce {
+		p, err := compilePolicy(l)
+		if err != nil {
+			s.log.Error("prefix-to-AS data not applied", "error", err)
+			return
+		}
+		s.limits.setTable(p)
+		s.refreshTargetLimits()
+	}
+	s.reportASN(load)
+}
+
+// loadOrgs loads the AS organizations file the downloads keep (or the
+// previous download, if the current one does not load), or drops the table
+// when d does not download it. The caller holds setLimits, or is New.
+func (s *Server) loadOrgs(d ASNDownload) {
+	rep := s.limits.rep
+	if !d.Orgs {
+		rep.orgs.Store(nil)
+		s.asnOrgs.reset()
+		return
+	}
+	primary, fallback := asnStore{dir: d.Dir}.loadPaths(asnSetOrg)
+	paths := primary
+	if fallback != nil {
+		paths = append(paths, fallback...)
+	}
+	if len(paths) == 0 {
+		return
+	}
+	t, fresh, errs := s.asnOrgs.load(paths)
+	if len(errs) > 0 {
+		s.asnOrgFailures.Add(1)
+		if dl := s.asnDL.Load(); dl != nil {
+			dl.recheck(asnJobOrgs)
+		}
+		if t != nil {
+			s.log.Warn("AS organization file did not load; using the previous one", "error", errors.Join(errs...),
+				"file", t.Info().File.Path)
+		} else {
+			s.log.Error("AS organization data not loaded; log lines name ASNs without their holders",
+				"error", errors.Join(errs...))
+		}
+	}
+	if fresh {
+		i := t.Info()
+		s.log.Info("AS organization data loaded", "file", i.File.Path, "asns", i.ASNs, "orgs", i.Orgs,
+			"skipped_records", i.Skipped, "data_time", i.File.ModTime.UTC().Format(time.RFC3339))
+	}
+	rep.orgs.Store(t)
+}
+
+// asnLoad is what loading the prefix-to-AS files came to, reported once
+// the policy that uses it is installed.
 type asnLoad struct {
 	files []string
 	table *ASNTable // the table now in the policy
 	fresh bool      // table was just loaded and was not in force before
 	err   error     // the files could not be loaded; table is the one kept
 	reset bool      // no files: empty the loader once the policy is installed
+	// partialErr is why the first choice of files did not load, when
+	// others were loaded in their place: the previous downloads, or one
+	// source without the other.
+	partialErr error
+	// downloadDamaged: a current downloaded file did not load, and the
+	// table came from other files.
+	downloadDamaged bool
+	// waiting: downloading, with no file yet and no table in force.
+	waiting bool
+	// asnClasses: a class lists ASNs.
+	asnClasses bool
+	dir        string
 }
 
-// prepareASN fills in l.ASNTable from l.ASNFiles through loader, unless l
-// already has a table. inForce is the table of the policy in force. With no
-// files it asks for loader to be reset once the policy is installed, so that
-// a later failure cannot bring back a table no longer in force. A failed load keeps inForce; with none, it is an error
-// only if a class lists ASNs.
+// prepareASN fills in l.ASNTable through loader, unless l already has a
+// table, from l.ASNFiles and, when l.ASNDownload.Prefixes is on, from the
+// downloaded files. It tries, in order: both sources with the current
+// downloads; both with the previous downloads in place of the current ones;
+// the downloads alone, current then previous; and the administrator's
+// files alone -- so that one source that does not load does not keep the
+// other out. inForce is the table of the policy in force. With no files it
+// asks for loader to be reset once the policy is installed, so that a later
+// failure cannot bring back a table no longer in force. A failed load keeps
+// inForce; with none, it is an error only if a class lists ASNs and nothing
+// is downloaded.
 func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error) {
 	if l.ASNTable != nil {
 		return asnLoad{}, nil
 	}
-	if len(l.ASNFiles) == 0 {
-		return asnLoad{reset: true}, nil
+	downloading := l.ASNDownload.Prefixes
+	admin := slices.Clone(l.ASNFiles)
+	var cur, prev []string
+	if downloading {
+		cur, prev = asnStore{dir: l.ASNDownload.Dir}.loadPaths(asnSetV4, asnSetV6)
 	}
-	load := asnLoad{files: l.ASNFiles}
-	t, err := loader.Load(l.ASNFiles)
+	candidates := [][]string{append(slices.Clone(admin), cur...)}
+	if prev != nil {
+		candidates = append(candidates, append(slices.Clone(admin), prev...))
+	}
+	if len(admin) > 0 && len(cur) > 0 {
+		candidates = append(candidates, cur)
+		if prev != nil {
+			candidates = append(candidates, prev)
+		}
+		candidates = append(candidates, admin)
+	}
+	load := asnLoad{files: candidates[0], asnClasses: classesListASNs(l.Classes), dir: l.ASNDownload.Dir}
+	if len(candidates[0]) == 0 {
+		if !downloading {
+			return asnLoad{reset: true}, nil
+		}
+		load.table, load.waiting = inForce, inForce == nil
+		l.ASNTable = inForce
+		return load, nil
+	}
+	t, err := loader.Load(candidates[0])
+	for _, c := range candidates[1:] {
+		if err == nil {
+			break
+		}
+		if t2, err2 := loader.Load(c); err2 == nil {
+			load.partialErr, load.files, t, err = err, c, t2, nil
+			// The current downloads are not all in use.
+			load.downloadDamaged = !containsAll(c, cur)
+		}
+	}
 	if err != nil {
-		if inForce == nil && classesListASNs(l.Classes) {
+		if inForce == nil && load.asnClasses && !downloading {
 			return load, fmt.Errorf("ccbserver: loading prefix-to-AS data: %w", err)
 		}
 		load.err = err
@@ -1362,6 +1563,15 @@ func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error
 	load.fresh = err == nil && t != inForce
 	l.ASNTable = t
 	return load, nil
+}
+
+func containsAll(have, want []string) bool {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
 }
 
 func classesListASNs(classes []NetworkClass) bool {
@@ -1376,7 +1586,24 @@ func classesListASNs(classes []NetworkClass) bool {
 // reportASN logs and counts what loading the prefix-to-AS files came to.
 func (s *Server) reportASN(load asnLoad) {
 	files := strings.Join(load.files, ",")
+	if load.partialErr != nil {
+		s.asnFailures.Add(1)
+		s.log.Warn("prefix-to-AS files did not all load; using the ones that did", "error", load.partialErr,
+			"files", files)
+		if dl := s.asnDL.Load(); dl != nil && load.downloadDamaged {
+			dl.recheck(asnJobPrefixes)
+		}
+	}
 	switch {
+	case load.waiting && load.asnClasses:
+		s.log.Warn("prefix-to-AS data not downloaded yet; network classes that list ASNs match no source until it is",
+			"dir", load.dir)
+	case load.waiting:
+		s.log.Info("prefix-to-AS data not downloaded yet; running without it until it is", "dir", load.dir)
+	case load.err != nil && load.table == nil && load.asnClasses:
+		s.asnFailures.Add(1)
+		s.log.Error("prefix-to-AS data not loaded; network classes that list ASNs match no source until a download succeeds",
+			"error", load.err, "files", files)
 	case load.err != nil && load.table != nil:
 		s.asnFailures.Add(1)
 		i := load.table.Info()
