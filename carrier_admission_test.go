@@ -48,11 +48,16 @@ func repVouched(lm *limiter, ip string) bool {
 	return st != nil && r.vouchedLocked(st, time.Now())
 }
 
-// pendingFrom is how many pending places the source at ip holds.
-func pendingFrom(lm *limiter, ip string) int {
+// pendingPipesFrom is how many places among its pending pipes the source at
+// ip holds.
+func pendingPipesFrom(lm *limiter, ip string) int {
+	return heldFrom(lm, kindPendingPipes, ip)
+}
+
+func heldFrom(lm *limiter, kind limitKind, ip string) int {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
-	return lm.counts[countKey{kind: kindPending, scope: scopeSource, class: defaultClassName, source: ip}]
+	return lm.counts[countKey{kind: kind, scope: scopeSource, class: defaultClassName, source: ip}]
 }
 
 // lockOut scores ip on the probe track until it is locked out.
@@ -111,15 +116,15 @@ func TestPipeAdmissionLockoutAndPending(t *testing.T) {
 	})
 	t.Run("pending until authorized or closed", func(t *testing.T) {
 		l := lockoutLimits(BanEnforce)
-		l.Default.MaxPending = 2
+		l.Default.MaxPendingPipes = 2
 		a, lm, _ := newAdmitter(t, l, 0)
 		t1 := mustAdmit(t, a, src+":1")
 		t2 := mustAdmit(t, a, src+":2")
-		if n := pendingFrom(lm, src); n != 2 {
+		if n := pendingPipesFrom(lm, src); n != 2 {
 			t.Fatalf("%d pending, want 2", n)
 		}
 		if _, err := a.admit(src + ":3"); err == nil {
-			t.Fatal("a third pipe was admitted past MaxPending = 2")
+			t.Fatal("a third pipe was admitted past MaxPendingPipes = 2")
 		}
 		t1.Authorized()
 		t1.Authorized()
@@ -128,13 +133,13 @@ func TestPipeAdmissionLockoutAndPending(t *testing.T) {
 		t2.Done()
 		mustAdmit(t, a, src+":5")
 		t1.Done()
-		if n := pendingFrom(lm, src); n != 2 {
+		if n := pendingPipesFrom(lm, src); n != 2 {
 			t.Fatalf("%d pending after authorizations and closes, want 2", n)
 		}
 	})
 	t.Run("loopback exempt", func(t *testing.T) {
 		l := lockoutLimits(BanEnforce)
-		l.Default.MaxPending = 1
+		l.Default.MaxPendingPipes = 1
 		a, _, _ := newAdmitter(t, l, 0)
 		for range 3 {
 			mustAdmit(t, a, "127.0.0.1:1")
@@ -148,7 +153,7 @@ func TestPipeCapacityRefusalsScoreNothing(t *testing.T) {
 	const src = "198.51.100.7"
 	l := lockoutLimits(BanEnforce)
 	l.Default.ConnectClass = Rate{PerSecond: 0.001, Burst: 3}
-	l.Default.MaxPending = 2
+	l.Default.MaxPendingPipes = 2
 	a, lm, _ := newAdmitter(t, l, 1)
 	refused := 0
 	for range 500 {
@@ -426,12 +431,12 @@ func (a *pipeAdmitter) unauthorizedFrom(ip string) int {
 }
 
 // With the probation off, a pipe is still checked against its source's
-// pending cap as it opens, but does not hold a place there: a pipe that is
+// pending-pipes cap as it opens, but does not hold a place there: a pipe that is
 // never authorized would hold it for life.
 func TestPipeHoldsNoPendingWithProbationOff(t *testing.T) {
 	const src = "198.51.100.7"
 	l := lockoutLimits(BanEnforce)
-	l.Default.MaxPending = 2
+	l.Default.MaxPendingPipes = 2
 	lm, _, _ := newRepLimiter(t, l)
 	a := newPipeAdmitter(lm, 0, false)
 	for i := range 10 {
@@ -439,7 +444,7 @@ func TestPipeHoldsNoPendingWithProbationOff(t *testing.T) {
 			t.Fatalf("pipe %d refused: %v", i, err)
 		}
 	}
-	if n := pendingFrom(lm, src); n != 0 {
+	if n := pendingPipesFrom(lm, src); n != 0 {
 		t.Fatalf("%d pending places held with the probation off, want none", n)
 	}
 }

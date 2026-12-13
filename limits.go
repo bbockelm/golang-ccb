@@ -63,9 +63,24 @@ type ClassLimits struct {
 	// finished their security handshake. Without it one source can fill the
 	// broker's whole pending-connection allowance and lock everyone else out.
 	// MaxPendingClass caps them for the whole class, so many sources in one
-	// class cannot together do the same. A carrier pipe counts as pending
-	// until it is authorized.
+	// class cannot together do the same. Carrier pipes do not count toward
+	// it: the carrier's own limit on pipes not yet authorized bounds them
+	// broker-wide.
 	MaxPending, MaxPendingClass int
+	// MaxPendingPipes caps the carrier pipes (WebSocket or HTTPS) one source
+	// may have open whose peers are not yet authorized. It is separate from
+	// MaxPending because one carrier pipe is one inside broker, and a site
+	// runs thousands of them behind one address, all reconnecting at once
+	// after a broker restart.
+	MaxPendingPipes int
+	// PipeChurn limits how often a source's carrier pipes may close before
+	// their peers are authorized. A pipe that is authorized costs nothing,
+	// however often it reconnects; one that closes first spends a token,
+	// and a source with none left is refused new pipes until it has one.
+	// It bounds the work and the state (an HTTPS carrier session keeps its
+	// ID for 30 s) that one source can make the broker spend on pipes that
+	// lead nowhere. Only the per-source scope exists.
+	PipeChurn Rate
 
 	// MaxPendingBytes and MaxPendingBytesClass cap the bytes the broker holds
 	// for one source's (and the whole class's) pending connections and
@@ -256,23 +271,38 @@ const DefaultMaxTrackedSources = 100000
 // configures for sources it trusts.
 //
 // A carrier pipe from an inside broker holds about a KiB while it registers
-// with CLAIMTOBE (TestInsideBrokerPipeHoldsLittleBeforeAuthorization), plus,
-// for a larger handshake message, the message once over WebSocket (in
-// yamux's buffer) and twice over HTTPS (the request body while it is read,
-// and the session's receive buffer), and once more in cedar's frame buffers.
-// A source may hold 64 MiB: 256 pending pipes (MaxPending) each holding a
-// 64 KiB handshake message three times is 48 MiB, so every inside broker
-// behind one site proxy reconnecting at once stays under it. The
-// broker-wide budget of 256 MiB is 4096 pending connections of 64 KiB; the
-// default class may hold three quarters of it. Near the class's or the
-// broker's cap, fair share (pending_bytes.go) keeps a few sources at their
-// own caps from crowding out the rest.
+// with CLAIMTOBE (TestInsideBrokerPipeHoldsLittleBeforeAuthorization), plus
+// its largest handshake message -- a token or an SSL certificate chain, about
+// 20 KiB -- counted about twice over WebSocket (yamux's buffer and cedar's)
+// and three times over HTTPS (the request body while it is read and the
+// session's receive buffer, then cedar's). A source may hold 128 MiB: 1024
+// pending pipes (MaxPendingPipes) each holding a 20 KiB message three times
+// is 60 MiB, so every inside broker behind one site proxy reconnecting at
+// once stays under it with room to spare. The default class may hold 384 MiB,
+// three such sites, and the broker 512 MiB, of which the default class may
+// hold three quarters. Near the class's or the broker's cap, fair share
+// (pending_bytes.go) keeps a few sources at their own caps from crowding out
+// the rest.
 const (
 	DefaultMaxPendingClass            = 3072
-	DefaultMaxPendingBytes      int64 = 64 << 20
-	DefaultMaxPendingBytesClass int64 = 192 << 20
-	DefaultMaxPendingBytesTotal int64 = 256 << 20
+	DefaultMaxPendingBytes      int64 = 128 << 20
+	DefaultMaxPendingBytesClass int64 = 384 << 20
+	DefaultMaxPendingBytesTotal int64 = 512 << 20
 )
+
+// DefaultMaxPendingPipes is ClassLimits.MaxPendingPipes's default: at 2 s to
+// authorize, a site of 10,000 inside brokers behind one address reconnects in
+// about 20 s, against about 80 s at MaxPending's 256.
+const DefaultMaxPendingPipes = 1024
+
+// DefaultPipeChurn is ClassLimits.PipeChurn's default. A burst of 2000 is a
+// fifth of a 10,000-node site closing its pipes before they are authorized
+// all at once (a broker restart in the middle of a reconnect, say), and 50 a
+// second is 3000 a minute, far more than such a site's nodes leave on their
+// own. One source can then start at most 2000 + 30 s x 50 + 1024 pending =
+// about 4500 HTTPS carrier sessions that are never authorized in the 30 s
+// each one's ID is kept: under 5% of the used-ID set.
+var DefaultPipeChurn = Rate{PerSecond: 50, Burst: 2000}
 
 // DefaultLimits returns the broker's default policy.
 //
@@ -295,6 +325,8 @@ func DefaultLimits() Limits {
 			MaxPendingClass:          DefaultMaxPendingClass,
 			MaxPendingBytes:          DefaultMaxPendingBytes,
 			MaxPendingBytesClass:     DefaultMaxPendingBytesClass,
+			MaxPendingPipes:          DefaultMaxPendingPipes,
+			PipeChurn:                DefaultPipeChurn,
 			TargetRequest:            Rate{PerSecond: 20, Burst: 200},
 			TargetMaxPendingRequests: 100,
 			TargetMessage:            Rate{PerSecond: 50, Burst: 500},
@@ -378,7 +410,7 @@ func (c *ClassLimits) validate(class string) error {
 			return err
 		}
 	}
-	for _, n := range []int{c.MaxPending, c.MaxPendingClass, c.MaxRegistrations, c.MaxRegistrationsClass,
+	for _, n := range []int{c.MaxPending, c.MaxPendingClass, c.MaxPendingPipes, c.MaxRegistrations, c.MaxRegistrationsClass,
 		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests} {
 		if n < 0 {
 			return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
@@ -423,7 +455,7 @@ func (l Lockout) validate(class, track string) error {
 func (c *ClassLimits) rates() []Rate {
 	return []Rate{c.Connect, c.ConnectClass, c.Register, c.RegisterClass, c.Request, c.RequestClass,
 		c.ProxyConnect, c.ProxyConnectClass, c.Bandwidth, c.BandwidthClass, c.BandwidthSplice,
-		c.TargetRequest, c.TargetMessage}
+		c.TargetRequest, c.TargetMessage, c.PipeChurn}
 }
 
 func (r Rate) validate(class string) error {
@@ -500,6 +532,7 @@ func (c *ClassLimits) describe() string {
 		rateText("request", c.Request, false), rateText("request/class", c.RequestClass, false),
 		rateText("proxy_connect", c.ProxyConnect, false), rateText("proxy_connect/class", c.ProxyConnectClass, false),
 		capText("pending", c.MaxPending), capText("pending/class", c.MaxPendingClass),
+		capText("pending_pipes", c.MaxPendingPipes), rateText("pipe_churn", c.PipeChurn, false),
 		byteCapText("pending_bytes", c.MaxPendingBytes), byteCapText("pending_bytes/class", c.MaxPendingBytesClass),
 		capText("registrations", c.MaxRegistrations), capText("registrations/class", c.MaxRegistrationsClass),
 		capText("splices", c.MaxSplices), capText("splices/class", c.MaxSplicesClass),

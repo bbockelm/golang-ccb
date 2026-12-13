@@ -242,9 +242,13 @@ func TestLimitErrorRetryAfter(t *testing.T) {
 	l := lockoutLimits(BanEnforce)
 	// Pipes are held to the class's connect rate, not the source's.
 	l.Default.ConnectClass = Rate{PerSecond: 0.1, Burst: 2}
-	l.Default.MaxPending = 1
+	l.Default.MaxPendingPipes = 1
 	a, lm, _ := newAdmitter(t, l, 0)
 	global := wscarrier.NewSchedule(nil, 100)
+	// What a schedule for the pending-pipes cap of 1 tells its first two
+	// refusals.
+	ref := wscarrier.NewSchedule(nil, 1)
+	ref1, ref2 := ref.Refuse(), ref.Refuse()
 
 	tk := mustAdmit(t, a, src+":1")
 	if _, err := a.admit("198.51.100.8:1"); err != nil { // another source: its own pending place
@@ -259,6 +263,9 @@ func TestLimitErrorRetryAfter(t *testing.T) {
 	second := wscarrier.RetryAfterFor(global, err)
 	if first < time.Second || second <= first {
 		t.Fatalf("the source's refusals asked for %v then %v, want spread from 1s", first, second)
+	}
+	if gap, want := second-first, ref2-ref1; gap < want-50*time.Millisecond || gap > want+50*time.Millisecond {
+		t.Fatalf("the source's refusals are %v apart, want the %v of a schedule for its pending-pipes cap", gap, want)
 	}
 	if d := global.RetryAfter(); d != wscarrier.MinRetryAfter {
 		t.Fatalf("the source's refusals moved the broker-wide schedule to %v", d)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -365,10 +366,7 @@ func TestDialStagedHonoursAnExplicitCommand(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && ran.Load() == nil {
-		time.Sleep(10 * time.Millisecond)
-	}
+	echoed(t, c) // the command is recorded before the echo
 	if cmd := ran.Load(); cmd == nil || *cmd != want {
 		t.Errorf("ran %v, want %q", cmd, want)
 	}
@@ -406,6 +404,7 @@ func TestOnlyTheBinaryIsStaged(t *testing.T) {
 	if _, err := c.Write([]byte("x")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	echoed(t, c) // the command is recorded before the echo
 
 	cmd := ran.Load()
 	if cmd == nil {
@@ -450,6 +449,7 @@ func TestNoStagedConfigLeavesTheEnvironmentAlone(t *testing.T) {
 	if _, err := c.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
+	echoed(t, c) // the command is recorded before the echo
 	if cmd := ran.Load(); cmd == nil || strings.Contains(*cmd, "env -i") {
 		t.Errorf("ran %v; with no staged config the environment should be left alone", cmd)
 	}
@@ -486,6 +486,7 @@ func TestAHelperBuildIsRunWithoutTheSpliceFlag(t *testing.T) {
 	if _, err := c.Write([]byte("x")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	echoed(t, c) // the command is recorded before the echo
 
 	cmd := ran.Load()
 	if cmd == nil {
@@ -493,5 +494,16 @@ func TestAHelperBuildIsRunWithoutTheSpliceFlag(t *testing.T) {
 	}
 	if strings.Contains(*cmd, "-carrier-splice") {
 		t.Errorf("ran %q; a htc-ccb-splice build is already a helper and rejects that flag", *cmd)
+	}
+}
+
+// echoed reads back the one byte written to c. The test servers record the
+// command they ran before echoing stdin, so once it is back the command is
+// recorded.
+func echoed(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+		t.Fatalf("reading the echo: %v", err)
 	}
 }
