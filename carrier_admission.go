@@ -112,7 +112,7 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 	a.unauth[key]++
 	a.mu.Unlock()
 	t.unauthKey, t.holdsUnauth = key, true
-	release, err := a.lim.admitCapacity(ep)
+	release, err := a.lim.admitCapacity(ep, false)
 	if err != nil {
 		a.freeUnauth(key)
 		var le *LimitError

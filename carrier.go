@@ -847,8 +847,9 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			AllowUnauthenticated: s.cfg.CarrierUnauthenticated,
 			MaxSessions:          s.cfg.CarrierMaxSessions,
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
+			MaxUnauthorized:      s.cfg.CarrierMaxUnauthorized,
 			Mount: func(a wscarrier.Admission) http.Handler {
-				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log})
+				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log, MaxSessions: s.cfg.CarrierHTTPSMaxSessions})
 			},
 		}
 		if s.pipes != nil {

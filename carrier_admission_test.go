@@ -2,6 +2,7 @@ package ccbserver
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -146,7 +147,7 @@ func TestPipeAdmissionLockoutAndPending(t *testing.T) {
 func TestPipeCapacityRefusalsScoreNothing(t *testing.T) {
 	const src = "198.51.100.7"
 	l := lockoutLimits(BanEnforce)
-	l.Default.Connect = Rate{PerSecond: 0.001, Burst: 3}
+	l.Default.ConnectClass = Rate{PerSecond: 0.001, Burst: 3}
 	l.Default.MaxPending = 2
 	a, lm, _ := newAdmitter(t, l, 1)
 	refused := 0
@@ -471,5 +472,40 @@ func TestUnauthorizedCapRefusalSpendsNoToken(t *testing.T) {
 	first.Done()
 	if _, err := a.admit(src + ":3"); err != nil {
 		t.Fatalf("the source's second token was spent by the refused pipe: %v", err)
+	}
+}
+
+// A pipe open is not held to the per-source connection rate -- a site of
+// thousands of inside brokers behind one address reconnects them all at
+// once -- but a class or broker-wide rate still applies, as does the
+// per-source rate to the source's TCP connections.
+func TestPipeOpensSkipThePerSourceConnectRate(t *testing.T) {
+	const src = "198.51.100.7"
+	l := lockoutLimits(BanEnforce)
+	l.Default.Connect = Rate{PerSecond: 0.001, Burst: 1}
+	a, lm, _ := newAdmitter(t, l, 0)
+	for i := range 50 {
+		tk, err := a.admit(fmt.Sprintf("%s:%d", src, i+1))
+		if err != nil {
+			t.Fatalf("pipe %d from one source refused: %v", i, err)
+		}
+		tk.Done()
+	}
+	if !admitted(lm, src) {
+		t.Fatal("the source's first TCP connection was refused: pipes drew on its connection rate")
+	}
+	if admitted(lm, src) {
+		t.Fatal("the source's second TCP connection was admitted past its rate of one")
+	}
+
+	l.Default.Connect = Rate{}
+	l.Default.ConnectClass = Rate{PerSecond: 0.001, Burst: 2}
+	a2, _, _ := newAdmitter(t, l, 0)
+	for i := range 2 {
+		tk := mustAdmit(t, a2, fmt.Sprintf("%s:%d", src, i+1))
+		tk.Done()
+	}
+	if _, err := a2.admit(src + ":3"); err == nil {
+		t.Fatal("a pipe was admitted past the class's connection rate")
 	}
 }

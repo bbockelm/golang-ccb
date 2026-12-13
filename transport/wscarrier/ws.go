@@ -101,7 +101,8 @@ type ListenConfig struct {
 	ReadTimeout       time.Duration
 	IdleTimeout       time.Duration
 	// MaxUnauthorized caps the pipes whose peers are not yet authorized, when
-	// serving without a token. Zero means UnauthorizedLimit(MaxSessions).
+	// serving without a token. Zero means UnauthorizedLimit(MaxSessions):
+	// DefaultMaxUnauthorized, or MaxSessions if that is fewer.
 	MaxUnauthorized int
 	// Admit, if set, decides whether a peer may open a pipe. It runs once per
 	// pipe, with the request's RemoteAddr: at a WebSocket upgrade, before the
@@ -340,9 +341,15 @@ func (p *PipeTicket) Ticket() Ticket { return p.t }
 // anything, which for an unauthenticated upgrade is the whole of the defence.
 const (
 	// DefaultMaxSessions caps concurrent carrier pipes. One per inside broker,
-	// so a site tunnelling more nodes than this through one outside broker must
-	// raise it.
-	DefaultMaxSessions = 1024
+	// so this is a node count: enough for a few large sites through one
+	// broker.
+	DefaultMaxSessions = 32768
+	// DefaultMaxUnauthorized caps the pipes whose peers are not yet
+	// authorized. A peer is authorized a few round trips after its pipe
+	// opens, so this bounds a burst -- every node redialling after a broker
+	// restart -- rather than the steady state, and it does not grow with the
+	// session limit.
+	DefaultMaxUnauthorized = 1024
 	// DefaultUnauthReadLimit bounds one inbound message when the upgrade
 	// carries no credential. yamux's default stream window is 256 KiB and a
 	// frame payload cannot exceed the window, so this is ample headroom while
@@ -395,11 +402,9 @@ type Listener struct {
 }
 
 // UnauthorizedLimit is how many pipes whose peers are not yet authorized a
-// listener serving without a token holds at once: half its session limit, and
-// at least 256. A peer is authorized a few round trips after its pipe opens,
-// so this bounds a burst -- every node redialling after a broker restart --
-// rather than the steady state.
-func UnauthorizedLimit(maxSessions int) int { return max(256, maxSessions/2) }
+// listener serving without a token holds at once, unless it sets its own:
+// DefaultMaxUnauthorized, or its session limit if that is fewer.
+func UnauthorizedLimit(maxSessions int) int { return min(DefaultMaxUnauthorized, max(maxSessions, 1)) }
 
 // Listen starts serving the WebSocket carrier on cfg.Addr.
 func Listen(cfg ListenConfig) (*Listener, error) {

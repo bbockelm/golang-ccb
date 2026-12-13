@@ -97,7 +97,7 @@ Requests within an established HTTPS carrier session are not admitted again.
 | Check | Refused how |
 |---|---|
 | The source is locked out | 503, `Retry-After`: the time left on the lockout |
-| Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After`: the time until the rate admits it |
+| Connections per class and broker-wide (`CCB_LIMIT_CONNECT_CLASS_RATE`, `CCB_LIMIT_CONNECT_TOTAL_RATE`), if set | 503, `Retry-After`: a time spread at the rate (below) |
 | Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` from the source's schedule (below) |
 | Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` from the source's schedule |
 
@@ -108,14 +108,18 @@ brokers reconnecting at once are told to come back spread out, at most ten
 seconds away. For the limit on pipes not yet authorized, and a source's own
 caps, that rate is the limit's size over how long a place in it has lately
 been held; for the session limit, whose sessions may last days, it is how
-often sessions have lately ended. The carrier's session limit and its limit
-on pipes not yet authorized each have their own schedule; a source's own
+often sessions have lately ended. The carrier's session limit, its HTTPS session limit and its
+limit on pipes not yet authorized each have their own schedule; a source's own
 caps (the two above, and `CCB_CARRIER_MAX_PER_SOURCE`) have one per source,
 so one source's refusals do not set any other source's `Retry-After`. A
 carrier pipe refused on a connect rate a class or the whole broker shares
 is likewise given a time spread at that rate; TCP connections refused there
 are told nothing and take no place in it. Inside brokers wait at least the
 `Retry-After` before opening another pipe.
+
+The per-source connection rate (`CCB_LIMIT_CONNECT_RATE`) does not apply to
+pipes: a pipe is one inside broker, and a site of thousands behind one
+address reconnects them all at once after a broker restart.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until

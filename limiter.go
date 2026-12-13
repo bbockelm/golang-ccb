@@ -695,12 +695,15 @@ func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
 	}
-	return l.admitCapacity(ep)
+	return l.admitCapacity(ep, true)
 }
 
 // admitCapacity is admitEndpoint after the lockout check: the source's
-// pending place, then a connect token.
-func (l *limiter) admitCapacity(ep endpoint) (func(), error) {
+// pending place, then a connect token -- from the source's own bucket too
+// unless perSource is false, as for a carrier pipe: a pipe is one inside
+// broker, and a site of thousands behind one address reconnects all of them
+// at once after a broker restart.
+func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 	if ep.exempt {
 		return func() {}, nil
 	}
@@ -712,7 +715,11 @@ func (l *limiter) admitCapacity(ep endpoint) (func(), error) {
 		}
 		return nil, err
 	}
-	if err := l.take(context.Background(), kindConnect, 0, ep); err != nil {
+	connect := ep
+	if !perSource {
+		connect.noSource = true // the class's and the broker's buckets only
+	}
+	if err := l.take(context.Background(), kindConnect, 0, connect); err != nil {
 		release()
 		return nil, err
 	}

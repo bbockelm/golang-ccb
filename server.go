@@ -181,6 +181,15 @@ type Config struct {
 	// inside CCB). <= 0 ⇒ wscarrier.DefaultMaxSessions.
 	CarrierMaxSessions int
 
+	// CarrierHTTPSMaxSessions caps the HTTPS carrier sessions held at once,
+	// within CarrierMaxSessions. <= 0 ⇒ httpcarrier.DefaultMaxSessions.
+	CarrierHTTPSMaxSessions int
+
+	// CarrierMaxUnauthorized caps the WebSocket and HTTPS carrier pipes whose
+	// peers are not yet authorized, when serving without a token. <= 0 ⇒
+	// wscarrier.UnauthorizedLimit(CarrierMaxSessions).
+	CarrierMaxUnauthorized int
+
 	// CarrierMaxPerSource caps concurrent carrier pipes from one peer address.
 	// 0 disables it, the default: where a site intercepts TLS every node
 	// arrives from the proxy's one address, so this limit would fall on the
