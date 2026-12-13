@@ -123,8 +123,10 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 		a.freeUnauth(key)
 		var le *LimitError
 		if errors.As(err, &le) && le.AtCap && le.Scope == scopeSource.String() {
-			// The source's own pending cap: its own schedule, not the
-			// broker-wide one.
+			// The source's own pending or byte cap: its own schedule, not
+			// the broker-wide one. Both are freed as the source's pipes are
+			// authorized or close, so one schedule, sized by its pending
+			// cap, serves both.
 			le.AtCap, le.Wait = false, a.sourceRefused(key, a.lim.policy().classify(ep.addr).lim.MaxPending)
 		}
 		return nil, err

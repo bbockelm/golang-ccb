@@ -852,7 +852,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			MaxSessions:          s.cfg.CarrierMaxSessions,
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
 			Mount: func(a wscarrier.Admission) http.Handler {
-				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log, Tight: s.limits.pendingBytesTight})
+				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log, Tight: s.limits.pendingBytesConstrain})
 			},
 		}
 		if s.pipes != nil {

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -247,6 +248,13 @@ type limiter struct {
 	tracked map[limitKind]int // source-scope buckets per kind
 	counts  map[countKey]int
 	bytes   map[countKey]int64 // kindPendingBytes: see pending_bytes.go
+	// holders counts, per class, the sources holding pending bytes, and
+	// holdersTotal all of them, for their fair share (pending_bytes.go).
+	holders      map[string]int
+	holdersTotal int
+	// overReleases counts releases of more pending bytes than an account
+	// held: each is a bug, logged by the sweep.
+	overReleases atomic.Int64
 
 	// trusted holds connections the broker opened itself and then serves as
 	// commands (reverse connects through its own upstream registration). They
@@ -271,6 +279,7 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		tracked: map[limitKind]int{},
 		counts:  map[countKey]int{},
 		bytes:   map[countKey]int64{},
+		holders: map[string]int{},
 	}
 	lm.refusals.log = log
 	lm.rep = newReputation(p, log, &lm.refusals)
@@ -598,6 +607,12 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)},
 				capFor(&c.lim, kind, scopeSource))
 		}
+		if kind == kindPending && ep.noSource {
+			// A stream over a carrier pipe: its pipe holds the source's
+			// pending place while it is not authorized, and once it is the
+			// stream is authorized traffic, bounded by cedar's own limit.
+			continue
+		}
 		add(countKey{kind: kind, scope: scopeClass, class: c.name}, capFor(&c.lim, kind, scopeClass))
 	}
 	if anyCounted && kind != kindPending {
@@ -833,6 +848,7 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 		case now := <-t.C:
 			l.sweep(now)
 			l.rep.sweep(now)
+			l.noteOverReleases()
 			l.refusals.flush()
 		}
 	}

@@ -44,7 +44,7 @@ type serverOpts struct {
 	screen   func(string) error
 	rejected func(string, wscarrier.Rejection)
 	// tight is ServerConfig.Tight.
-	tight func() bool
+	tight func(remote string) bool
 	// unauthSched is the listener's schedule for pipes not yet authorized.
 	unauthSched *wscarrier.Schedule
 }

@@ -1033,10 +1033,12 @@ reconnecting after a broker restart spreads out.
 The bytes the outside broker holds for a tunnel before its broker is
 authorized -- HTTPS buffers and request bodies, and data on its streams not
 yet read -- count against `CCB_LIMIT_MAX_PENDING_BYTES` for the address it
-came from (32 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (192
+came from (64 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (192
 MiB) and `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` for the broker (256 MiB). A
-glidein's broker holds about a KiB while it registers. Near these caps new
-tunnels are refused with `503` and `Retry-After`; see
+glidein's broker holds about a KiB while it registers, plus its largest
+handshake message, twice over HTTPS. Near these caps new tunnels from the
+addresses holding the most are refused with `503` and `Retry-After`, and an
+address holding nothing is still admitted; see
 [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization).
 
 In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
@@ -1047,8 +1049,9 @@ the CEDAR handshake authenticated it. `CLAIMTOBE` counts as authenticated, as
 it does everywhere in HTCondor. A broker that does not authenticate never gets
 them, and is dropped at the end of `CCB_CARRIER_PIPE_PROBATION`. While the
 outside broker holds half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` or more for
-connections not yet authorized, a new HTTPS connection starts at 64 KiB each
-way and 64 KiB requests instead. Connections
+connections not yet authorized, a new HTTPS connection from an address
+holding more than its fair share of that starts at 64 KiB each way and 64 KiB
+requests instead. Connections
 not yet authorized have a limit of their own, half `CCB_CARRIER_MAX_SESSIONS`
 (at least 256); past it a new connection is refused with `Retry-After` and the
 glidein's broker tries again shortly. With `CCB_CARRIER_PIPE_PROBATION = 0`, a
@@ -1091,7 +1094,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_PIPE_FIRST_BYTES` | without a token, seconds a tunnel may stay open before the broker receives the start of a command over it (15; `0` disables) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` | streams a tunnel may hold open before its broker is authorized (4; `0` = no cap) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | concurrent tunnels not yet authorized from one source, an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6` (0 = off; leave off behind a proxy) |
-| `CCB_LIMIT_MAX_PENDING_BYTES` / `_CLASS` / `_TOTAL` | bytes held for tunnels not yet authorized, per source, per class and broker-wide (32M / 192M / 256M); see [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization) |
+| `CCB_LIMIT_MAX_PENDING_BYTES` / `_CLASS` / `_TOTAL` | bytes held for tunnels not yet authorized, per source, per class and broker-wide (64M / 192M / 256M); see [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |
 | `CCB_CARRIER_RETRY_INITIAL` / `CCB_CARRIER_RETRY_MAX` | seconds before, and the ceiling on, retrying a `cmd:` carrier (1 / 60) |

@@ -236,17 +236,21 @@ const DefaultMaxTrackedSources = 100000
 // quarters of them, which leaves room for classes an administrator
 // configures for sources it trusts.
 //
-// An inside broker's carrier pipe holds about a KiB of the broker's own
-// buffers while it registers (TestInsideBrokerPipeHoldsLittleBeforeAuthorization);
-// CEDAR's handshake messages, a few KiB to a few tens of KiB, add to that
-// once cedar's buffers are counted too (see pending_bytes.go). A source may
-// hold 32 MiB: 256 pending pipes (MaxPending) of 128 KiB each, so every inside
-// broker behind one site proxy reconnecting at once stays under it. The
+// A carrier pipe from an inside broker holds about a KiB while it registers
+// with CLAIMTOBE (TestInsideBrokerPipeHoldsLittleBeforeAuthorization), plus,
+// for a larger handshake message, the message once over WebSocket (in
+// yamux's buffer) and twice over HTTPS (the request body while it is read,
+// and the session's receive buffer), and once more in cedar's frame buffers.
+// A source may hold 64 MiB: 256 pending pipes (MaxPending) each holding a
+// 64 KiB handshake message three times is 48 MiB, so every inside broker
+// behind one site proxy reconnecting at once stays under it. The
 // broker-wide budget of 256 MiB is 4096 pending connections of 64 KiB; the
-// default class may hold three quarters of it.
+// default class may hold three quarters of it. Near the class's or the
+// broker's cap, fair share (pending_bytes.go) keeps a few sources at their
+// own caps from crowding out the rest.
 const (
 	DefaultMaxPendingClass            = 3072
-	DefaultMaxPendingBytes      int64 = 32 << 20
+	DefaultMaxPendingBytes      int64 = 64 << 20
 	DefaultMaxPendingBytesClass int64 = 192 << 20
 	DefaultMaxPendingBytesTotal int64 = 256 << 20
 )

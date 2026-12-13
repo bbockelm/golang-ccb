@@ -706,7 +706,7 @@ func TestBrokerSaturationSuppressesCutOffHandshakes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lm, _, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
 		busy := true
-		lm.rep.setSaturated(func() bool { return busy })
+		lm.rep.setSaturated(func(endpoint) bool { return busy })
 		p := penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}
 		for range 100 {
 			lm.rep.score(ep("203.0.113.1"), p)
@@ -1067,7 +1067,7 @@ func TestBanDurationSaturates(t *testing.T) {
 func TestUnknownReverseConnectIsSaturable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lm, _, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
-		lm.rep.setSaturated(func() bool { return true })
+		lm.rep.setSaturated(func(endpoint) bool { return true })
 		for range 100 {
 			lm.rep.score(ep("203.0.113.1"), unknownReversePenalty)
 		}

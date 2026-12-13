@@ -66,44 +66,54 @@ func upgrade(t *testing.T, url string) (int, string) {
 	return resp.StatusCode, resp.Header.Get("Retry-After")
 }
 
-// Near its broker-wide budget the broker refuses new carrier pipes with 503
-// and a Retry-After, scoring nothing, and treats itself as saturated from
-// half of it; with the bytes returned it admits them again.
+// Near its broker-wide budget the broker refuses new carrier pipes, with 503
+// and a Retry-After and scoring nothing, from a source holding more than its
+// fair share, and admits a source holding nothing; from half of the budget,
+// a source holding its fair share or less is excused handshakes cut off
+// part-way. With the bytes returned it admits again.
 func TestCarrierRefusedNearPendingBytesBudget(t *testing.T) {
 	l := lockoutLimits(BanEnforce)
-	l.Total.MaxPendingBytes = 64 << 10
+	l.Total.MaxPendingBytes = 8 << 20
 	srv, wsURL := startAdmissionBroker(t, l, nil)
 	lm := srv.limits
-	saturated := func() bool {
+	excused := func(ip string) bool {
 		lm.rep.mu.Lock()
 		f := lm.rep.saturated
 		lm.rep.mu.Unlock()
-		return f()
+		return f(ep(ip))
 	}
-	if saturated() {
-		t.Fatal("saturated with nothing held")
-	}
-	held := lm.newByteAccount(ep("198.51.100.1"), "")
-	if err := held.Reserve(32 << 10); err != nil {
+	held := lm.newByteAccount(ep("127.0.0.1"), "")
+	if err := held.Reserve(4 << 20); err != nil {
 		t.Fatal(err)
 	}
-	if !saturated() {
-		t.Fatal("not saturated with half the budget held")
+	if !excused("127.0.0.1") {
+		t.Fatal("a source holding its fair share of a half-full budget is not excused")
+	}
+	if excused("198.51.100.9") {
+		t.Fatal("a source holding nothing is excused")
 	}
 	if code, _ := upgrade(t, wsURL); code == http.StatusServiceUnavailable {
 		t.Fatal("refused at half the budget")
 	}
-	if err := held.Reserve(24 << 10); err != nil { // 56 KiB: seven eighths
+	if err := held.Reserve(3 << 20); err != nil { // 7 MiB: seven eighths
 		t.Fatal(err)
 	}
+	if excused("127.0.0.1") {
+		t.Fatal("a source over its fair share is excused")
+	}
 	if code, ra := upgrade(t, wsURL); code != http.StatusServiceUnavailable || ra == "" {
-		t.Fatalf("near the budget an upgrade got %d Retry-After %q, want 503 with one", code, ra)
+		t.Fatalf("near the budget an upgrade from a source over its share got %d Retry-After %q, want 503 with one", code, ra)
 	}
 	if lv := repLevel(lm, "127.0.0.1", trackProbe); lv != 0 {
 		t.Fatalf("the refusal scored %v", lv)
 	}
 	if _, err := lm.admitConn(connFrom("127.0.0.1")); err == nil {
-		t.Fatal("a TCP connection was admitted near the budget")
+		t.Fatal("a TCP connection from a source over its share was admitted near the budget")
+	}
+	if r, err := lm.admitConn(connFrom("198.51.100.9")); err != nil {
+		t.Fatalf("a TCP connection from a source holding nothing was refused: %v", err)
+	} else {
+		r()
 	}
 	held.close()
 	if code, _ := upgrade(t, wsURL); code == http.StatusServiceUnavailable {

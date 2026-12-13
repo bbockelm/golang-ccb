@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 // Budget counts bytes held for a pipe whose peer is not yet authorized. Its
@@ -59,9 +60,15 @@ type meter struct {
 	payload uint32         // payload bytes of the current data frame still to come
 	target  *meteredStream // the stream they count against; nil for none
 
+	// stopped is set once the pipe is authorized, or the budget refused:
+	// from then on nothing is counted. Read and consumed check it first,
+	// so an authorized pipe's reads take no lock.
+	stopped atomic.Bool
+
 	mu      sync.Mutex
-	stopped bool
 	streams map[uint32]*meteredStream
+	// outstanding is what the meter has reserved and not released.
+	outstanding int64
 }
 
 type meteredStream struct {
@@ -75,31 +82,53 @@ func newMeter(pipe net.Conn, b Budget) *meter {
 }
 
 // Read reads from the pipe and reserves what it read for the streams it is
-// for. A refused reservation fails the read, which ends the yamux session.
+// for, then releases what streams reset or closed at both ends held -- this
+// read's bytes among them, when a stream's last data and its close arrive
+// together. A refused reservation fails the read, which ends the yamux
+// session, and returns everything the meter reserved.
 func (m *meter) Read(p []byte) (int, error) {
 	n, err := m.Conn.Read(p)
-	if n == 0 {
+	if n == 0 || m.stopped.Load() {
 		return n, err
 	}
 	m.mu.Lock()
-	if m.stopped {
+	if m.stopped.Load() {
 		m.mu.Unlock()
 		return n, err
 	}
 	charge, release, perr := m.parse(p[:n])
 	m.mu.Unlock()
-	if release > 0 {
-		m.budget.Release(int(release))
-	}
 	if perr != nil {
+		m.abandon()
 		return 0, perr
 	}
 	if charge > 0 {
 		if rerr := m.budget.Reserve(int(charge)); rerr != nil {
+			m.abandon()
 			return 0, rerr
 		}
 	}
+	m.mu.Lock()
+	m.outstanding += charge - release
+	m.mu.Unlock()
+	if release > 0 {
+		m.budget.Release(int(release))
+	}
 	return n, err
+}
+
+// abandon stops the counting and returns everything the meter reserved: the
+// pipe is about to close.
+func (m *meter) abandon() {
+	m.mu.Lock()
+	out := m.outstanding
+	m.outstanding = 0
+	m.stopped.Store(true)
+	m.streams = nil
+	m.mu.Unlock()
+	if out > 0 {
+		m.budget.Release(int(out))
+	}
 }
 
 // parse follows the framing through b, returning the payload bytes to
@@ -129,7 +158,8 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 		id := binary.BigEndian.Uint32(m.hdr[4:8])
 		length := binary.BigEndian.Uint32(m.hdr[8:12])
 		s := m.streams[id]
-		if s == nil && flags&yamuxFlagSYN != 0 {
+		// Stream 0 is the session's own: a ping carries SYN on it.
+		if s == nil && flags&yamuxFlagSYN != 0 && id != 0 {
 			if len(m.streams) >= maxMeteredStreams {
 				return charge, release, errTooManyStreams
 			}
@@ -175,24 +205,33 @@ func (m *meter) consumed(id uint32, n int) {
 	if n <= 0 {
 		return
 	}
+	if m.stopped.Load() {
+		return
+	}
 	m.mu.Lock()
 	s := m.streams[id]
-	if m.stopped || s == nil {
+	if m.stopped.Load() || s == nil {
 		m.mu.Unlock()
 		return
 	}
 	k := min(int64(n), s.held)
 	s.held -= k
+	m.outstanding -= k
 	m.mu.Unlock()
-	m.budget.Release(int(k))
+	if k > 0 {
+		m.budget.Release(int(k))
+	}
 }
 
 // closedLocally notes that the broker closed stream id. Once its peer has
 // closed it too, yamux drops what it still holds.
 func (m *meter) closedLocally(id uint32) {
+	if m.stopped.Load() {
+		return
+	}
 	m.mu.Lock()
 	s := m.streams[id]
-	if m.stopped || s == nil {
+	if m.stopped.Load() || s == nil {
 		m.mu.Unlock()
 		return
 	}
@@ -200,9 +239,12 @@ func (m *meter) closedLocally(id uint32) {
 	var release int64
 	if s.peerClosed {
 		release = m.forget(id, s)
+		m.outstanding -= release
 	}
 	m.mu.Unlock()
-	m.budget.Release(int(release))
+	if release > 0 {
+		m.budget.Release(int(release))
+	}
 }
 
 // stop ends the counting: the pipe is authorized. What was reserved is the
@@ -210,7 +252,7 @@ func (m *meter) closedLocally(id uint32) {
 func (m *meter) stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stopped = true
+	m.stopped.Store(true)
 	m.streams = nil
 }
 

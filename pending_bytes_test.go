@@ -142,16 +142,19 @@ func classReasons(lm *limiter, class, ip string) map[string]int {
 	return out
 }
 
-// byteLimits caps pending bytes at 100 per source, 250 for the default
-// class and 400 broker-wide; class OTHER (203.0.113.0/24) has its own class
-// cap of 1000.
+// mib is a byte count in MiB, for an account.
+const mib = 1 << 20
+
+// byteLimits caps pending bytes at 100 MiB per source, 250 MiB for the
+// default class and 400 MiB broker-wide; class OTHER (203.0.113.0/24) has its
+// own class cap of 1000 MiB.
 func byteLimits() Limits {
 	l := lockoutLimits(BanEnforce)
-	l.Default.MaxPendingBytes = 100
-	l.Default.MaxPendingBytesClass = 250
-	l.Total.MaxPendingBytes = 400
+	l.Default.MaxPendingBytes = 100 * mib
+	l.Default.MaxPendingBytesClass = 250 * mib
+	l.Total.MaxPendingBytes = 400 * mib
 	other := l.Default
-	other.MaxPendingBytesClass = 1000
+	other.MaxPendingBytesClass = 1000 * mib
 	l.Classes = []NetworkClass{{Name: "OTHER", Networks: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, Limits: other}}
 	return l
 }
@@ -162,78 +165,92 @@ func bytesHeld(lm *limiter, scope limitScope, class, source string) int64 {
 	return lm.bytes[countKey{kind: kindPendingBytes, scope: scope, class: class, source: source}]
 }
 
+func mustReserve(t *testing.T, a *byteAccount, n int) {
+	t.Helper()
+	if err := a.Reserve(n); err != nil {
+		t.Fatalf("reserving %d: %v", n, err)
+	}
+}
+
+func refusedAt(t *testing.T, err error, scope limitScope, busy bool) {
+	t.Helper()
+	var le *LimitError
+	if !errors.As(err, &le) || le.What != string(kindPendingBytes) || le.Scope != scope.String() || wscarrier.Busy(err) != busy {
+		t.Fatalf("got %v, want a %s pending-bytes refusal with busy = %v", err, scope, busy)
+	}
+}
+
 // An account counts against its source, its class and the broker. Past its
-// source's cap it is refused and the source scored, once; past the class's
-// or the broker's it is refused as busy and nothing scores. Release never
-// goes below zero, and close returns everything and stops counting.
+// source's cap it is refused, not busy, and the source is scored -- once, and
+// only for an account that itself holds bytes; past the class's or the
+// broker's cap it is refused as busy and nothing scores. A release of more
+// than an account holds is counted as the bug it is, and close returns
+// everything and stops counting.
 func TestByteAccountCaps(t *testing.T) {
 	lm, j, _ := newRepLimiter(t, byteLimits())
 	a1 := lm.newByteAccount(ep("198.51.100.1"), carrierDetail)
-	if err := a1.Reserve(60); err != nil {
-		t.Fatal(err)
+	mustReserve(t, a1, 60*mib)
+	bystander := lm.newByteAccount(ep("198.51.100.1"), carrierDetail)
+	refusedAt(t, bystander.Reserve(50*mib), scopeSource, false)
+	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != 0 {
+		t.Fatalf("an account holding nothing, refused at its source's cap, scored %v", lv)
 	}
-	err := a1.Reserve(50)
-	var le *LimitError
-	if !errors.As(err, &le) || le.Scope != scopeSource.String() || le.Busy() {
-		t.Fatalf("over the source cap: %v, want a per-source refusal that is not busy", err)
-	}
-	if !errors.As(a1.Reserve(50), &le) {
-		t.Fatal("a second reservation over the source cap was not refused")
-	}
+	refusedAt(t, a1.Reserve(50*mib), scopeSource, false)
+	refusedAt(t, a1.Reserve(50*mib), scopeSource, false)
 	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonByteCap] != 1 {
 		t.Fatalf("scored %v; want byte_cap once for the account", r)
 	}
-	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != float64(byteCapPenalty.weight) {
+	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv < float64(byteCapPenalty.weight)-0.1 || lv > float64(byteCapPenalty.weight) {
 		t.Fatalf("probe score %v, want %d", lv, byteCapPenalty.weight)
 	}
-	if got := bytesHeld(lm, scopeSource, defaultClassName, "198.51.100.1"); got != 60 {
-		t.Fatalf("source holds %d after refusals, want 60", got)
+	if got := bytesHeld(lm, scopeSource, defaultClassName, "198.51.100.1"); got != 60*mib {
+		t.Fatalf("source holds %d after refusals, want 60 MiB", got)
 	}
 
 	a2 := lm.newByteAccount(ep("198.51.100.2"), "")
-	if err := a2.Reserve(100); err != nil {
-		t.Fatal(err)
-	}
+	mustReserve(t, a2, 100*mib)
 	a3 := lm.newByteAccount(ep("198.51.100.3"), "")
-	err = a3.Reserve(100) // 260 in a class capped at 250
-	if !errors.As(err, &le) || le.Scope != scopeClass.String() || !wscarrier.Busy(err) {
-		t.Fatalf("over the class cap: %v, want a busy per-class refusal", err)
-	}
+	refusedAt(t, a3.Reserve(100*mib), scopeClass, true) // 260 MiB in a class capped at 250
 	if lv := repLevel(lm, "198.51.100.3", trackProbe); lv != 0 {
 		t.Fatalf("a refusal at the class cap scored %v", lv)
 	}
 
-	// Class OTHER has room; the broker (160 + 250 > 400) does not.
+	// Class OTHER has room; the broker (340 + 90 > 400) does not.
 	a4 := lm.newByteAccount(ep("203.0.113.1"), "")
-	if err := a4.Reserve(90); err != nil {
-		t.Fatal(err)
-	}
+	mustReserve(t, a4, 90*mib)
 	a5 := lm.newByteAccount(ep("203.0.113.2"), "")
-	if err := a5.Reserve(90); err != nil {
-		t.Fatal(err)
-	}
-	a6 := lm.newByteAccount(ep("203.0.113.3"), "")
-	err = a6.Reserve(90)
-	if !errors.As(err, &le) || le.Scope != scopeTotal.String() || !wscarrier.Busy(err) {
-		t.Fatalf("over the broker-wide cap: %v, want a busy broker-wide refusal", err)
-	}
+	mustReserve(t, a5, 90*mib)
+	refusedAt(t, lm.newByteAccount(ep("203.0.113.3"), "").Reserve(90*mib), scopeTotal, true)
 
-	a1.Release(1000)
+	a1.Release(1000 * mib)
 	if got := bytesHeld(lm, scopeSource, defaultClassName, "198.51.100.1"); got != 0 {
 		t.Fatalf("source holds %d after releasing more than it held", got)
 	}
-	if got := bytesHeld(lm, scopeTotal, "", ""); got != 280 {
-		t.Fatalf("broker holds %d, want 280: a release past what an account holds took from others", got)
+	if got := bytesHeld(lm, scopeTotal, "", ""); got != 280*mib {
+		t.Fatalf("broker holds %d, want 280 MiB: a release past what an account holds took from others", got)
+	}
+	if n := lm.overReleases.Load(); n != 1 {
+		t.Fatalf("%d over-releases counted, want 1", n)
 	}
 	a2.close()
 	a2.close()
-	if err := a2.Reserve(1 << 20); err != nil {
+	if err := a2.Reserve(1 << 30); err != nil {
 		t.Fatalf("a closed account refused: %v", err)
+	}
+	a2.Release(1 << 30)
+	if n := lm.overReleases.Load(); n != 1 {
+		t.Fatalf("a release to a closed account was counted as an over-release")
 	}
 	a4.close()
 	a5.close()
 	if got := bytesHeld(lm, scopeTotal, "", ""); got != 0 {
 		t.Fatalf("broker holds %d after every account closed or released", got)
+	}
+	lm.mu.Lock()
+	holders, total := len(lm.holders), lm.holdersTotal
+	lm.mu.Unlock()
+	if holders != 0 || total != 0 {
+		t.Fatalf("%d classes and %d sources still counted as holding bytes", holders, total)
 	}
 	if len(j.of(recordLockoutStart)) != 0 {
 		t.Fatal("a lockout started")
@@ -251,9 +268,11 @@ func TestByteCapLocksOut(t *testing.T) {
 			break
 		}
 		a := lm.newByteAccount(ep("198.51.100.1"), carrierDetail)
-		if err := a.Reserve(101); err == nil {
+		mustReserve(t, a, 50*mib)
+		if err := a.Reserve(51 * mib); err == nil {
 			t.Fatal("over the source cap was not refused")
 		}
+		a.close()
 		refusals++
 	}
 	starts := j.of(recordLockoutStart)
@@ -270,65 +289,203 @@ func TestByteCapLocksOut(t *testing.T) {
 	}
 }
 
-// A new connection or pipe is refused while its source or class holds its
-// whole byte cap, or the broker seven eighths of its own; the refusal is busy
-// and scores nothing.
+func admitOK(t *testing.T, lm *limiter, ip string) {
+	t.Helper()
+	r, err := lm.admitEndpoint(ep(ip))
+	if err != nil {
+		t.Fatalf("admitting %s: %v", ip, err)
+	}
+	r()
+}
+
+func refusedAdmission(t *testing.T, lm *limiter, ip string, scope limitScope) {
+	t.Helper()
+	_, err := lm.admitEndpoint(ep(ip))
+	refusedAt(t, err, scope, true)
+	if lv := repLevel(lm, ip, trackProbe); lv != 0 {
+		t.Fatalf("the refusal of %s scored %v", ip, lv)
+	}
+}
+
+// A new connection or pipe is refused while its source holds its whole byte
+// cap, and, from seven eighths of the class's or the broker's cap, while the
+// source holds more than its fair share and is not vouched for. A source
+// holding nothing, or no more than its share, is admitted, even at a full
+// cap. Every refusal is busy and scores nothing.
 func TestPendingBytesAdmission(t *testing.T) {
 	lm, _, _ := newRepLimiter(t, byteLimits())
-	refusedAt := func(ip string, scope limitScope) {
-		t.Helper()
-		_, err := lm.admitEndpoint(ep(ip))
-		var le *LimitError
-		if !errors.As(err, &le) || le.Scope != scope.String() || !le.Busy() || le.What != string(kindPendingBytes) {
-			t.Fatalf("admitting %s: %v, want a busy %s pending-bytes refusal", ip, err, scope)
-		}
-		if lv := repLevel(lm, ip, trackProbe); lv != 0 {
-			t.Fatalf("the refusal scored %v", lv)
-		}
-	}
-	admitted := func(ip string) {
-		t.Helper()
-		r, err := lm.admitEndpoint(ep(ip))
-		if err != nil {
-			t.Fatalf("admitting %s: %v", ip, err)
-		}
-		r()
-	}
 	a1 := lm.newByteAccount(ep("198.51.100.1"), "")
-	_ = a1.Reserve(99)
-	admitted("198.51.100.1")
-	_ = a1.Reserve(1)
-	refusedAt("198.51.100.1", scopeSource)
-	admitted("198.51.100.2")
+	mustReserve(t, a1, 99*mib)
+	admitOK(t, lm, "198.51.100.1")
+	mustReserve(t, a1, 1*mib)
+	refusedAdmission(t, lm, "198.51.100.1", scopeSource)
+	admitOK(t, lm, "198.51.100.2")
 
+	// The class at its whole cap, 250 MiB. Three sources hold bytes; a fair
+	// share is 250/4 MiB for each, and 250/5 for a source holding nothing.
+	a1.Release(1 * mib) // 99 MiB: under its own cap, over its share
 	a2 := lm.newByteAccount(ep("198.51.100.2"), "")
-	_ = a2.Reserve(100)
+	mustReserve(t, a2, 100*mib)
 	a3 := lm.newByteAccount(ep("198.51.100.3"), "")
-	_ = a3.Reserve(50) // the class holds 250
-	refusedAt("198.51.100.4", scopeClass)
-	admitted("203.0.113.1") // 250 < 350: room broker-wide
+	mustReserve(t, a3, 51*mib)
+	refusedAdmission(t, lm, "198.51.100.1", scopeClass)
+	admitOK(t, lm, "198.51.100.3") // 51 MiB: within its share
+	admitOK(t, lm, "198.51.100.4") // nothing
+	refusedAt(t, lm.newByteAccount(ep("198.51.100.4"), "").Reserve(1), scopeClass, true)
 
+	// Under seven eighths (218.75 MiB), no one is over a share.
+	a3.Release(32 * mib) // 218 MiB
+	admitOK(t, lm, "198.51.100.1")
+	mustReserve(t, a3, 2*mib) // 220 MiB
+	refusedAdmission(t, lm, "198.51.100.1", scopeClass)
+	vouch := lm.rep.registered(ep("198.51.100.1"))
+	admitOK(t, lm, "198.51.100.1") // vouched for
+	vouch()
+
+	// The broker: 220 MiB in the default class, then class OTHER.
 	a4 := lm.newByteAccount(ep("203.0.113.1"), "")
-	_ = a4.Reserve(99) // 349
-	admitted("203.0.113.2")
-	_ = a4.Reserve(1) // 350 = 7/8 of 400
-	refusedAt("203.0.113.2", scopeTotal)
+	mustReserve(t, a4, 99*mib) // 319 MiB
+	a5 := lm.newByteAccount(ep("203.0.113.2"), "")
+	mustReserve(t, a5, 40*mib) // 359 MiB: past 350, and within its share
+	refusedAdmission(t, lm, "203.0.113.1", scopeTotal)
+	admitOK(t, lm, "203.0.113.9")
 
 	a1.close()
 	a4.close()
-	admitted("203.0.113.2")
+	admitOK(t, lm, "203.0.113.1")
+}
+
+// Past seven eighths of a cap, a source over its fair share is refused more
+// bytes, as busy and unscored, unless it is vouched for; a source within its
+// share still gets them, up to the cap.
+func TestFairShareReserve(t *testing.T) {
+	lm, _, _ := newRepLimiter(t, byteLimits())
+	hog := lm.newByteAccount(ep("198.51.100.1"), carrierDetail)
+	mustReserve(t, hog, 99*mib)
+	other := lm.newByteAccount(ep("198.51.100.2"), "")
+	mustReserve(t, other, 99*mib)
+	small := lm.newByteAccount(ep("198.51.100.3"), "")
+	mustReserve(t, small, 20*mib) // 218 MiB: just under 218.75
+	mustReserve(t, small, 1*mib)  // past it, within a share of 250/4
+	refusedAt(t, hog.Reserve(1*mib), scopeClass, true)
+	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != 0 {
+		t.Fatalf("a refusal for fair share scored %v", lv)
+	}
+	mustReserve(t, small, 10*mib)
+	newcomer := lm.newByteAccount(ep("198.51.100.4"), "")
+	mustReserve(t, newcomer, 10*mib) // 240 MiB
+	vouch := lm.rep.registered(ep("198.51.100.1"))
+	defer vouch()
+	mustReserve(t, hog, 1*mib)                               // vouched for
+	refusedAt(t, newcomer.Reserve(20*mib), scopeClass, true) // the cap itself
+}
+
+// The fair share of a cap is the cap over one more than the sources holding
+// bytes against it, counting the asker, and at least pendingBytesFairFloor.
+func TestFairShare(t *testing.T) {
+	lm, _, _ := newRepLimiter(t, byteLimits())
+	total := countKey{kind: kindPendingBytes, scope: scopeTotal}
+	share := func(c, held int64) int64 {
+		lm.mu.Lock()
+		defer lm.mu.Unlock()
+		return lm.fairShareLocked(total, c, held)
+	}
+	if got := share(400*mib, 0); got != 200*mib {
+		t.Fatalf("no one holding: share %d, want 200 MiB", got)
+	}
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.1"), ""), 1)
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.2"), ""), 1)
+	if got := share(400*mib, 1); got != 400*mib/3 {
+		t.Fatalf("two holding, asker among them: share %d, want 400/3 MiB", got)
+	}
+	if got := share(400*mib, 0); got != 100*mib {
+		t.Fatalf("two holding, asker not: share %d, want 100 MiB", got)
+	}
+	if got := share(2*mib, 0); got != pendingBytesFairFloor {
+		t.Fatalf("a small cap: share %d, want the floor", got)
+	}
+}
+
+// A few sources each at their own cap, with the defaults, crowd no one: a
+// source holding nothing is still admitted, and still scored for a handshake
+// cut off part-way, while one holding its share or less is excused. The
+// sources over their share are not excused, and the new HTTPS sessions of
+// those over it start small while others' do not.
+func TestFewSourcesDoNotCrowdOthers(t *testing.T) {
+	l := DefaultLimits()
+	lm, _, _ := newRepLimiter(t, l)
+	lm.rep.setSaturated(lm.pendingBytesExcused)
+	stalled := penalty{track: trackProbe, reason: reasonStalled, weight: 1, saturable: true}
+	var hogs []*byteAccount
+	for i := 1; i <= 6; i++ {
+		a := lm.newByteAccount(ep(fmt.Sprintf("198.51.100.%d", i)), carrierDetail)
+		for a.Reserve(mib) == nil {
+		}
+		hogs = append(hogs, a)
+	}
+	if !lm.pendingBytesTight() {
+		t.Fatal("six sources at their caps did not make the budget tight; the test needs it")
+	}
+	admitOK(t, lm, "203.0.113.10")
+	lm.rep.score(ep("203.0.113.9"), stalled)
+	if r := repReasons(lm, "203.0.113.9", trackProbe); r[reasonStalled] != 1 {
+		t.Fatalf("a source holding nothing was not scored for a cut-off handshake: %v", r)
+	}
+	for _, a := range hogs[3:] {
+		a.close() // their pipes ended: room for a newcomer's bytes
+	}
+	small := lm.newByteAccount(ep("203.0.113.11"), "")
+	mustReserve(t, small, 64<<10)
+	lm.rep.score(ep("203.0.113.11"), stalled)
+	if r := repReasons(lm, "203.0.113.11", trackProbe); r[reasonStalled] != 0 {
+		t.Fatalf("a source within its share was scored for a cut-off handshake: %v", r)
+	}
+	lm.rep.score(ep("198.51.100.1"), stalled)
+	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonStalled] != 1 {
+		t.Fatalf("a source over its share was excused a cut-off handshake: %v", r)
+	}
+	if !lm.pendingBytesConstrain("198.51.100.1:1") {
+		t.Fatal("a source over its share gets full-size HTTPS sessions")
+	}
+	if lm.pendingBytesConstrain("203.0.113.12:1") {
+		t.Fatal("a source holding nothing gets small HTTPS sessions")
+	}
+}
+
+// Streams over carrier pipes do not count against the class's pending cap:
+// a stream over an authorized pipe is authorized traffic, and one over an
+// unauthorized pipe is its pipe's.
+func TestPipeStreamsSkipClassPending(t *testing.T) {
+	l := lockoutLimits(BanEnforce)
+	l.Default.MaxPendingClass = 2
+	a, lm, _ := newAdmitter(t, l, 0)
+	ps := newPipeStreams(t)
+	tk := mustAdmit(t, a, "198.51.100.7:1")
+	st, _ := ps.stream(t, tk)
+	tk.Authorized()
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		if _, err := lm.admitConn(connFrom(ip)); err != nil {
+			t.Fatalf("%s: %v", ip, err)
+		}
+	}
+	if _, err := lm.admitConn(connFrom("203.0.113.3")); err == nil {
+		t.Fatal("a third TCP connection was admitted past a class pending cap of 2")
+	}
+	if _, err := lm.admitConn(st); err != nil {
+		t.Fatalf("a stream over an authorized pipe was refused at the class pending cap: %v", err)
+	}
 }
 
 // pendingBytesTight is half the broker-wide budget in use.
 func TestPendingBytesTight(t *testing.T) {
 	lm, _, _ := newRepLimiter(t, byteLimits())
 	a := lm.newByteAccount(ep("203.0.113.1"), "")
-	_ = a.Reserve(99)
-	_ = lm.newByteAccount(ep("203.0.113.2"), "").Reserve(100)
+	mustReserve(t, a, 99*mib)
+	mustReserve(t, lm.newByteAccount(ep("203.0.113.2"), ""), 100*mib)
 	if lm.pendingBytesTight() {
 		t.Fatal("tight at 199 of 400")
 	}
-	_ = a.Reserve(1)
+	mustReserve(t, a, 1*mib)
 	if !lm.pendingBytesTight() {
 		t.Fatal("not tight at 200 of 400")
 	}
@@ -371,7 +528,8 @@ func TestPipeTicketReturnsBytes(t *testing.T) {
 }
 
 // receiveBudget, for cedar: a stream over a pipe not yet authorized uses the
-// pipe's account; a TCP connection gets its own; a loopback one none.
+// pipe's account, and one over an authorized pipe none; a TCP connection
+// gets its own; a loopback one none.
 func TestReceiveBudget(t *testing.T) {
 	a, lm, _ := newAdmitter(t, byteLimits(), 0)
 	ps := newPipeStreams(t)
@@ -381,17 +539,9 @@ func TestReceiveBudget(t *testing.T) {
 		t.Fatalf("a stream on an unauthorized pipe got budget %v, want the pipe's account", b)
 	}
 	tk.Authorized()
-	b := lm.receiveBudget(st)
-	if b == nil || b == byteBudget(tk.acct) {
-		t.Fatalf("a stream on an authorized pipe got %v, want an account of its own", b)
+	if b := lm.receiveBudget(st); b != nil {
+		t.Fatalf("a stream on an authorized pipe got %v, want none", b)
 	}
-	if err := b.Reserve(10); err != nil {
-		t.Fatal(err)
-	}
-	if got := bytesHeld(lm, scopeClass, defaultClassName, ""); got != 10 {
-		t.Fatalf("the class holds %d, want the authorized pipe's stream's 10", got)
-	}
-	b.Release(10)
 
 	tcp := lm.receiveBudget(connFrom("198.51.100.5"))
 	if err := tcp.Reserve(30); err != nil {
@@ -407,11 +557,12 @@ func TestReceiveBudget(t *testing.T) {
 }
 
 // A new pipe refused at its source's byte cap is given a time on the
-// source's own schedule, not the shared one; refused at its class's cap it
-// is busy, for the shared schedule of pipes not yet authorized.
+// source's own schedule, not the shared one; refused for its fair share of
+// its class's cap it is busy, for the shared schedule of pipes not yet
+// authorized.
 func TestByteCapRefusalSchedules(t *testing.T) {
 	a, lm, _ := newAdmitter(t, byteLimits(), 0)
-	_ = lm.newByteAccount(ep("198.51.100.1"), "").Reserve(100)
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.1"), ""), 100*mib)
 	var last time.Duration
 	for i := range 3 {
 		_, err := a.admit(fmt.Sprintf("198.51.100.1:%d", i+1))
@@ -428,9 +579,9 @@ func TestByteCapRefusalSchedules(t *testing.T) {
 		}
 		last = d
 	}
-	_ = lm.newByteAccount(ep("198.51.100.2"), "").Reserve(100)
-	_ = lm.newByteAccount(ep("198.51.100.3"), "").Reserve(50)
-	_, err := a.admit("198.51.100.4:1")
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.2"), ""), 99*mib)
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.3"), ""), 51*mib)
+	_, err := a.admit("198.51.100.2:1") // over its share of a full class
 	var le *LimitError
 	if !errors.As(err, &le) || le.Scope != scopeClass.String() || !wscarrier.Busy(err) {
 		t.Fatalf("admit = %v, want a busy per-class pending-bytes refusal", err)

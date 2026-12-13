@@ -137,10 +137,12 @@ type reputation struct {
 	refusals *refusalLog
 	stats    *brokerStats // lockouts started and connections refused
 
-	mu          sync.Mutex
-	pol         *policy
-	journal     audit.AppRecorder
-	saturated   func() bool // the broker's own pending connections are high
+	mu      sync.Mutex
+	pol     *policy
+	journal audit.AppRecorder
+	// saturated reports the broker crowded for ep: a handshake from it cut
+	// off part-way is likelier the broker's doing.
+	saturated   func(ep endpoint) bool
 	sources     map[srcKey]*srcState
 	bans        map[banKey]*ban
 	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
@@ -173,9 +175,8 @@ func (r *reputation) setJournal(j audit.AppRecorder) {
 	r.mu.Unlock()
 }
 
-// setSaturated sets how the broker reports its own pending connections as
-// high.
-func (r *reputation) setSaturated(f func() bool) {
+// setSaturated sets how the broker reports itself crowded for a source.
+func (r *reputation) setSaturated(f func(ep endpoint) bool) {
 	r.mu.Lock()
 	r.saturated = f
 	r.mu.Unlock()
@@ -351,7 +352,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	if weight <= 0 {
 		return nil
 	}
-	if p.saturable && r.saturated != nil && r.saturated() {
+	if p.saturable && r.saturated != nil && r.saturated(ep) {
 		return nil
 	}
 	// Carriers and address-less peers count toward their class's total, for
@@ -584,6 +585,18 @@ func (r *reputation) pendingCapHit(ep endpoint) {
 		return
 	}
 	r.pendingHits[key] = time.Now()
+}
+
+// vouchedFor reports whether ep's source is vouched for now.
+func (r *reputation) vouchedFor(ep endpoint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return false
+	}
+	st := r.sources[key]
+	return st != nil && r.vouchedLocked(st, time.Now())
 }
 
 // classPendingCapHit notes that class hit its class-wide pending cap: for

@@ -33,17 +33,17 @@ type ServerConfig struct {
 	MaxBody int64
 	// Window is this side's receive window (default DefaultWindow).
 	Window int
-	// Tight, if set, reports that memory for peers not yet authorized is
-	// short. A session without a token offered while it is starts with
+	// Tight, if set, reports whether a session without a token offered now
+	// to the peer at remote (a request's RemoteAddr) starts small: with
 	// ConstrainedWindow and ConstrainedMaxBody (or the configured window and
 	// body limit, if smaller), raised as usual once its peer is authorized.
-	Tight func() bool
+	Tight func(remote string) bool
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
 }
 
-// The window and request-body limit of a session offered while
-// ServerConfig.Tight reports memory short. A cedar handshake is a few KiB to a
+// The window and request-body limit of a session ServerConfig.Tight says
+// starts small. A cedar handshake is a few KiB to a
 // few tens of KiB in each direction, so it proceeds in a round trip or two.
 const (
 	ConstrainedWindow  = 64 << 10
@@ -271,8 +271,8 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) (
 
 // constrain reports whether a session offered now starts with the
 // constrained window and body limit.
-func (s *Server) constrain() bool {
-	return s.cfg.Admission.Verify == nil && s.cfg.Tight != nil && s.cfg.Tight()
+func (s *Server) constrain(remote string) bool {
+	return s.cfg.Admission.Verify == nil && s.cfg.Tight != nil && s.cfg.Tight(remote)
 }
 
 // startLimits are the window and request-body limit a session starts with.
@@ -337,7 +337,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
-	constrained := s.constrain()
+	constrained := s.constrain(r.RemoteAddr)
 	constrainedID(&id, constrained)
 	window, maxBody := s.startLimits(constrained)
 	answer := synParams{version: protocolVersion, window: window, maxBody: uint32(maxBody), session: id, key: s.sessionKey(id[:])}

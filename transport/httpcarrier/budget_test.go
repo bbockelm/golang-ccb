@@ -15,6 +15,7 @@ import (
 // budgetTicket is a Ticket that is also a wscarrier.Budget, counting what
 // its session holds until it is authorized or done.
 type budgetTicket struct {
+	t     *testing.T // fails the test on a release of bytes not held
 	limit int64
 	busy  bool // whether a refusal is Busy
 
@@ -47,8 +48,13 @@ func (b *budgetTicket) Reserve(n int) error {
 func (b *budgetTicket) Release(n int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.closed {
-		b.held -= min(int64(n), b.held)
+	if b.closed {
+		return
+	}
+	b.held -= int64(n)
+	if b.held < 0 {
+		b.t.Errorf("released %d bytes more than were reserved", -b.held)
+		b.held = 0
 	}
 }
 
@@ -83,7 +89,7 @@ func budgetOpts(b *budgetTicket, rejected *[]wscarrier.Rejection, mu *sync.Mutex
 // counts against its ticket, and stops counting when it is read or
 // acknowledged.
 func TestUnauthorizedSessionHoldsCount(t *testing.T) {
-	b := &budgetTicket{}
+	b := &budgetTicket{t: t}
 	var mu sync.Mutex
 	var rej []wscarrier.Rejection
 	ts := startServer(t, budgetOpts(b, &rej, &mu))
@@ -151,7 +157,7 @@ func post(t *testing.T, hc *http.Client, url, key string, body []byte) (reply, [
 // its own limit, is refused and reported as too large; from an authorized
 // session it is refused and not reported.
 func TestOversizedBodyRejected(t *testing.T) {
-	b := &budgetTicket{}
+	b := &budgetTicket{t: t}
 	var mu sync.Mutex
 	var rej []wscarrier.Rejection
 	ts := startServer(t, budgetOpts(b, &rej, &mu))
@@ -187,7 +193,7 @@ func TestBudgetRefusal(t *testing.T) {
 	for _, busy := range []bool{true, false} {
 		name := map[bool]string{true: "busy", false: "source cap"}[busy]
 		t.Run(name, func(t *testing.T) {
-			b := &budgetTicket{limit: 1 << 10, busy: busy}
+			b := &budgetTicket{t: t, limit: 1 << 10, busy: busy}
 			var mu sync.Mutex
 			var rej []wscarrier.Rejection
 			o := budgetOpts(b, &rej, &mu)
@@ -234,7 +240,7 @@ func TestBudgetRefusal(t *testing.T) {
 func TestConstrainedSession(t *testing.T) {
 	var mu sync.Mutex
 	tight := true
-	isTight := func() bool { mu.Lock(); defer mu.Unlock(); return tight }
+	isTight := func(string) bool { mu.Lock(); defer mu.Unlock(); return tight }
 	ts := startServer(t, serverOpts{tight: isTight})
 	syn, _, _ := rawSession(t, ts)
 	if syn.window != ConstrainedWindow || syn.maxBody != ConstrainedMaxBody {
@@ -265,7 +271,7 @@ func TestConstrainedSession(t *testing.T) {
 		t.Fatalf("offered window %d body %d (marked %v) when not tight", syn.window, syn.maxBody, syn.session[15]&constrainedBit != 0)
 	}
 
-	tokens := startServer(t, serverOpts{tight: func() bool { return true },
+	tokens := startServer(t, serverOpts{tight: func(string) bool { return true },
 		verify: func(context.Context, string) (string, error) { return "node", nil }})
 	cfg := resolveDial(DialConfig{URL: tokens.url, Token: "good", Proxy: wscarrier.NoProxy})
 	hc, _ := httpClient(cfg)
@@ -281,7 +287,7 @@ func TestConstrainedSession(t *testing.T) {
 // The constrained mark is covered by the session's key: an ID with it
 // flipped is an unknown session.
 func TestConstrainedMarkIsKeyed(t *testing.T) {
-	ts := startServer(t, serverOpts{tight: func() bool { return true }})
+	ts := startServer(t, serverOpts{tight: func(string) bool { return true }})
 	syn, hc, _ := rawSession(t, ts)
 	flipped := syn.session
 	flipped[15] ^= constrainedBit

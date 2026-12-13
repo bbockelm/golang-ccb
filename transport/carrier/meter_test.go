@@ -129,6 +129,9 @@ func TestMeterRefusalClosesPipe(t *testing.T) {
 	if _, _, refused := fb.state(); refused == 0 {
 		t.Fatal("the pipe closed without its budget refusing anything")
 	}
+	if h, _, _ := fb.state(); h != 0 {
+		t.Fatalf("%d bytes still reserved after the refusal ended the pipe", h)
+	}
 }
 
 // Authorizing the pipe ends the counting: what arrives after is not
@@ -212,7 +215,8 @@ func TestMeterParsesFraming(t *testing.T) {
 	var wire bytes.Buffer
 	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 256<<10, nil))
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 1000, make([]byte, 1000)))
-	wire.Write(yamuxFrame(typePing, 0, 0, 7, nil)) // a ping's length is its value
+	wire.Write(yamuxFrame(typePing, 0, 0, 7, nil))            // a ping's length is its value
+	wire.Write(yamuxFrame(typePing, yamuxFlagSYN, 0, 8, nil)) // a ping request opens nothing
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 9, 500, make([]byte, 500)))
 	wire.Write(yamuxFrame(yamuxTypeData, yamuxFlagSYN, 3, 300, make([]byte, 300)))
 	for _, chunk := range []int{1, 5, 13, 4096} {
@@ -220,6 +224,9 @@ func TestMeterParsesFraming(t *testing.T) {
 		m := newMeter(&chunkConn{r: bytes.NewReader(wire.Bytes()), chunk: chunk}, fb)
 		if _, err := io.Copy(io.Discard, m); err != nil {
 			t.Fatalf("chunk %d: %v", chunk, err)
+		}
+		if _, ok := m.streams[0]; ok {
+			t.Fatalf("chunk %d: a ping on stream 0 is tracked as a stream", chunk)
 		}
 		if h, _, _ := fb.state(); h != 1300 {
 			t.Fatalf("chunk %d: %d bytes held, want 1300 (streams 1 and 3, not 9)", chunk, h)
@@ -253,5 +260,52 @@ func TestMeterBoundsStreams(t *testing.T) {
 	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, &fakeBudget{t: t})
 	if _, err := io.Copy(io.Discard, m); !errors.Is(err, errTooManyStreams) {
 		t.Fatalf("reading %d stream openings: %v, want errTooManyStreams", maxMeteredStreams+1, err)
+	}
+}
+
+// A read that carries a stream's last data frame and its FIN, after the
+// broker closed the stream, reserves the frame before it releases it: the
+// budget never gives back more than it was given, and nothing stays counted.
+func TestMeterDataAndFINInOneRead(t *testing.T) {
+	const typeWindowUpdate = 1
+	fb := &fakeBudget{t: t}
+	var wire bytes.Buffer
+	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 0, nil))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 500, make([]byte, 500)))
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	m.closedLocally(1) // the broker closed the stream
+	wire.Reset()
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 1000, make([]byte, 1000)))
+	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagFIN, 1, 0, nil))
+	m.Conn = &chunkConn{r: &wire, chunk: 4096} // both frames in one read
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	if h, reserved, _ := fb.state(); h != 0 || reserved != 1500 || m.held() != 0 {
+		t.Fatalf("budget holds %d of %d reserved (meter tracks %d) after the stream closed at both ends, want 0 of 1500", h, reserved, m.held())
+	}
+}
+
+// A refused reservation returns everything the meter reserved, and the
+// meter counts nothing after.
+func TestMeterRefusalReturnsEverything(t *testing.T) {
+	fb := &fakeBudget{t: t, limit: 1000}
+	var wire bytes.Buffer
+	wire.Write(yamuxFrame(1, yamuxFlagSYN, 1, 0, nil))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 600, make([]byte, 600)))
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	m.Conn = &chunkConn{r: bytes.NewReader(yamuxFrame(yamuxTypeData, 0, 1, 600, make([]byte, 600))), chunk: 4096}
+	if _, err := io.Copy(io.Discard, m); !errors.Is(err, errBudget) {
+		t.Fatalf("reading past the budget: %v, want its refusal", err)
+	}
+	m.consumed(1, 600)
+	if h, _, refused := fb.state(); h != 0 || refused != 1 {
+		t.Fatalf("after the refusal the budget holds %d (refused %d), want 0 (1)", h, refused)
 	}
 }
