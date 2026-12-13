@@ -120,8 +120,11 @@ it closes. With `CCB_CARRIER_AUTH = token`, a pipe is authorized when its
 token is verified. Pending pipes share the per-source pending count with the
 source's TCP connections. With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes
 that are never authorized are expected, a pipe is checked against the
-pending cap as it opens but does not hold a place there. A locked-out
-source's HTTPS carrier SYN is refused too, before a session is offered.
+pending cap as it opens but does not hold a place there; nothing then bounds
+the pipes one source holds unauthorized except
+`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, which such a broker should set
+unless its tunnels all arrive through one proxy. A locked-out source's HTTPS
+carrier SYN is refused too, before a session is offered.
 
 Until a pipe is authorized it holds at most
 `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4) open at once. Each
@@ -131,9 +134,11 @@ whatever it sends before its peer closes it is read and discarded. The cap
 lifts when the pipe is authorized, and with `CCB_CARRIER_PIPE_PROBATION = 0`
 it applies only if set. A burst of streams past the cap -- outbound
 connections an inside broker queued while its pipe was down -- costs those
-connections a retry and nothing more. A pipe is closed if its peer sends
-more than 64 KiB on one refused stream (scored, below), or keeps more than
-256 refused streams open at once (not scored).
+connections a retry and never closes the pipe. While 4096 refused streams
+are still open the pipe takes no new ones until some close or it is
+authorized; meanwhile yamux holds up to 256 waiting and resets any past
+that. A pipe not yet authorized is closed if its peer sends more than 64 KiB
+on one refused stream (scored, below).
 
 While a pipe is not yet authorized, what its streams do is scored against the
 address it came from, exactly as for a TCP connection from that address (see

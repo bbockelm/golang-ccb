@@ -104,6 +104,7 @@ type firstBytesBroker struct {
 	pipes   chan net.Conn
 	silent  atomic.Int32
 	overrun atomic.Int32
+	refused atomic.Int32 // streams refused over the cap
 	last    atomic.Value // net.Conn: the last pipe Silent or Overrun was told of
 }
 
@@ -118,7 +119,10 @@ func newFirstBytesBroker(t *testing.T, pre, bare bool, opts ...MuxOption) *first
 			Silent:  func(p net.Conn) { b.silent.Add(1); b.last.Store(p) },
 			Overrun: func(p net.Conn) { b.overrun.Add(1); b.last.Store(p) },
 		}),
-		func(l *MuxListener) { l.afterFunc = b.timers.afterFunc },
+		func(l *MuxListener) {
+			l.afterFunc = b.timers.afterFunc
+			l.refused = func() { b.refused.Add(1) }
+		},
 	}
 	b.ml = NewMuxListener(trackedListener{Listener: inner, pre: pre, bare: bare, pipes: b.pipes}, append(base, opts...)...)
 	t.Cleanup(func() { _ = b.ml.Close() })

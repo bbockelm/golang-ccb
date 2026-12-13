@@ -101,7 +101,7 @@ func TestRefusedStreamOverrun(t *testing.T) {
 // refused streams take to be closed: on a real path every client reads its
 // refusal a round trip after the whole burst was sent.
 func TestBurstOfWellBehavedStreams(t *testing.T) {
-	const capN, burst = DefaultUnauthorizedStreams, 64
+	const capN, burst = DefaultUnauthorizedStreams, 600
 	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(capN))
 	d, pipe := b.dial(t)
 	b.timers.await(t)
@@ -140,8 +140,7 @@ func TestBurstOfWellBehavedStreams(t *testing.T) {
 	for range capN {
 		held = append(held, <-accepted)
 	}
-	state := held[0].(*pipeConn).state
-	waitFor(t, "the burst to be refused", func() bool { return state.refused.Load() == burst-capN })
+	waitFor(t, "the burst to be refused", func() bool { return int(b.refused.Load()) == burst-capN })
 	close(release)
 	waitFor(t, "the refused streams' peers to close them", func() bool { return eofs.Load() == burst-capN })
 	for _, c := range held {
@@ -154,27 +153,72 @@ func TestBurstOfWellBehavedStreams(t *testing.T) {
 	}
 }
 
-// A peer that keeps more refused streams open than yamux would hold in its
-// accept backlog has its pipe closed, unreported.
-func TestTooManyRefusedStreamsOpen(t *testing.T) {
-	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1))
+// While too many refused streams are still being drained, the pipe takes no
+// more streams -- they wait in yamux's backlog -- rather than refusing them,
+// and it is not closed. Once it is authorized it takes them all.
+func TestRefusedStreamsPauseRatherThanClose(t *testing.T) {
+	const maxDraining = 8
+	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1),
+		func(l *MuxListener) { l.maxDraining = maxDraining })
 	d, pipe := b.dial(t)
 	b.timers.await(t)
 	_, srv := b.stream(t, d)
-	state := srv.(*pipeConn).state
-	for range maxRefusedOpen + 1 {
-		st, err := d.Open(t.Context())
+	for range maxDraining {
+		st, err := d.Open(t.Context()) // refused, and held open
 		if err != nil {
-			break
+			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = st.Close() })
 	}
-	waitFor(t, "the pipe to close", pipe.(*trackedPipe).closed.Load)
-	if n := b.overrun.Load(); n != 0 {
-		t.Fatalf("Overrun ran %d times for streams left open", n)
+	waitFor(t, "the refused streams", func() bool { return b.refused.Load() == maxDraining })
+	const waiting = 20
+	for range waiting {
+		st, err := d.Open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
 	}
-	if r := state.refused.Load(); r < maxRefusedOpen {
-		t.Fatalf("closed after %d refusals, want more than %d", r, maxRefusedOpen)
+	AuthorizePipe(srv)
+	for i := range waiting {
+		c := b.acceptWithin(t, 10*time.Second)
+		if c == nil {
+			t.Fatalf("stream %d of those waiting was not handed on (%d refused)", i, b.refused.Load())
+		}
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	if n := b.refused.Load(); n != maxDraining {
+		t.Fatalf("%d streams refused, want only the first %d: the rest should have waited", n, maxDraining)
+	}
+	if pipe.(*trackedPipe).closed.Load() || b.overrun.Load() != 0 {
+		t.Fatal("refused streams held open closed the pipe")
+	}
+}
+
+// Data on a stream refused before the pipe was authorized does not close the
+// pipe once it is.
+func TestNoOverrunOnceAuthorized(t *testing.T) {
+	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1))
+	d, pipe := b.dial(t)
+	b.timers.await(t)
+	_, s := b.stream(t, d)
+	refused, ok := refusedStream(t, d)
+	if !ok {
+		t.Fatal("the second stream was not refused")
+	}
+	AuthorizePipe(s)
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_, _ = refused.Write(make([]byte, 16*overrunBytes))
+	}()
+	// The write completes only once the broker has read most of it: it is
+	// four times yamux's 256 KiB window.
+	<-written
+	_ = refused.Close()
+	b.stream(t, d) // the pipe still carries new streams
+	if pipe.(*trackedPipe).closed.Load() || b.overrun.Load() != 0 {
+		t.Fatal("data on a stream refused before authorization closed the authorized pipe")
 	}
 }
 
@@ -294,5 +338,23 @@ func TestAuthorizedPipeHandsOnInOrder(t *testing.T) {
 		if int(one[0]) != i%256 {
 			t.Fatalf("stream %d handed on as number %d: out of order", one[0], i)
 		}
+	}
+}
+
+// acceptWithin returns the next stream the listener hands on, or nil if none
+// comes within limit: a bound on a test that fails, not a wait it relies on.
+func (b *firstBytesBroker) acceptWithin(t *testing.T, limit time.Duration) net.Conn {
+	t.Helper()
+	ch := make(chan net.Conn, 1)
+	go func() {
+		if c, err := b.ml.Accept(); err == nil {
+			ch <- c
+		}
+	}()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(limit):
+		return nil
 	}
 }
