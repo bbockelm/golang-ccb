@@ -63,6 +63,20 @@ type ClassLimits struct {
 	// finished their security handshake. Without it one source can fill the
 	// broker's whole pending-connection allowance and lock everyone else out.
 	MaxPending int
+	// MaxPendingPipes caps the carrier pipes (WebSocket or HTTPS) one source
+	// may have open whose peers are not yet authorized. It is separate from
+	// MaxPending because one carrier pipe is one inside broker, and a site
+	// runs thousands of them behind one address, all reconnecting at once
+	// after a broker restart.
+	MaxPendingPipes int
+	// PipeChurn limits how often a source's carrier pipes may close before
+	// their peers are authorized. A pipe that is authorized costs nothing,
+	// however often it reconnects; one that closes first spends a token,
+	// and a source with none left is refused new pipes until it has one.
+	// It bounds the work and the state (an HTTPS carrier session keeps its
+	// ID for 30 s) that one source can make the broker spend on pipes that
+	// lead nowhere. Only the per-source scope exists.
+	PipeChurn Rate
 
 	// MaxRegistrations caps the daemons one source (and the whole class) may
 	// hold registered at once.
@@ -235,6 +249,20 @@ type Limits struct {
 // DefaultMaxTrackedSources is Limits.MaxTrackedSources's default.
 const DefaultMaxTrackedSources = 100000
 
+// DefaultMaxPendingPipes is ClassLimits.MaxPendingPipes's default: at 2 s to
+// authorize, a site of 10,000 inside brokers behind one address reconnects in
+// about 20 s, against about 80 s at MaxPending's 256.
+const DefaultMaxPendingPipes = 1024
+
+// DefaultPipeChurn is ClassLimits.PipeChurn's default. A burst of 2000 is a
+// fifth of a 10,000-node site closing its pipes before they are authorized
+// all at once (a broker restart in the middle of a reconnect, say), and 50 a
+// second is 3000 a minute, far more than such a site's nodes leave on their
+// own. One source can then start at most 2000 + 30 s x 50 + 1024 pending =
+// about 4500 HTTPS carrier sessions that are never authorized in the 30 s
+// each one's ID is kept: under 5% of the used-ID set.
+var DefaultPipeChurn = Rate{PerSecond: 50, Burst: 2000}
+
 // DefaultLimits returns the broker's default policy.
 //
 // The per-source rates are set well above what one well-behaved host does --
@@ -253,6 +281,8 @@ func DefaultLimits() Limits {
 			Request:                  Rate{PerSecond: 50, Burst: 500},
 			ProxyConnect:             Rate{PerSecond: 20, Burst: 200},
 			MaxPending:               256,
+			MaxPendingPipes:          DefaultMaxPendingPipes,
+			PipeChurn:                DefaultPipeChurn,
 			TargetRequest:            Rate{PerSecond: 20, Burst: 200},
 			TargetMaxPendingRequests: 100,
 			TargetMessage:            Rate{PerSecond: 50, Burst: 500},
@@ -334,7 +364,7 @@ func (c *ClassLimits) validate(class string) error {
 			return err
 		}
 	}
-	for _, n := range []int{c.MaxPending, c.MaxRegistrations, c.MaxRegistrationsClass,
+	for _, n := range []int{c.MaxPending, c.MaxPendingPipes, c.MaxRegistrations, c.MaxRegistrationsClass,
 		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests} {
 		if n < 0 {
 			return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
@@ -376,7 +406,7 @@ func (l Lockout) validate(class, track string) error {
 func (c *ClassLimits) rates() []Rate {
 	return []Rate{c.Connect, c.ConnectClass, c.Register, c.RegisterClass, c.Request, c.RequestClass,
 		c.ProxyConnect, c.ProxyConnectClass, c.Bandwidth, c.BandwidthClass, c.BandwidthSplice,
-		c.TargetRequest, c.TargetMessage}
+		c.TargetRequest, c.TargetMessage, c.PipeChurn}
 }
 
 func (r Rate) validate(class string) error {
@@ -452,7 +482,8 @@ func (c *ClassLimits) describe() string {
 		rateText("register", c.Register, false), rateText("register/class", c.RegisterClass, false),
 		rateText("request", c.Request, false), rateText("request/class", c.RequestClass, false),
 		rateText("proxy_connect", c.ProxyConnect, false), rateText("proxy_connect/class", c.ProxyConnectClass, false),
-		capText("pending", c.MaxPending),
+		capText("pending", c.MaxPending), capText("pending_pipes", c.MaxPendingPipes),
+		rateText("pipe_churn", c.PipeChurn, false),
 		capText("registrations", c.MaxRegistrations), capText("registrations/class", c.MaxRegistrationsClass),
 		capText("splices", c.MaxSplices), capText("splices/class", c.MaxSplicesClass),
 		rateText("bandwidth", c.Bandwidth, true), rateText("bandwidth/class", c.BandwidthClass, true),

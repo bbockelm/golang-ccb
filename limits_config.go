@@ -40,6 +40,7 @@ var classRateKnobs = []rateKnob{
 	{"CCB_LIMIT_BANDWIDTH_SPLICE_RATE", "CCB_LIMIT_BANDWIDTH_SPLICE_BURST", true, func(c *ClassLimits) *Rate { return &c.BandwidthSplice }},
 	{"CCB_LIMIT_TARGET_REQUEST_RATE", "CCB_LIMIT_TARGET_REQUEST_BURST", false, func(c *ClassLimits) *Rate { return &c.TargetRequest }},
 	{"CCB_LIMIT_TARGET_MESSAGE_RATE", "CCB_LIMIT_TARGET_MESSAGE_BURST", false, func(c *ClassLimits) *Rate { return &c.TargetMessage }},
+	{"CCB_LIMIT_PIPE_CHURN_RATE", "CCB_LIMIT_PIPE_CHURN_BURST", false, func(c *ClassLimits) *Rate { return &c.PipeChurn }},
 }
 
 type intKnob struct {
@@ -50,6 +51,7 @@ type intKnob struct {
 
 var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_MAX_PENDING", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPending }},
+	{"CCB_LIMIT_MAX_PENDING_PIPES", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPendingPipes }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrations }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS_CLASS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrationsClass }},
 	{"CCB_LIMIT_MAX_SPLICES", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxSplices }},

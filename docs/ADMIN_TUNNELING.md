@@ -983,13 +983,32 @@ holds one tunnel.
   a site whose proxy will not carry WebSocket upgrades.
 - **Reconnecting after a restart.** Every glidein's broker reconnects at once.
   `CCB_CARRIER_MAX_UNAUTHORIZED` (1024) bounds the tunnels not yet
-  authorized; each is authorized within a few round trips, and those refused
-  are told a `Retry-After` that spreads them out. The per-source connection
-  rate (`CCB_LIMIT_CONNECT_RATE`) does not apply to tunnels -- at 50 a second,
-  10,000 glideins behind one address would take over three minutes -- though
-  a class or broker-wide rate does, if you set one. Leave
-  `CCB_CARRIER_MAX_PER_SOURCE` and `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`
-  off for such a site.
+  authorized, broker-wide, and `CCB_LIMIT_MAX_PENDING_PIPES` (1024) those
+  from one address; each is authorized within a few round trips, and those
+  refused are told a `Retry-After` that spreads them out. Simulated with
+  HTCondor's default reconnect delays and 2 s to authorize, 10,000 glideins
+  behind one address are half back in 10 s and all in 74 s; held to the TCP
+  connections' per-source cap, `CCB_LIMIT_MAX_PENDING` (256), it would be 39 s
+  and 106 s, and 96 s and 234 s at 5 s to authorize. Tunnels count against
+  neither that cap nor the per-source connection rate
+  (`CCB_LIMIT_CONNECT_RATE`), which at 50 a second would take over three
+  minutes. Leave `CCB_CARRIER_MAX_PER_SOURCE` and
+  `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` off for such a site.
+- **Class and broker-wide rates.** These do apply to tunnels and to what
+  comes over them. A tunnel takes a token from `CCB_LIMIT_CONNECT_CLASS_RATE`
+  and `CCB_LIMIT_CONNECT_TOTAL_RATE` when it opens, and each glidein's broker
+  registers over its tunnel, against `CCB_LIMIT_REGISTER_CLASS_RATE` and
+  `CCB_LIMIT_REGISTER_TOTAL_RATE` for the class of the address the tunnel came
+  from. Size them for the site: with the
+  [offsite example's](RATE_LIMITS.md#offsite-clients-get-less)
+  `REGISTER_CLASS_RATE = 50`, burst 500, 10,000 registrations take over three
+  minutes.
+- **Tunnels that never authorize.** Each address may have
+  `CCB_LIMIT_PIPE_CHURN_RATE` tunnels a second (50, burst 2000) close before
+  they are authorized; past that it is refused new tunnels until the bucket
+  refills. A tunnel that is authorized costs nothing however often it
+  reconnects, so only a site whose glideins mostly fail to authorize reaches
+  it.
 - **File descriptors.** Plan for one per WebSocket or `tcp://` tunnel, one or
   two per HTTPS session, one per daemon registered over plain TCP, and one per
   relayed connection's TCP end (two for a relay with neither end on a
@@ -998,6 +1017,11 @@ holds one tunnel.
   `condor_master` and inherits its limits: check the master's hard limit
   (`grep 'open files' /proc/$(pgrep -o condor_master)/limits`) and raise it --
   for a systemd unit, `LimitNOFILE` -- before the site arrives, not after.
+- **Memory.** An idle WebSocket tunnel with one stream open measured about
+  96 KiB and 9 goroutines, for both ends together in one process; the
+  broker's part is less. Budget up to 1.3 GiB for the 14,000 tunnels of the
+  example and 3 GiB at the `CCB_CARRIER_MAX_SESSIONS` limit, plus what
+  relayed connections buffer.
 
 ## 8. Security
 

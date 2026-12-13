@@ -73,6 +73,9 @@ type Server struct {
 	// used holds the IDs of sessions created, until each ID's expiry, so an ID
 	// starts a session once.
 	used *usedIDs
+	// starts limits how often each source starts sessions, so one source
+	// cannot fill used.
+	starts *sourceStarts
 }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
@@ -91,6 +94,7 @@ func Handler(cfg ServerConfig) *Server {
 		s.maxSessions = DefaultMaxSessions
 	}
 	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
+	s.starts = newSourceStarts(usedIDLimit(s.maxSessions))
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -307,6 +311,11 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
 		return
 	}
+	if !s.startRoom(startSource(r), time.Now()) {
+		wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+		refuse(w, http.StatusServiceUnavailable, errSourceBusy.Error())
+		return
+	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
 	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: s.sessionKey(id[:])}
 	w.Header().Set("Content-Type", contentType)
@@ -351,6 +360,16 @@ func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
 // errBusy is a first request that found no slot free.
 var errBusy = errors.New("httpcarrier: no carrier session slot is free")
 
+// errSourceBusy is a first request from a source that has started as many
+// sessions as it may for now (sourceStarts).
+var errSourceBusy = errors.New("too many new HTTPS carrier sessions from this address")
+
+func (s *Server) startRoom(src string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.starts.room(src, now)
+}
+
 // refusedError is a first request Admission.Admit refused.
 type refusedError struct{ err error }
 
@@ -378,6 +397,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	default:
 	}
 	source := wscarrier.SourceOf(r)
+	starter := startSource(r)
 	s.mu.Lock()
 	if sess := s.sessions[id]; sess != nil {
 		s.mu.Unlock()
@@ -390,6 +410,10 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	if s.used.full() {
 		s.mu.Unlock()
 		return nil, errBusy // until some used IDs expire
+	}
+	if !s.starts.room(starter, now) {
+		s.mu.Unlock()
+		return nil, errSourceBusy
 	}
 	s.mu.Unlock()
 	// Admission runs once per session, at its first request, and outside the
@@ -414,6 +438,11 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		ticket.Done()
 		return nil, errBusy
+	}
+	if !s.starts.room(starter, now) {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errSourceBusy
 	}
 	if len(s.sessions) >= s.maxSessions {
 		s.mu.Unlock()
@@ -468,6 +497,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	}
 	s.sessions[id] = sess
 	s.used.add(id, expiry)
+	s.starts.take(starter, now)
 	s.mu.Unlock()
 	go func() {
 		if err := s.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
@@ -539,6 +569,9 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			case errors.Is(err, errBusy):
 				wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
+			case errors.Is(err, errSourceBusy):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+				refuse(w, http.StatusServiceUnavailable, err.Error())
 			default:
 				unknown()
 			}
@@ -944,6 +977,7 @@ func (s *Server) janitor() {
 				}
 			}
 			s.used.prune(now)
+			s.starts.sweep(now)
 			s.mu.Unlock()
 			for _, sess := range stale {
 				s.remove(sess, errSessionExpired)

@@ -316,16 +316,16 @@ func TestCarrierStreamRightAfterRegistering(t *testing.T) {
 }
 
 // With the probation off, pipes that are never authorized do not hold their
-// source's pending places: more of them than the pending cap open from one
-// address.
+// source's pending places: more of them than the pending-pipes cap open from
+// one address.
 func TestCarrierProbationOffHoldsNoPending(t *testing.T) {
 	lim := lockoutLimits(BanEnforce)
-	lim.Default.MaxPending = 2
+	lim.Default.MaxPendingPipes = 2
 	srv, wsURL := startAdmissionBroker(t, lim, func(c *Config) { c.CarrierPipeProbationOff = true })
 	for range 4 {
 		openPipe(t, wsURL)
 	}
-	if n := pendingFrom(srv.limits, "127.0.0.1"); n != 0 {
+	if n := pendingPipesFrom(srv.limits, "127.0.0.1"); n != 0 {
 		t.Fatalf("%d pending places held by pipes with the probation off", n)
 	}
 }

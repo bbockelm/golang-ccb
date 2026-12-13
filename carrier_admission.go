@@ -12,8 +12,11 @@ import (
 // Carrier-port admission: a pipe opened on the HTTP carrier listener (a
 // WebSocket upgrade, or an HTTPS carrier session) is admitted like a TCP
 // connection, by the address the HTTP request came from: lockouts, the
-// connect rate and the per-source pending cap. The pipe is pending until its
-// peer is authorized or it closes. While it is not authorized, CEDAR outcomes
+// source's pending pipes (MaxPendingPipes, in place of the pending cap) and
+// its pipe churn, and the class's and the broker's connect rates (not the
+// source's own: one address may front a whole site). The pipe is pending
+// until its peer is authorized or it closes, and one that closes first
+// spends a token of its source's pipe churn. While it is not authorized, CEDAR outcomes
 // on its streams are scored against that address; once it is, the address is
 // vouched for as by a live registration, and its streams count against their
 // class only, since one pipe then fronts a whole cluster.
@@ -81,9 +84,13 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 	if ep.exempt || !ep.addr.IsValid() {
 		return t, nil
 	}
-	// A locked-out source first, then the caps on what is held, and the
-	// connect token last, so a refusal for a cap spends no token.
+	// A locked-out source first, then the source's pipe churn and the caps
+	// on what is held, and the connect token last, so a refusal for a cap
+	// spends no token.
 	if err := a.lim.rep.admit(ep); err != nil {
+		return nil, err
+	}
+	if err := a.lim.pipeChurnRoom(ep); err != nil {
 		return nil, err
 	}
 	key := keyIn(a.lim.policy().classify(ep.addr), ep.addr)
@@ -194,7 +201,8 @@ func (t *pipeTicket) Authorized() {
 	t.mu.Unlock()
 }
 
-// Done returns whatever the pipe still holds.
+// Done returns whatever the pipe still holds. A pipe closed before it was
+// authorized spends a token of its source's pipe churn.
 func (t *pipeTicket) Done() {
 	t.mu.Lock()
 	if t.done {
@@ -202,12 +210,16 @@ func (t *pipeTicket) Done() {
 		return
 	}
 	t.done = true
+	churned := !t.authorized
 	t.releaseHeldLocked()
 	reg := t.releaseReg
 	t.releaseReg = nil
 	t.mu.Unlock()
 	if reg != nil {
 		reg()
+	}
+	if churned {
+		t.a.lim.spendPipeChurn(t.ep)
 	}
 }
 
