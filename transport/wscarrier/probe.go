@@ -52,6 +52,9 @@ type StageResult struct {
 	// Advice names the likely site-policy cause and the fix, when one is known.
 	Advice  string
 	Elapsed time.Duration
+	// Warning marks a stage that passed with something an administrator should
+	// know about, described in Detail. It does not fail the probe.
+	Warning bool
 }
 
 // ProbeResult is the full report.
@@ -90,6 +93,11 @@ func (r ProbeResult) String() string {
 			if st.Advice != "" {
 				fmt.Fprintf(&b, "       %s\n", st.Advice)
 			}
+		case st.Warning:
+			fmt.Fprintf(&b, "  WARN %-18s %s (%s)\n", st.Stage, st.Detail, st.Elapsed.Round(time.Millisecond))
+			if st.Advice != "" {
+				fmt.Fprintf(&b, "       %s\n", st.Advice)
+			}
 		default:
 			fmt.Fprintf(&b, "  ok   %-18s %s (%s)\n", st.Stage, st.Detail, st.Elapsed.Round(time.Millisecond))
 		}
@@ -104,24 +112,60 @@ func (r *ProbeResult) Append(st StageResult) { r.Stages = append(r.Stages, st) }
 
 // Probe checks, stage by stage, whether cfg could establish a carrier.
 func Probe(ctx context.Context, cfg DialConfig) ProbeResult {
-	res := ProbeResult{URL: cfg.URL}
-
 	proxyURL, err := cfg.ResolvedProxy()
 	if err != nil {
-		res.Route = "unresolved"
+		res := ProbeResult{URL: cfg.URL, Route: "unresolved"}
 		res.Append(StageResult{Stage: StageReachable, Err: err})
 		return res
 	}
-	res.Route = RouteDescription(proxyURL)
+	res := ProbePath(ctx, cfg.URL, proxyURL, cfg.TLS, cfg.HandshakeTimeout)
+	if !res.OK() {
+		return res
+	}
 
-	endpoint, err := endpointHostPort(cfg.URL)
+	// Stage 4: the real, authenticated upgrade, over its own connection.
+	start := time.Now()
+	st := StageResult{Stage: StageUpgrade}
+	pipe, err := Dial(ctx, cfg)
+	st.Elapsed = time.Since(start)
+	if err != nil {
+		st.Err = err
+		if strings.Contains(err.Error(), "unauthorized") {
+			st.Advice = "the far broker rejected the bearer token; check CCB_CARRIER_TOKEN (or token discovery) and that the broker trusts its issuer"
+		} else if de := (*DialError)(nil); errors.As(err, &de) && de.StatusCode == http.StatusUpgradeRequired {
+			st.Advice = "the broker answered, but the upgrade reached it without its Upgrade headers: something between this node and the broker (an ingress or proxy that does not support WebSocket) removed them; the HTTPS carrier (an https:// next hop, or CCB_CARRIER_FALLBACK = https) does not need them"
+		} else if FailedInPath(err) {
+			st.Advice = "TCP, CONNECT and TLS all succeeded, but something other than the broker answered the WebSocket upgrade -- typically a TLS-intercepting proxy or an ingress that does not pass Upgrade; the HTTPS carrier (an https:// next hop, or CCB_CARRIER_FALLBACK = https) does not need it"
+		} else {
+			st.Advice = "TCP, CONNECT and TLS all succeeded, so the far end is reachable but did not complete the WebSocket upgrade; check that it serves the carrier path in CCB_CARRIER_LISTEN"
+		}
+		res.Append(st)
+		return res
+	}
+	_ = pipe.Close()
+	st.Detail = "upgrade accepted and authenticated"
+	res.Append(st)
+	return res
+}
+
+// ProbePath walks the stages every HTTP-borne carrier shares -- TCP to the first
+// hop, the proxy's CONNECT, and TLS with the endpoint -- for a carrier at rawURL
+// reached through proxyURL (nil for a direct dial). A carrier layers its own
+// final stage on top when this passes.
+//
+// A plaintext endpoint through a proxy is reached by a forward request rather
+// than CONNECT, so for one the CONNECT stage is skipped and the TCP stage is the
+// whole of what can be checked before the carrier's own request.
+func ProbePath(ctx context.Context, rawURL string, proxyURL *url.URL, tlsConfig *tls.Config, timeout time.Duration) ProbeResult {
+	res := ProbeResult{URL: rawURL, Route: RouteDescription(proxyURL)}
+
+	endpoint, err := endpointHostPort(rawURL)
 	if err != nil {
 		res.Append(StageResult{Stage: StageReachable, Err: err})
 		return res
 	}
-	secure := strings.HasPrefix(cfg.URL, "wss://") || strings.HasPrefix(cfg.URL, "https://")
+	secure := strings.HasPrefix(rawURL, "wss://") || strings.HasPrefix(rawURL, "https://")
 
-	timeout := cfg.HandshakeTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -152,9 +196,12 @@ func Probe(ctx context.Context, cfg DialConfig) ProbeResult {
 	defer func() { _ = conn.Close() }()
 
 	// Stage 2: will the proxy tunnel to this destination?
-	if proxyURL == nil {
+	switch {
+	case proxyURL == nil:
 		res.Append(StageResult{Stage: StageConnect, Skipped: true, Detail: "no proxy configured"})
-	} else {
+	case !secure:
+		res.Append(StageResult{Stage: StageConnect, Skipped: true, Detail: "a plaintext endpoint is forwarded by the proxy, not tunneled"})
+	default:
 		start = time.Now()
 		st := StageResult{Stage: StageConnect}
 		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
@@ -185,13 +232,13 @@ func Probe(ctx context.Context, cfg DialConfig) ProbeResult {
 	// TLS shows up here as an unknown authority, with its own CA named -- which
 	// is the only way to tell interception apart from a plain misconfiguration.
 	if !secure {
-		res.Append(StageResult{Stage: StageTLS, Skipped: true, Detail: "ws:// endpoint is plaintext"})
+		res.Append(StageResult{Stage: StageTLS, Skipped: true, Detail: "the endpoint is plaintext (" + strings.SplitN(rawURL, ":", 2)[0] + "://)"})
 	} else {
 		start = time.Now()
 		st := StageResult{Stage: StageTLS}
 		tlsCfg := &tls.Config{}
-		if cfg.TLS != nil {
-			tlsCfg = cfg.TLS.Clone()
+		if tlsConfig != nil {
+			tlsCfg = tlsConfig.Clone()
 		}
 		if tlsCfg.ServerName == "" {
 			host, _, _ := net.SplitHostPort(endpoint)
@@ -229,25 +276,6 @@ func Probe(ctx context.Context, cfg DialConfig) ProbeResult {
 		res.Append(st)
 		_ = tc.Close()
 	}
-
-	// Stage 4: the real, authenticated upgrade, over its own connection.
-	start = time.Now()
-	st = StageResult{Stage: StageUpgrade}
-	pipe, err := Dial(ctx, cfg)
-	st.Elapsed = time.Since(start)
-	if err != nil {
-		st.Err = err
-		if strings.Contains(err.Error(), "unauthorized") {
-			st.Advice = "the far broker rejected the bearer token; check CCB_CARRIER_TOKEN (or token discovery) and that the broker trusts its issuer"
-		} else {
-			st.Advice = "TCP, CONNECT and TLS all succeeded, so the far end is reachable but did not complete the WebSocket upgrade; check that it serves the carrier path in CCB_CARRIER_LISTEN"
-		}
-		res.Append(st)
-		return res
-	}
-	_ = pipe.Close()
-	st.Detail = "upgrade accepted and authenticated"
-	res.Append(st)
 	return res
 }
 

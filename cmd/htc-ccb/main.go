@@ -324,6 +324,8 @@ func run() error {
 		CarrierTokenSource:      cc.tokenSource,
 		CarrierProxy:            cc.proxy,
 		CarrierKeepalive:        cc.keepalive,
+		CarrierFallback:         cc.fallback,
+		CarrierPollHold:         cc.pollHold,
 		CarrierCommandEnv:       cc.commandEnv,
 		CarrierCommandDir:       cc.commandDir,
 		CarrierCommandGrace:     cc.commandGrace,
@@ -625,9 +627,16 @@ func buildSessionStore(cfg *config.Config) (sessioncache.SessionStore, error) {
 	return store, nil
 }
 
-// isWSCarrier reports whether addr names a WebSocket carrier (ws:// or wss://).
+// isWSCarrier reports whether addr names a carrier served by the WebSocket
+// listener: ws:// or wss://, or http:// or https:// for the HTTPS carrier that
+// shares it.
 func isWSCarrier(addr string) bool {
-	return strings.HasPrefix(addr, "ws://") || strings.HasPrefix(addr, "wss://")
+	for _, p := range []string{"ws://", "wss://", "http://", "https://"} {
+		if strings.HasPrefix(addr, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // bindCarrierListener binds the TCP port of a ws:// or wss:// CCB_CARRIER_LISTEN.
@@ -688,6 +697,11 @@ type carrierSettings struct {
 	proxy       func(*http.Request) (*url.URL, error)
 	proxySource string
 	keepalive   time.Duration
+	// pollHold is CCB_CARRIER_POLL_HOLD, for an https:// carrier.
+	pollHold time.Duration
+	// fallback is CCB_CARRIER_FALLBACK = https: a wss:// carrier whose upgrade
+	// fails in the path falls back to the HTTPS carrier.
+	fallback bool
 	// sciTokens is the SciToken map file behind verify, reloaded on reconfig;
 	// nil when there is no ws/wss listener or the carrier is unauthenticated.
 	sciTokens *sciTokenMap
@@ -764,11 +778,11 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		cc.verify = ccbserver.BearerTokenVerifier(&csec)
 	}
 	if isWSCarrier(cc.listen) {
-		if strings.HasPrefix(cc.listen, "wss://") {
+		if strings.HasPrefix(cc.listen, "wss://") || strings.HasPrefix(cc.listen, "https://") {
 			certFile, _ := cfg.Get("CCB_CARRIER_TLS_CERT")
 			keyFile, _ := cfg.Get("CCB_CARRIER_TLS_KEY")
 			if certFile == "" || keyFile == "" {
-				return cc, fmt.Errorf("CCB_CARRIER_LISTEN is wss:// but CCB_CARRIER_TLS_CERT / CCB_CARRIER_TLS_KEY are not set")
+				return cc, fmt.Errorf("CCB_CARRIER_LISTEN is %s but CCB_CARRIER_TLS_CERT / CCB_CARRIER_TLS_KEY are not set", strings.SplitN(cc.listen, ":", 2)[0]+"://")
 			}
 			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 			if err != nil {
@@ -802,6 +816,14 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		cc.proxy = proxyFn
 		cc.proxySource = proxySource
 		cc.keepalive = carrierKeepalive(cfg)
+		cc.pollHold = configSeconds(cfg, "CCB_CARRIER_POLL_HOLD")
+		switch v := strings.ToLower(strings.TrimSpace(configString(cfg, "CCB_CARRIER_FALLBACK", "none"))); v {
+		case "none", "false", "no":
+		case "https":
+			cc.fallback = true
+		default:
+			return cc, fmt.Errorf("CCB_CARRIER_FALLBACK must be \"https\" or \"none\", not %q", v)
+		}
 	}
 	return cc, nil
 }
