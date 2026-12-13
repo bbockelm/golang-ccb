@@ -90,6 +90,50 @@ type PipeHooks struct {
 type pipeConn struct {
 	net.Conn
 	pipeID uint64
+	state  *pipeState
+}
+
+// Authorizer is a carrier pipe whose peer is not trusted until something over
+// it is authorized. A transport whose pipes implement it starts them with
+// small limits and lifts them in Authorize.
+type Authorizer interface {
+	// Authorized reports whether the peer was authorized when the pipe was
+	// admitted -- by a verified token, say -- so there is nothing to wait for.
+	Authorized() bool
+	// Authorize is called once, when a command over the pipe is authorized.
+	Authorize()
+}
+
+// pipeState is what a pipe's streams share: the pipe, and what happens once
+// its peer is authorized.
+type pipeState struct {
+	pipe   net.Conn
+	once   sync.Once
+	onAuth func() // set before the pipe's first stream is handed out
+}
+
+func (p *pipeState) authorize() {
+	p.once.Do(func() {
+		if p.onAuth != nil {
+			p.onAuth()
+		}
+		if a, ok := p.pipe.(Authorizer); ok {
+			a.Authorize()
+		}
+	})
+}
+
+// AuthorizePipe records that a command over the stream c was authorized,
+// lifting the limits its pipe started with and ending the pipe's probation.
+// It reports whether c came from a MuxListener; calling it again for the same
+// pipe does nothing.
+func AuthorizePipe(c net.Conn) bool {
+	pc, ok := c.(*pipeConn)
+	if !ok {
+		return false
+	}
+	pc.state.authorize()
+	return true
 }
 
 func (c *pipeConn) CloseWrite() error {
@@ -119,8 +163,10 @@ func WithPipeHooks(h PipeHooks) MuxOption {
 	return func(l *MuxListener) { l.hooks = h }
 }
 
-// WithFirstStreamTimeout closes a pipe that opens no stream within d. Zero or
-// negative disables the check; unset means DefaultFirstStreamTimeout.
+// WithFirstStreamTimeout sets the pipe probation: a pipe is closed unless,
+// within d, it opens a stream -- or, for a pipe that is an Authorizer not
+// already authorized, unless a command over it is authorized (AuthorizePipe).
+// Zero or negative disables the check; unset means DefaultFirstStreamTimeout.
 func WithFirstStreamTimeout(d time.Duration) MuxOption {
 	return func(l *MuxListener) { l.firstStream = d }
 }
@@ -173,11 +219,11 @@ func (l *MuxListener) acceptPipes() {
 			continue
 		}
 		l.wg.Add(1)
-		go l.acceptStreams(sess, l.nextPipe.Add(1))
+		go l.acceptStreams(sess, pipe, l.nextPipe.Add(1))
 	}
 }
 
-func (l *MuxListener) acceptStreams(sess *yamux.Session, pipeID uint64) {
+func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID uint64) {
 	defer l.wg.Done()
 	defer sess.Close()
 	if l.hooks.Open != nil {
@@ -186,22 +232,26 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipeID uint64) {
 	if l.hooks.Close != nil {
 		defer l.hooks.Close(pipeID)
 	}
-	// Probation: a pipe that never opens a stream is dropped. Stopping the
-	// timer on the first stream leaves an established carrier untouched.
+	// Probation: a pipe that never opens a stream is dropped, and so is one
+	// whose peer must be authorized and is not, in time. Stopping the timer
+	// leaves an established carrier untouched.
+	state := &pipeState{pipe: pipe}
+	a, mustAuthorize := pipe.(Authorizer)
+	mustAuthorize = mustAuthorize && !a.Authorized()
 	var probation *time.Timer
 	if l.firstStream > 0 {
 		probation = time.AfterFunc(l.firstStream, func() { _ = sess.Close() })
 		defer probation.Stop()
+		state.onAuth = func() { probation.Stop() }
 	}
 	for {
 		raw, err := sess.AcceptStream()
 		if err != nil {
 			return // session died
 		}
-		st := net.Conn(&pipeConn{Conn: withHalfClose(raw), pipeID: pipeID})
-		if probation != nil {
+		st := net.Conn(&pipeConn{Conn: withHalfClose(raw), pipeID: pipeID, state: state})
+		if probation != nil && !mustAuthorize {
 			probation.Stop()
-			probation = nil
 		}
 		select {
 		case l.streams <- st:
