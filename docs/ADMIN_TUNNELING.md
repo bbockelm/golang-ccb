@@ -1018,11 +1018,14 @@ In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
 requests of up to 1 MiB. It gets the full buffers -- 8 MiB, and 4 MiB requests --
 once the glidein's broker is authorized: its `CCB_REGISTER`, or a
 `CCB_PROXY_CONNECT`, is authorized at `DAEMON` or an `ADVERTISE_*` level after
-the CEDAR handshake authenticated it. A broker that does not authenticate never
-gets them, and is dropped at the end of `CCB_CARRIER_PIPE_PROBATION`. Connections
+the CEDAR handshake authenticated it. `CLAIMTOBE` counts as authenticated, as
+it does everywhere in HTCondor. A broker that does not authenticate never gets
+them, and is dropped at the end of `CCB_CARRIER_PIPE_PROBATION`. Connections
 not yet authorized have a limit of their own, half `CCB_CARRIER_MAX_SESSIONS`
 (at least 256); past it a new connection is refused with `Retry-After` and the
-glidein's broker tries again shortly. With a token none of this applies: the
+glidein's broker tries again shortly. With `CCB_CARRIER_PIPE_PROBATION = 0`, a
+connection that is never authorized keeps its place in that limit until it
+closes. With a token none of this applies: the
 token was checked when the connection was made.
 
 Expect a different symptom from a bad credential. It used to fail the dial with
