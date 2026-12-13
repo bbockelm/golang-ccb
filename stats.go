@@ -514,8 +514,12 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttrString("CCBLockoutMode", string(s.limits.rep.currentMode()))
 	s.publishASNTable(ad)
 
-	if s.cfg.OutboundNextHop != "" {
-		ad.InsertAttrString("CCBOutboundNextHop", PublishableAddress(s.cfg.OutboundNextHop))
+	if hops := s.cfg.nextHops(); len(hops) > 0 {
+		pub := make([]string, len(hops))
+		for i, h := range hops {
+			pub[i] = PublishableAddress(h)
+		}
+		ad.InsertAttrString("CCBOutboundNextHop", strings.Join(pub, ", "))
 	}
 	if len(snap.ups) == 0 {
 		return

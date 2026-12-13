@@ -758,4 +758,15 @@ func TestStatsPublishNoSecrets(t *testing.T) {
 	if got, _ := ad.EvaluateAttrString("CCBOutboundNextHop"); got != "wss://127.0.0.1:1" {
 		t.Errorf("CCBOutboundNextHop = %q", got)
 	}
+
+	// htc-ccb sets the list form, OutboundNextHops; each hop is published,
+	// with its credentials removed.
+	s.cfg = Config{OutboundNextHops: []string{hop, "ccb.example.org:9618"}}
+	ad = statsAd(s)
+	if text := ad.String(); strings.Contains(text, secret) {
+		t.Errorf("the ad publishes the secret: %s", text)
+	}
+	if got, _ := ad.EvaluateAttrString("CCBOutboundNextHop"); got != "wss://127.0.0.1:1, ccb.example.org:9618" {
+		t.Errorf("CCBOutboundNextHop from OutboundNextHops = %q", got)
+	}
 }
