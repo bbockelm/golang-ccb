@@ -203,19 +203,23 @@ The bytes count against the pipe's source, its class and the broker:
 A source's **fair share** of the class's or the broker's cap is the cap
 divided by one more than the number of sources holding bytes against it,
 counting the source itself, and never less than 1 MiB. From seven eighths of
-the class's or the broker's cap, a source holding more than its fair share
-is refused new connections, new pipes and further bytes, unless it is
-vouched for (see [Vouching](#vouching)); other sources are still admitted,
-and get bytes up to the cap itself. These refusals are for capacity and
-never score.
-So a few sources at their own caps cannot fill the class or the broker
-between them.
+the class's or the broker's cap:
+
+- a source is refused new connections, new pipes and further bytes once it
+  would hold more than its fair share, or more than twice it if it is vouched
+  for (see [Vouching](#vouching));
+- a source holding more than 1 MiB may not take the class or the broker past
+  fifteen sixteenths of its cap: the last sixteenth is kept for sources
+  holding little.
+
+A source holding nothing is always admitted. These refusals are for capacity
+and never score.
 
 | What | Refused how |
 |---|---|
-| A new connection or pipe from a source holding its whole `CCB_LIMIT_MAX_PENDING_BYTES`, or over its fair share past seven eighths | Refused at accept: a carrier pipe with `503` and `Retry-After`. A source holding nothing is always admitted. |
+| A new connection or pipe from a source holding its whole `CCB_LIMIT_MAX_PENDING_BYTES`, or, past seven eighths, over its fair share or holding more than 1 MiB past fifteen sixteenths | Refused at accept: a carrier pipe with `503` and `Retry-After`. A source holding nothing is always admitted. |
 | Bytes that would take the source past its cap | Refused, and the pipe or connection closed. If it held bytes itself, the source is scored (`byte_cap`), once per pipe or connection. |
-| Bytes that would take the class or the broker past its cap, or a source over its fair share past seven eighths | Refused. In an HTTPS carrier request's body or the data it carries, the request is answered `503` with `Retry-After` and the session stays. Anywhere else -- data on a pipe's streams not yet read, what the broker sends over a pipe, or a CEDAR connection's frame buffers -- the pipe or connection is closed. |
+| Bytes that would take the class or the broker past its cap, or, past seven eighths, a source over its fair share or past fifteen sixteenths | Refused. In an HTTPS carrier request's body or the data it carries, the request is answered `503` with `Retry-After` and the session stays. Anywhere else -- data on a pipe's streams not yet read, what the broker sends over a pipe, or a CEDAR connection's frame buffers -- the pipe or connection is closed. |
 
 From half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL`:
 
@@ -225,8 +229,10 @@ From half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL`:
 - a source holding bytes, but no more than its fair share, is not scored for
   handshakes cut off part-way (see [What is scored](#what-is-scored)).
 
-Only the per-source cap scores; a handshake cut off part-way when a
-connection or pipe is closed at the others does not score either. New TCP
+Only the per-source cap scores. A handshake cut off part-way, within ten
+seconds of its connection or pipe being refused bytes at the class's or the
+broker's cap while its source held no more than its fair share, does not
+score either; one cut off after a refusal for its fair share does. New TCP
 connections are refused the same way
 as pipes, at accept. `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL = 0` turns the broker-wide cap
 off; each class cap is off at 0 too. The bytes held broker-wide are published
@@ -391,8 +397,9 @@ bytes but no more than its fair share (see
 [Bytes held before authorization](#bytes-held-before-authorization)), or for a minute after
 the source hit its `CCB_LIMIT_MAX_PENDING` cap or its class hit
 `CCB_LIMIT_MAX_PENDING_CLASS`. Nor does one on a connection, or a stream of a
-carrier pipe, that the broker refused bytes at a class or broker-wide byte
-cap or for its fair share, whatever its source holds. A connection that sent
+carrier pipe, that the broker refused bytes within the last ten seconds at a
+class or broker-wide byte cap while its source held no more than its fair
+share (see [Bytes held before authorization](#bytes-held-before-authorization)). A connection that sent
 nothing at all still scores.
 
 ### Thresholds and lockout lengths
@@ -420,13 +427,18 @@ left alone. A lockout always ends on its own.
 A source behind a NAT is many daemons. A source is **vouched for**, and never
 locked out, while it:
 
-- holds a CCB registration, or held one within `CCB_LIMIT_VOUCH_TIME`
-  (1 hour); or
-- ran a command within `CCB_LIMIT_VOUCH_TIME` as an authenticated identity:
-  not anonymous, not unmapped, not `CLAIMTOBE`, and at a level above `READ`; or
-- holds an authorized carrier pipe opened from it, or held one within
+- holds a CCB registration made as a real identity, or held one within
+  `CCB_LIMIT_VOUCH_TIME` (1 hour); or
+- ran a command within `CCB_LIMIT_VOUCH_TIME` as a real identity at a level
+  above `READ`; or
+- holds a carrier pipe opened from it and authorized by a verified token or
+  by a command from a real identity, or held one within
   `CCB_LIMIT_VOUCH_TIME`. Behind a site proxy every inside broker arrives from
-  the proxy's address, so one authorized pipe vouches for all of them.
+  the proxy's address, so one such pipe vouches for all of them.
+
+A **real identity** is an authenticated one that is not anonymous, not
+unmapped and not `CLAIMTOBE`. A pipe authorized by a `CLAIMTOBE` command
+still gets an authorized pipe's limits, but does not vouch.
 
 A command at `READ` never vouches, since many pools grant `READ` to anyone.
 

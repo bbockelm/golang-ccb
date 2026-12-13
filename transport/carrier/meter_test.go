@@ -309,3 +309,55 @@ func TestMeterRefusalReturnsEverything(t *testing.T) {
 		t.Fatalf("after the refusal the budget holds %d (refused %d), want 0 (1)", h, refused)
 	}
 }
+
+// hookBudget is a strict budget that runs hook (once) at the start of a
+// Reserve, after the meter has parsed the read and dropped its lock.
+type hookBudget struct {
+	t    *testing.T
+	held int64
+	hook func()
+}
+
+func (b *hookBudget) Reserve(n int) error {
+	if h := b.hook; h != nil {
+		b.hook = nil
+		h()
+	}
+	b.held += int64(n)
+	return nil
+}
+
+func (b *hookBudget) Release(n int) {
+	b.held -= int64(n)
+	if b.held < 0 {
+		b.t.Errorf("released %d bytes more than were reserved", -b.held)
+		b.held = 0
+	}
+}
+
+// A stream's last data and FIN arrive in
+// one read while the broker has not yet closed it; the broker closes it
+// (pipeConn.Close -> closedLocally, another goroutine) between parse and
+// Reserve. closedLocally forgets the stream and releases its held bytes --
+// this read's, not yet reserved, among them.
+func TestMeterCloseRacesReserve(t *testing.T) {
+	const typeWindowUpdate = 1
+	hb := &hookBudget{t: t}
+	var wire bytes.Buffer
+	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 0, nil))
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, hb)
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	wire.Reset()
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 1000, make([]byte, 1000)))
+	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagFIN, 1, 0, nil))
+	m.Conn = &chunkConn{r: &wire, chunk: 4096}
+	hb.hook = func() { m.closedLocally(1) } // the broker closes the stream now
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	if hb.held != 0 {
+		t.Errorf("budget holds %d after the stream closed at both ends, want 0", hb.held)
+	}
+}

@@ -42,11 +42,12 @@ import (
 // most give way to the rest: a source's fair share of a cap is the cap divided
 // by one more than the number of sources holding bytes against it, counting
 // the source itself, and at least pendingBytesFairFloor. From seven eighths
-// of the cap (pendingBytesSoftLimit), a source holding more than its fair
-// share is refused new connections, new pipes and further bytes, unless it is
-// vouched for; others are admitted, and get bytes up to the cap itself. Sources over their
-// share can then hold at most seven eighths of the cap between them, which
-// leaves the rest to the others.
+// of the cap (pendingBytesSoftLimit), a source is refused new connections,
+// new pipes and further bytes once it would hold more than its fair share
+// (twice it, if vouched for); and the last sixteenth of the cap is kept for
+// sources holding no more than pendingBytesFairFloor, so a source that
+// already holds that much may not take the class or the broker past fifteen
+// sixteenths. A source holding nothing is always admitted.
 
 // kindPendingBytes counts the bytes held for what is not yet authorized.
 const kindPendingBytes limitKind = "pending bytes"
@@ -64,6 +65,19 @@ const pendingBytesFairFloor = 1 << 20
 // pendingBytesSoftLimit is where fair share starts to apply, for a cap of c:
 // seven eighths of it.
 func pendingBytesSoftLimit(c int64) int64 { return c - c/8 }
+
+// pendingBytesNewcomerLimit is how far past the soft limit a source holding
+// more than pendingBytesFairFloor may take a cap of c: the last sixteenth is
+// kept for sources holding less.
+func pendingBytesNewcomerLimit(c int64) int64 { return c - c/16 }
+
+// pendingBytesVouchedShares is how many fair shares a vouched-for source may
+// hold.
+const pendingBytesVouchedShares = 2
+
+// capacityExcuseWindow is how long after a connection or pipe was refused
+// bytes for capacity a handshake cut off on it is excused.
+const capacityExcuseWindow = 10 * time.Second
 
 // byteCapPenalty scores a pipe refused a buffer because its source held its
 // whole MaxPendingBytes, when the pipe itself held bytes. A pipe from a
@@ -94,9 +108,11 @@ type byteAccount struct {
 	// conn is the TCP connection the account is for (receiveBudget), so a
 	// refusal for capacity can be found from it; nil for a pipe's account.
 	conn net.Conn
-	// capacity is set once the account was refused bytes for capacity (a
-	// busy refusal): what was cut off then is not its source's doing.
-	capacity atomic.Bool
+	// capacityAt is when the account was last refused bytes at a class or
+	// broker-wide cap while its source held no more than its fair share
+	// (Unix nanoseconds; 0 for never): a handshake cut off then is the
+	// broker's doing, not its source's.
+	capacityAt atomic.Int64
 
 	mu     sync.Mutex
 	held   int64
@@ -141,9 +157,9 @@ func (a *byteAccount) Reserve(n int) error {
 		a.mu.Unlock()
 		return nil
 	}
-	err, fair := a.l.reserveBytes(a.keys, int64(n), false)
+	err, fair, excusable := a.l.reserveBytes(a.keys, int64(n), false)
 	if fair && a.l.rep.vouchedFor(a.ep) {
-		err, _ = a.l.reserveBytes(a.keys, int64(n), true)
+		err, _, excusable = a.l.reserveBytes(a.keys, int64(n), true)
 	}
 	score := false
 	if err == nil {
@@ -155,10 +171,11 @@ func (a *byteAccount) Reserve(n int) error {
 	if err == nil {
 		return nil
 	}
-	if err.AtCap {
-		a.capacity.Store(true)
+	if excusable {
+		now := time.Now()
+		a.capacityAt.Store(now.UnixNano())
 		if a.conn != nil {
-			a.l.capacityClosed.Store(a.conn, time.Now())
+			a.l.capacityClosed.Store(a.conn, now)
 		}
 	}
 	a.l.refusals.note(err)
@@ -260,10 +277,33 @@ func (l *limiter) fairShareLocked(k countKey, c, srcHeld int64) int64 {
 	return max(c/int64(holders+1), pendingBytesFairFloor)
 }
 
+// fairRefusalLocked is why, from seven eighths of the cap c on k, a source
+// holding srcHeld may not hold n more -- over its fair share (twice it if
+// vouched), or into the room kept for sources holding little -- or "". The
+// caller holds l.mu.
+func (l *limiter) fairRefusalLocked(k countKey, c, srcHeld, n int64, vouched bool) string {
+	if l.bytes[k]+n <= pendingBytesSoftLimit(c) {
+		return ""
+	}
+	share := l.fairShareLocked(k, c, srcHeld)
+	if vouched {
+		share *= pendingBytesVouchedShares
+	}
+	if srcHeld+n > share {
+		return "fair share of "
+	}
+	if srcHeld+n > pendingBytesFairFloor && l.bytes[k]+n > pendingBytesNewcomerLimit(c) {
+		return "room kept for sources holding little in "
+	}
+	return ""
+}
+
 // reserveBytes adds n to every counter in keys, or to none and returns why.
-// fair reports a refusal only for the source's fair share, which a vouched
-// source is exempt from; vouched skips that check.
-func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal *LimitError, fair bool) {
+// fair reports a refusal for the source's fair share, which a vouched source
+// may pass with vouched set. excusable reports a refusal at a class's or the
+// broker's cap of a source within its fair share: what it cuts off is not
+// the source's doing.
+func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal *LimitError, fair, excusable bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	src, hasSrc := sourceKeyOf(keys)
@@ -284,16 +324,17 @@ func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal 
 			continue
 		}
 		if l.bytes[k]+n > c {
-			return refuse(k, c, k.scope != scopeSource), false
+			within := k.scope != scopeSource && (!hasSrc || srcHeld+n <= l.fairShareLocked(k, c, srcHeld))
+			return refuse(k, c, k.scope != scopeSource), false, within
 		}
-		if k.scope == scopeSource || !hasSrc || vouched {
+		if k.scope == scopeSource || !hasSrc {
 			continue
 		}
-		if l.bytes[k]+n > pendingBytesSoftLimit(c) && srcHeld+n > l.fairShareLocked(k, c, srcHeld) {
+		if why := l.fairRefusalLocked(k, c, srcHeld, n, vouched); why != "" {
 			e := refuse(k, c, true)
 			e.Source = src.source
-			e.Limit = "fair share of " + e.Limit
-			return e, true
+			e.Limit = why + e.Limit
+			return e, true, false
 		}
 	}
 	if hasSrc && srcHeld == 0 {
@@ -304,7 +345,7 @@ func (l *limiter) reserveBytes(keys []countKey, n int64, vouched bool) (refusal 
 		l.bytes[k] += n
 	}
 	l.publishPendingBytesLocked()
-	return nil, false
+	return nil, false, false
 }
 
 func (l *limiter) releaseBytes(keys []countKey, n int64) {
@@ -415,8 +456,12 @@ func (l *limiter) pendingBytesRefusal(ep endpoint) *LimitError {
 			if l.bytes[k] < c {
 				continue
 			}
-		case hasSrc && !vouched && l.bytes[k] >= pendingBytesSoftLimit(c) && srcHeld > l.fairShareLocked(k, c, srcHeld):
-			limit = "fair share of " + limit
+		case hasSrc:
+			why := l.fairRefusalLocked(k, c, srcHeld, 1, vouched)
+			if why == "" {
+				continue
+			}
+			limit = why + limit
 		default:
 			continue
 		}
@@ -468,22 +513,27 @@ func (l *limiter) receiveBudget(conn net.Conn) byteBudget {
 // over a carrier pipe -- had bytes refused for capacity, which closed it or
 // its pipe.
 func (l *limiter) closedForCapacity(conn net.Conn) bool {
+	now := time.Now()
 	if t := pipeTicketOf(conn); t != nil {
-		return t.acct != nil && t.acct.capacity.Load()
+		if t.acct == nil {
+			return false
+		}
+		at := t.acct.capacityAt.Load()
+		return at != 0 && now.Sub(time.Unix(0, at)) < capacityExcuseWindow
 	}
-	_, ok := l.capacityClosed.Load(conn)
-	return ok
+	v, ok := l.capacityClosed.Load(conn)
+	return ok && now.Sub(v.(time.Time)) < capacityExcuseWindow
 }
 
-// capacityClosedMemory is how long a TCP connection refused bytes for
-// capacity is remembered, for the audit events about its end.
-const capacityClosedMemory = time.Minute
+// forgetCapacityClosed forgets a TCP connection refused for capacity, once
+// the event about its end is handled.
+func (l *limiter) forgetCapacityClosed(conn net.Conn) { l.capacityClosed.Delete(conn) }
 
 // sweepCapacityClosed forgets the connections refused for capacity long
 // enough ago.
 func (l *limiter) sweepCapacityClosed(now time.Time) {
 	l.capacityClosed.Range(func(k, v any) bool {
-		if t, _ := v.(time.Time); now.Sub(t) >= capacityClosedMemory {
+		if t, _ := v.(time.Time); now.Sub(t) >= capacityExcuseWindow {
 			l.capacityClosed.Delete(k)
 		}
 		return true

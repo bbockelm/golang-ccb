@@ -127,7 +127,7 @@ func sendGarbage(t *testing.T, md *carrier.MuxDialer) {
 func TestCarrierPipeOutcomesScoreTheSource(t *testing.T) {
 	for _, scheme := range []string{"ws", "https"} {
 		t.Run(scheme, func(t *testing.T) {
-			srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
+			srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) { c.anyIdentityVouches = true })
 			url := wsURL
 			if scheme == "https" {
 				url = pollURL(wsURL)

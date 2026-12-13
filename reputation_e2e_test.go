@@ -43,6 +43,9 @@ func newBubbleBroker(t *testing.T, lim Limits) *bubbleBroker {
 		Limits:         lim,
 		Logger:         slog.New(b.log),
 		LockoutJournal: b.journal,
+		// The scenarios register without credentials and are about what a
+		// registration's vouching does, not who may vouch.
+		anyIdentityVouches: true,
 	})
 	if err != nil {
 		t.Fatal(err)

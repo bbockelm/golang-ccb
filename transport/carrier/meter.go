@@ -57,8 +57,9 @@ type meter struct {
 	// Parser state, used only by Read, which yamux calls from one goroutine.
 	hdr     [yamuxHeaderLen]byte
 	hdrN    int
-	payload uint32         // payload bytes of the current data frame still to come
-	target  *meteredStream // the stream they count against; nil for none
+	payload uint32           // payload bytes of the current data frame still to come
+	target  *meteredStream   // the stream they count against; nil for none
+	touched []*meteredStream // the streams this read charged, for Read
 
 	// stopped is set once the pipe is authorized, or the budget refused:
 	// from then on nothing is counted. Read and consumed check it first,
@@ -72,7 +73,12 @@ type meter struct {
 }
 
 type meteredStream struct {
+	id uint32
+	// held is what the stream holds that the meter has reserved; pending is
+	// what the read being counted adds, not yet reserved. Only held is
+	// released by a read from the stream or by a close.
 	held        int64
+	pending     int64
 	localClosed bool
 	peerClosed  bool
 }
@@ -96,6 +102,7 @@ func (m *meter) Read(p []byte) (int, error) {
 		m.mu.Unlock()
 		return n, err
 	}
+	m.touched = m.touched[:0]
 	charge, release, perr := m.parse(p[:n])
 	m.mu.Unlock()
 	if perr != nil {
@@ -108,7 +115,20 @@ func (m *meter) Read(p []byte) (int, error) {
 			return 0, rerr
 		}
 	}
+	// Reserved: the read's charges now count as held, except for a stream
+	// closed at both ends meanwhile, whose share is released at once.
 	m.mu.Lock()
+	for _, st := range m.touched {
+		if st.pending == 0 {
+			continue
+		}
+		if m.streams[st.id] == st {
+			st.held += st.pending
+		} else {
+			release += st.pending
+		}
+		st.pending = 0
+	}
 	m.outstanding += charge - release
 	m.mu.Unlock()
 	if release > 0 {
@@ -132,14 +152,18 @@ func (m *meter) abandon() {
 }
 
 // parse follows the framing through b, returning the payload bytes to
-// reserve and the bytes held by streams reset or closed by both ends, to
-// release. The caller holds m.mu.
+// reserve, which it adds to their streams' pending, and the bytes of streams
+// reset or closed by both ends, to release once the charge is reserved. The
+// caller holds m.mu.
 func (m *meter) parse(b []byte) (charge, release int64, err error) {
 	for len(b) > 0 {
 		if m.payload > 0 {
 			k := min(uint32(len(b)), m.payload)
 			if m.target != nil {
-				m.target.held += int64(k)
+				if m.target.pending == 0 {
+					m.touched = append(m.touched, m.target)
+				}
+				m.target.pending += int64(k)
 				charge += int64(k)
 			}
 			m.payload -= k
@@ -163,7 +187,7 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 			if len(m.streams) >= maxMeteredStreams {
 				return charge, release, errTooManyStreams
 			}
-			s = &meteredStream{}
+			s = &meteredStream{id: id}
 			m.streams[id] = s
 		}
 		m.target = nil
@@ -176,14 +200,16 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 		switch {
 		case flags&yamuxFlagRST != 0:
 			// yamux drops the stream and what it buffered.
-			release += m.forget(id, s)
+			release += m.forget(id, s) + s.pending
+			s.pending = 0
 			m.target = nil
 		case flags&yamuxFlagFIN != 0:
 			s.peerClosed = true
 			if s.localClosed {
 				// Closed at both ends: yamux drops the stream, and with it
 				// whatever it holds once the broker stops reading.
-				release += m.forget(id, s)
+				release += m.forget(id, s) + s.pending
+				s.pending = 0
 				m.target = nil
 			}
 		}

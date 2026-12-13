@@ -335,6 +335,11 @@ type Config struct {
 
 	// Logger is used for operational logging (default slog.Default()).
 	Logger *slog.Logger
+
+	// anyIdentityVouches, for tests, lets a registration or an authorized
+	// carrier pipe vouch for its source whatever identity authenticated,
+	// or none: the test harness has no real credentials.
+	anyIdentityVouches bool
 }
 
 // SSHCarrierConfig configures an ssh:// carrier.
@@ -862,9 +867,25 @@ func (s *Server) notePipeAuthorized(c *cedarserver.Conn) {
 		return
 	}
 	conn := c.Stream.GetConnection()
+	if t := pipeTicketOf(conn); t != nil {
+		t.commandAuthorizes(s.vouchesAs(c))
+	}
 	if _, onPipe := carrier.PipeIDOf(conn); onPipe && carrier.AuthorizePipe(conn) {
 		s.log.Debug("carrier pipe authorized", "remote", c.RemoteAddr, "user", c.Negotiation.User)
 	}
+}
+
+// vouchesAs reports whether a registration or pipe authorization on c
+// vouches for its source: its peer authenticated as a real identity.
+func (s *Server) vouchesAs(c *cedarserver.Conn) bool {
+	return s.cfg.anyIdentityVouches || negotiatedRealIdentity(c)
+}
+
+// negotiatedRealIdentity reports whether c's peer authenticated as a real
+// identity, as vouches judges an audit event.
+func negotiatedRealIdentity(c *cedarserver.Conn) bool {
+	n := c.Negotiation
+	return n != nil && n.Authentication && realIdentity(n.User, string(n.NegotiatedAuth))
 }
 
 // peerIP extracts the IP from a "host:port" peer address, returning nil if it
@@ -1046,9 +1067,12 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	if reused {
 		s.stats.inc(statReconnects)
 	}
-	// A source holding a registration is never locked out: it is vouched for
-	// while the registration lives and for a while after.
-	defer s.limits.rep.registered(ep)()
+	// A source holding a registration made as a real identity (not
+	// anonymous, unmapped or CLAIMTOBE) is never locked out: it is vouched
+	// for while the registration lives and for a while after.
+	if s.vouchesAs(c) {
+		defer s.limits.rep.registered(ep)()
+	}
 	// The command is answered; the registration it opened lives for days, and
 	// a span is exported only when it ends.
 	c.FinishTrace()

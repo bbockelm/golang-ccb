@@ -205,15 +205,22 @@ func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
 
 // observeConn is observe for an event about conn, nil when cedar did not
 // say. A handshake cut off part-way on a connection, or a stream of a pipe,
-// that the broker closed for capacity is the broker's doing: it is not
-// scored, whatever its source holds.
+// just refused bytes at a class's or the broker's cap while its source held
+// no more than its fair share is the broker's doing: it is not scored,
+// whatever its source holds.
 func (r *reputation) observeConn(l *limiter, conn net.Conn, e audit.Event) {
 	if vouches(e) {
 		r.vouch(l.eventEndpoint(conn, e))
 		return
 	}
 	p, ok := penaltyFor(e)
-	if !ok || (p.saturable && conn != nil && l.closedForCapacity(conn)) {
+	excused := ok && p.saturable && conn != nil && l.closedForCapacity(conn)
+	if conn != nil && (e.Type == audit.HandshakeFailed || e.Type == audit.SessionResumeFailed) {
+		// The connection's pending phase is over: nothing more about it
+		// needs excusing.
+		l.forgetCapacityClosed(conn)
+	}
+	if !ok || excused {
 		return
 	}
 	r.score(l.eventEndpoint(conn, e), p)

@@ -215,6 +215,21 @@ type pipeTicket struct {
 	unauthKey      srcKey
 	releaseReg     func()
 	admitted       time.Time // zero when the pipe counted against nothing
+	// byCommand marks a pipe authorized by a command over it rather than by
+	// a verified token, and realIdentity whether that command's peer
+	// authenticated as a real identity (see realIdentity). Only a real
+	// identity, or a token, vouches for the pipe's source.
+	byCommand, realIdentity bool
+}
+
+// commandAuthorizes records, before the pipe is authorized by a command
+// over it, whether the command's peer authenticated as a real identity.
+func (t *pipeTicket) commandAuthorizes(real bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.authorized {
+		t.byCommand, t.realIdentity = true, real
+	}
 }
 
 // Reserve and Release count the bytes the pipe's transport holds for it
@@ -228,8 +243,10 @@ func (t *pipeTicket) isAuthorized() bool {
 	return t.authorized
 }
 
-// Authorized ends the pipe's pending phase and vouches for its source for as
-// long as it stays open, and for the class's VouchTime after.
+// Authorized ends the pipe's pending phase. A pipe authorized by a verified
+// token, or by a command from a real identity, vouches for its source for as
+// long as it stays open, and for the class's VouchTime after; one authorized
+// by CLAIMTOBE, say, does not.
 func (t *pipeTicket) Authorized() {
 	t.mu.Lock()
 	if t.authorized || t.done {
@@ -238,7 +255,7 @@ func (t *pipeTicket) Authorized() {
 	}
 	t.authorized = true
 	t.releaseHeldLocked()
-	if !t.ep.exempt && t.ep.addr.IsValid() {
+	if !t.ep.exempt && t.ep.addr.IsValid() && (!t.byCommand || t.realIdentity) {
 		t.releaseReg = t.a.lim.rep.registered(t.ep)
 	}
 	t.mu.Unlock()

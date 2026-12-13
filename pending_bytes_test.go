@@ -311,9 +311,9 @@ func refusedAdmission(t *testing.T, lm *limiter, ip string, scope limitScope) {
 
 // A new connection or pipe is refused while its source holds its whole byte
 // cap, and, from seven eighths of the class's or the broker's cap, while the
-// source holds more than its fair share and is not vouched for. A source
-// holding nothing, or no more than its share, is admitted, even at a full
-// cap. Every refusal is busy and scores nothing.
+// source holds more than its fair share (twice it if vouched for), or more
+// than 1 MiB with the cap fifteen sixteenths full. A source holding nothing
+// is admitted. Every refusal is busy and scores nothing.
 func TestPendingBytesAdmission(t *testing.T) {
 	lm, _, _ := newRepLimiter(t, byteLimits())
 	a1 := lm.newByteAccount(ep("198.51.100.1"), "")
@@ -323,32 +323,34 @@ func TestPendingBytesAdmission(t *testing.T) {
 	refusedAdmission(t, lm, "198.51.100.1", scopeSource)
 	admitOK(t, lm, "198.51.100.2")
 
-	// The class at its whole cap, 250 MiB. Three sources hold bytes; a fair
-	// share is 250/4 MiB for each, and 250/5 for a source holding nothing.
+	// The class (250 MiB) past seven eighths (218.75 MiB). Three sources
+	// hold bytes: a fair share is 250/4 MiB for each, 250/5 for a newcomer.
 	a1.Release(1 * mib) // 99 MiB: under its own cap, over its share
 	a2 := lm.newByteAccount(ep("198.51.100.2"), "")
 	mustReserve(t, a2, 100*mib)
 	a3 := lm.newByteAccount(ep("198.51.100.3"), "")
-	mustReserve(t, a3, 51*mib)
+	mustReserve(t, a3, 19*mib) // 218 MiB
+	mustReserve(t, a3, 2*mib)  // 220 MiB: past it, within its share
 	refusedAdmission(t, lm, "198.51.100.1", scopeClass)
-	admitOK(t, lm, "198.51.100.3") // 51 MiB: within its share
+	admitOK(t, lm, "198.51.100.3") // 21 MiB: within its share
 	admitOK(t, lm, "198.51.100.4") // nothing
-	refusedAt(t, lm.newByteAccount(ep("198.51.100.4"), "").Reserve(1), scopeClass, true)
-
-	// Under seven eighths (218.75 MiB), no one is over a share.
-	a3.Release(32 * mib) // 218 MiB
-	admitOK(t, lm, "198.51.100.1")
-	mustReserve(t, a3, 2*mib) // 220 MiB
-	refusedAdmission(t, lm, "198.51.100.1", scopeClass)
 	vouch := lm.rep.registered(ep("198.51.100.1"))
-	admitOK(t, lm, "198.51.100.1") // vouched for
+	admitOK(t, lm, "198.51.100.1") // vouched for: twice its share
 	vouch()
 
-	// The broker: 220 MiB in the default class, then class OTHER.
+	// Fifteen sixteenths (234.375 MiB) are kept for sources holding little.
+	mustReserve(t, a3, 14*mib) // 234 MiB
+	refusedAt(t, a3.Reserve(1*mib), scopeClass, true)
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.5"), ""), 1*mib) // 235 MiB
+	refusedAdmission(t, lm, "198.51.100.3", scopeClass)
+	admitOK(t, lm, "198.51.100.6")
+
+	// The broker: 235 MiB in the default class, then class OTHER.
 	a4 := lm.newByteAccount(ep("203.0.113.1"), "")
-	mustReserve(t, a4, 99*mib) // 319 MiB
+	mustReserve(t, a4, 99*mib) // 334 MiB
 	a5 := lm.newByteAccount(ep("203.0.113.2"), "")
-	mustReserve(t, a5, 40*mib) // 359 MiB: past 350, and within its share
+	mustReserve(t, a5, 16*mib) // 350 MiB: seven eighths
+	mustReserve(t, a5, 1*mib)  // past it, within its share
 	refusedAdmission(t, lm, "203.0.113.1", scopeTotal)
 	admitOK(t, lm, "203.0.113.9")
 
@@ -358,8 +360,9 @@ func TestPendingBytesAdmission(t *testing.T) {
 }
 
 // Past seven eighths of a cap, a source over its fair share is refused more
-// bytes, as busy and unscored, unless it is vouched for; a source within its
-// share still gets them, up to the cap.
+// bytes, as busy and unscored; a vouched-for source may hold twice its share
+// and no more. A source within its share still gets them, up to fifteen
+// sixteenths of the cap; past that only a source holding 1 MiB or less does.
 func TestFairShareReserve(t *testing.T) {
 	lm, _, _ := newRepLimiter(t, byteLimits())
 	hog := lm.newByteAccount(ep("198.51.100.1"), carrierDetail)
@@ -373,13 +376,15 @@ func TestFairShareReserve(t *testing.T) {
 	if lv := repLevel(lm, "198.51.100.1", trackProbe); lv != 0 {
 		t.Fatalf("a refusal for fair share scored %v", lv)
 	}
-	mustReserve(t, small, 10*mib)
+	mustReserve(t, small, 10*mib) // 229 MiB
 	newcomer := lm.newByteAccount(ep("198.51.100.4"), "")
-	mustReserve(t, newcomer, 10*mib) // 240 MiB
+	mustReserve(t, newcomer, 1*mib) // 230 MiB
 	vouch := lm.rep.registered(ep("198.51.100.1"))
 	defer vouch()
-	mustReserve(t, hog, 1*mib)                               // vouched for
-	refusedAt(t, newcomer.Reserve(20*mib), scopeClass, true) // the cap itself
+	mustReserve(t, hog, 1*mib)                                       // 100 MiB: twice a share of 250/5
+	refusedAt(t, hog.Reserve(1*mib), scopeSource, false)             // its own cap
+	refusedAt(t, small.Reserve(5*mib), scopeClass, true)             // 236 MiB: past fifteen sixteenths
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.5"), ""), 1*mib) // a newcomer still may
 }
 
 // The fair share of a cap is the cap over one more than the sources holding
@@ -582,8 +587,8 @@ func TestByteCapRefusalSchedules(t *testing.T) {
 		last = d
 	}
 	mustReserve(t, lm.newByteAccount(ep("198.51.100.2"), ""), 99*mib)
-	mustReserve(t, lm.newByteAccount(ep("198.51.100.3"), ""), 51*mib)
-	_, err := a.admit("198.51.100.2:1") // over its share of a full class
+	mustReserve(t, lm.newByteAccount(ep("198.51.100.3"), ""), 20*mib) // 219 MiB: past seven eighths
+	_, err := a.admit("198.51.100.2:1")                               // over its share
 	var le *LimitError
 	if !errors.As(err, &le) || le.Scope != scopeClass.String() || !wscarrier.Busy(err) {
 		t.Fatalf("admit = %v, want a busy per-class pending-bytes refusal", err)
@@ -658,8 +663,110 @@ func TestCapacityClosureIsNotScored(t *testing.T) {
 	if r := repReasons(lm, "198.51.100.3", trackProbe); r[reasonPartial] != 1 {
 		t.Fatalf("another connection from the same source was excused: %v", r)
 	}
-	lm.sweepCapacityClosed(time.Now().Add(capacityClosedMemory))
 	if lm.closedForCapacity(refusedConn) {
-		t.Fatal("a connection refused for capacity is remembered past capacityClosedMemory")
+		t.Fatal("a connection refused for capacity is remembered after the event about its end")
 	}
+	swept := connFrom("198.51.100.5")
+	refusedAt(t, lm.receiveBudget(swept).Reserve(1000), scopeClass, true)
+	lm.sweepCapacityClosed(time.Now().Add(capacityExcuseWindow))
+	if lm.closedForCapacity(swept) {
+		t.Fatal("a connection refused for capacity is remembered past capacityExcuseWindow")
+	}
+
+	// The excuse is for the handshake the refusal cut off, not the pipe's
+	// life: past the window, a cut-off handshake on it scores again.
+	refusedTk.acct.capacityAt.Store(time.Now().Add(-capacityExcuseWindow).UnixNano())
+	lm.rep.observeConn(lm, refusedSt, partial)
+	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonPartial] != 1 {
+		t.Fatalf("a pipe refused for capacity long ago was still excused: %v", r)
+	}
+}
+
+// A source refused for its fair share is the pressure, not its victim: its
+// cut-off handshakes still score, and so do those of a source refused at the
+// class's cap while over its share.
+func TestFairShareRefusalIsNotExcused(t *testing.T) {
+	l := lockoutLimits(BanEnforce)
+	l.Default.MaxPendingBytes = 64 * mib
+	l.Default.MaxPendingBytesClass = 16 * mib
+	a, lm, _ := newAdmitter(t, l, 0)
+	ps := newPipeStreams(t)
+	partial := audit.Event{Type: audit.HandshakeFailed, Outcome: audit.Failure, Stage: audit.StageCommand,
+		Reason: audit.ReasonIO, Opening: []byte{1, 0, 0, 0, 16}}
+	for i := 10; i < 14; i++ {
+		mustReserve(t, lm.newByteAccount(ep(fmt.Sprintf("198.51.100.%d", i)), ""), 1*mib)
+	}
+	heavy := mustAdmit(t, a, "198.51.100.1:1")
+	st, _ := ps.stream(t, heavy)
+	for heavy.Reserve(64<<10) == nil {
+	}
+	for range 3 {
+		lm.rep.observeConn(lm, st, partial)
+	}
+	if r := repReasons(lm, "198.51.100.1", trackProbe); r[reasonPartial] != 3 {
+		t.Fatalf("the source over its fair share went unscored for cut-off handshakes: %v", r)
+	}
+
+	// Refused at the class's cap itself while over its share: the same.
+	l2 := lockoutLimits(BanEnforce)
+	l2.Default.MaxPendingBytesClass = 8 * mib
+	a2, lm2, _ := newAdmitter(t, l2, 0)
+	mustReserve(t, lm2.newByteAccount(ep("198.51.100.20"), ""), 3*mib)
+	big := mustAdmit(t, a2, "198.51.100.21:1")
+	bigSt, _ := newPipeStreams(t).stream(t, big)
+	if err := big.Reserve(4 * mib); err != nil { // 7 MiB: up to seven eighths
+		t.Fatal(err)
+	}
+	refusedAt(t, big.Reserve(2*mib), scopeClass, true) // past the cap, over a share of 8/3 MiB
+	lm2.rep.observeConn(lm2, bigSt, partial)
+	if r := repReasons(lm2, "198.51.100.21", trackProbe); r[reasonPartial] != 1 {
+		t.Fatalf("a source over its share, refused at the class's cap, was excused: %v", r)
+	}
+}
+
+// Sources ramping up a read at a time cannot together fill the class: the
+// last sixteenth is kept for sources holding little, so one holding nothing
+// still gets its first bytes.
+func TestFairShareRampLeavesRoom(t *testing.T) {
+	l := DefaultLimits()
+	lm, _, _ := newRepLimiter(t, l)
+	fill := func(ip string) {
+		a := lm.newByteAccount(ep(ip), carrierDetail)
+		for a.Reserve(64<<10) == nil {
+		}
+	}
+	for i := 1; i <= 6; i++ {
+		fill(fmt.Sprintf("198.51.100.%d", i))
+	}
+	// Each may hold up to 1 MiB of the last sixteenth, once its share is
+	// that small; the rest stays free.
+	if held := bytesHeld(lm, scopeClass, defaultClassName, ""); held > pendingBytesNewcomerLimit(l.Default.MaxPendingBytesClass)+6*pendingBytesFairFloor {
+		t.Fatalf("six ramping sources took the class to %d of %d", held, l.Default.MaxPendingBytesClass)
+	}
+	mustReserve(t, lm.newByteAccount(ep("203.0.113.20"), carrierDetail), 64<<10)
+}
+
+// A vouched-for source may hold twice its fair share past seven eighths, not
+// the whole of its own cap: with two other full sources it does not fill the
+// class, and a source holding nothing still gets bytes.
+func TestVouchedSourceGetsABoundedShare(t *testing.T) {
+	l := DefaultLimits()
+	lm, _, _ := newRepLimiter(t, l)
+	fill := func(ip string) int64 {
+		a := lm.newByteAccount(ep(ip), carrierDetail)
+		var got int64
+		for a.Reserve(64<<10) == nil {
+			got += 64 << 10
+		}
+		return got
+	}
+	fill("198.51.100.1")
+	fill("198.51.100.2")
+	release := lm.rep.registered(ep("198.51.100.3"))
+	defer release()
+	got := fill("198.51.100.3")
+	if got >= l.Default.MaxPendingBytes {
+		t.Fatalf("a vouched source took its whole own cap (%d) past seven eighths", got)
+	}
+	mustReserve(t, lm.newByteAccount(ep("203.0.113.20"), ""), 64<<10)
 }
