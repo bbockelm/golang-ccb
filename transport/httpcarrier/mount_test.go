@@ -61,8 +61,12 @@ func TestMountedOnTheWebSocketListener(t *testing.T) {
 	if _, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: "ws://" + base, Unauthenticated: true, Proxy: wscarrier.NoProxy}); err == nil {
 		t.Fatal("a WebSocket got a slot the HTTPS session holds")
 	}
-	// ... and so is another HTTPS session.
-	_, err = Dial(ctx, DialConfig{URL: "http://" + base, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+	// ... and so is another HTTPS session. Dial retries a busy SYN for a while;
+	// a short budget, and a context of its own, keep that from using up the
+	// time the steps after it need.
+	refusedCtx, refusedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer refusedCancel()
+	_, err = Dial(refusedCtx, DialConfig{URL: "http://" + base, Unauthenticated: true, Proxy: wscarrier.NoProxy, synRetryBudget: time.Millisecond})
 	var se *StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || !se.FromBroker {
 		t.Fatalf("a second HTTPS session: %v, want 503 from the broker", err)
