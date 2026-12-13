@@ -398,6 +398,10 @@ func newRequest(ctx context.Context, u, key string, body []byte) (*http.Request,
 
 const contentType = "application/octet-stream"
 
+// maxRetryAfterSecs caps the Retry-After the client records, so a large value
+// cannot overflow a time.Duration.
+const maxRetryAfterSecs = 3600
+
 // statusError returns nil for a 200 from the broker, and otherwise describes
 // the answer. A 200 without the marker is something in the path pretending
 // (a captive portal, a proxy's block page served as success).
@@ -408,7 +412,7 @@ func statusError(u string, resp *http.Response, body []byte) error {
 	}
 	e := &StatusError{URL: u, StatusCode: resp.StatusCode, FromBroker: fromBroker, Location: resp.Header.Get("Location")}
 	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-		e.RetryAfter = time.Duration(secs) * time.Second
+		e.RetryAfter = time.Duration(min(secs, maxRetryAfterSecs)) * time.Second
 	}
 	if fromBroker {
 		if frames, err := decodeAll(body); err == nil {

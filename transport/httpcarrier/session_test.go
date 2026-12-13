@@ -566,3 +566,20 @@ func TestHeartbeatIntervalHasAFloor(t *testing.T) {
 		}
 	})
 }
+
+// A Retry-After too large for a time.Duration is recorded as an hour, not as
+// a negative or wrapped wait.
+func TestRetryAfterIsCapped(t *testing.T) {
+	for _, h := range []string{"9223372036", "18446744073"} {
+		resp := &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}}
+		resp.Header.Set(wscarrier.MarkerHeader, "1")
+		resp.Header.Set("Retry-After", h)
+		var se *StatusError
+		if !errors.As(statusError("https://broker/ccb/tunnel", resp, nil), &se) {
+			t.Fatalf("Retry-After %s: not a StatusError", h)
+		}
+		if want := time.Duration(maxRetryAfterSecs) * time.Second; se.RetryAfter != want {
+			t.Errorf("Retry-After %s recorded as %v, want %v", h, se.RetryAfter, want)
+		}
+	}
+}
