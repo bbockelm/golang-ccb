@@ -513,3 +513,35 @@ func TestCarrierChurnWindowFollowsProbation(t *testing.T) {
 		t.Fatalf("churn window %v with the probation off, want none", w)
 	}
 }
+
+// Through a real broker with a probation shorter than the default: a pipe
+// the probation closes counts as churn, unless the broker is saturated at
+// the time, when its own deadline may be why the pipe was not authorized.
+func TestCarrierProbationClosesSpendChurnUnlessCrowded(t *testing.T) {
+	lim := DefaultLimits()
+	lim.Default.PipeChurn = Rate{PerSecond: 0.001, Burst: 5}
+	srv, wsURL := startAdmissionBroker(t, lim, func(c *Config) {
+		c.CarrierPipeProbation = 500 * time.Millisecond
+		c.CarrierPipeFirstBytesOff = true
+	})
+	if w := srv.pipes.churnWindow; w != 500*time.Millisecond+churnSlack {
+		t.Fatalf("churn window %v, want the configured probation's %v", w, 500*time.Millisecond+churnSlack)
+	}
+	var saturated atomic.Bool
+	saturated.Store(true)
+	srv.limits.rep.setSaturated(func(endpoint) bool { return saturated.Load() })
+	md := openPipe(t, wsURL)
+	waitUntil(t, "the probation to close the pipe", md.Closed)
+	waitUntil(t, "the broker to return the pipe's ticket", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
+	if tokens := churnTokens(srv.limits, "127.0.0.1"); tokens < 4.9 {
+		t.Fatalf("%.2f of 5 tokens left after a pipe the probation closed while the broker was saturated, want all", tokens)
+	}
+	saturated.Store(false)
+	md = openPipe(t, wsURL)
+	waitUntil(t, "the probation to close the pipe", md.Closed)
+	waitUntil(t, "the pipe's churn to be spent", func() bool { return churnTokens(srv.limits, "127.0.0.1") < 4.1 })
+	// Had the first pipe spent too, by now two would have.
+	if tokens := churnTokens(srv.limits, "127.0.0.1"); tokens < 3.9 {
+		t.Fatalf("%.2f of 5 tokens left, want 4: only the pipe closed while the broker was not saturated spends", tokens)
+	}
+}

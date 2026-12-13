@@ -20,8 +20,9 @@ import (
 // until its peer is authorized or it closes. One that was established --
 // not refused by the broker after admission -- and closes before it is
 // authorized, within churnWindow of being established, spends a token of
-// its source's pipe churn, unless the source is excused
-// (reputation.churnExempt). While it is not authorized, CEDAR outcomes
+// its source's pipe churn (limiter.spendPipeChurn): the larger budget while
+// a real identity vouches for the source, and nothing for a pipe the
+// broker's own deadline closed while the broker may be the slow one. While it is not authorized, CEDAR outcomes
 // on its streams are scored against that address; once it is, the address is
 // vouched for as by a live registration, and its streams count against their
 // class only, since one pipe then fronts a whole cluster.
@@ -81,7 +82,9 @@ type pipeAdmitter struct {
 	// churnWindow is how soon after it is established a pipe that closes
 	// unauthorized spends its source's pipe churn: a pipe that lived longer
 	// is not churn. 0 spends none, as with the probation off, where pipes
-	// that are never authorized are expected.
+	// that are never authorized are expected. The server sets it from the
+	// configured probation (Server.pipeProbation); newPipeAdmitter's is for
+	// the default probation.
 	churnWindow time.Duration
 
 	mu     sync.Mutex
@@ -210,6 +213,16 @@ func (a *pipeAdmitter) silent(pipe net.Conn) {
 	}
 }
 
+// expired is carrier.PipeHooks.Expired: the broker's own deadline is
+// closing the pipe.
+func (a *pipeAdmitter) expired(pipe net.Conn) {
+	if t := ticketOfPipe(pipe); t != nil {
+		t.mu.Lock()
+		t.brokerClosed = true
+		t.mu.Unlock()
+	}
+}
+
 // overrun is carrier.PipeHooks.Overrun.
 func (a *pipeAdmitter) overrun(pipe net.Conn) {
 	if t := ticketOfPipe(pipe); t != nil && !t.isAuthorized() {
@@ -241,6 +254,7 @@ type pipeTicket struct {
 	authorized     bool
 	done           bool
 	established    time.Time // when the pipe was established; zero if it never was
+	brokerClosed   bool      // the broker's own deadline closed it (expired)
 	releasePending func()
 	holdsUnauth    bool
 	unauthKey      srcKey
@@ -304,8 +318,9 @@ func (t *pipeTicket) Established() {
 
 // Done returns whatever the pipe still holds. A pipe that was established
 // and closed within the admitter's churnWindow, before it was authorized,
-// spends a token of its source's pipe churn; one the broker refused after
-// admitting it does not.
+// spends a token of its source's pipe churn (limiter.spendPipeChurn, which
+// knows whether the broker's deadline or the peer closed it); one the
+// broker refused after admitting it does not.
 func (t *pipeTicket) Done() {
 	t.mu.Lock()
 	if t.done {
@@ -313,10 +328,14 @@ func (t *pipeTicket) Done() {
 		return
 	}
 	t.done = true
-	// A pipe closed because the broker refused it bytes for capacity
-	// (pending_bytes.go) did not churn: the broker closed it.
 	churned := !t.authorized && !t.established.IsZero() && t.a.churnWindow > 0 &&
-		time.Since(t.established) <= t.a.churnWindow && !t.acct.refusedForCapacity()
+		time.Since(t.established) <= t.a.churnWindow
+	brokerClosed := t.brokerClosed
+	// A pipe closed because the broker refused it bytes at a class's or the
+	// broker's cap (pending_bytes.go) was closed by the broker, and the
+	// refusal is itself the crowding spendPipeChurn excuses a broker-closed
+	// pipe for: it spends nothing.
+	capacity := t.acct.refusedForCapacity()
 	t.releaseHeldLocked()
 	reg := t.releaseReg
 	t.releaseReg = nil
@@ -324,8 +343,8 @@ func (t *pipeTicket) Done() {
 	if reg != nil {
 		reg()
 	}
-	if churned {
-		t.a.lim.spendPipeChurn(t.ep)
+	if churned && !capacity {
+		t.a.lim.spendPipeChurn(t.ep, brokerClosed)
 	}
 }
 

@@ -142,11 +142,16 @@ not refused by the broker itself, at a session limit, for its token, or at
 the HTTPS limits -- and closed before it was authorized, within the
 probation (`CCB_CARRIER_PIPE_PROBATION`) plus 10 s of being established. A
 pipe that lived longer is not churn, and with the probation off no pipe
-spends. A source spends nothing while the broker's own pending connections
-are high, for a minute after it hit its pending cap (the broker may be the
-slow one), or while it is vouched for (see [Vouching](#vouching)): one
-inside broker authorized behind a shared address keeps failing neighbours
-from closing the rest out. An inside broker whose pipe is authorized
+spends. A pipe the broker itself closed -- its probation or first-bytes
+deadline -- spends nothing while the broker's own pending connections are
+high or for a minute after the source hit its pending cap, since the broker
+may be the slow one; a pipe its peer closed always spends. A source that
+ran a command as a real identity (not `CLAIMTOBE`, anonymous or unmapped;
+see [Vouching](#vouching)) within `CCB_LIMIT_VOUCH_TIME` draws on a
+budget of four times the rate and burst, so failing neighbours behind a
+shared address do not close out the inside brokers that authorize; a
+registration alone, whose identity is whatever the pool accepts, does not
+earn it. An inside broker whose pipe is authorized
 reconnects as often as it needs to; a source that opens pipes and drops
 them is refused new ones once its burst is spent, until the bucket refills.
 The bucket goes at most one burst below empty, so such a source waits at
