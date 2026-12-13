@@ -49,7 +49,10 @@ func startNoTokenBroker(t *testing.T, sec func() *security.SecurityConfig, proba
 		CarrierInner:           ln,
 		CarrierUnauthenticated: true,
 		CarrierPipeProbation:   probation,
-		Logger:                 slog.New(slog.DiscardHandler),
+		// So CCB_PROXY_CONNECT is served, and can authorize a pipe.
+		OutboundProxy:           true,
+		OutboundTargetAllowlist: []string{"127.0.0.1/32"},
+		Logger:                  slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -108,20 +111,26 @@ func pipeAfterCommand(t *testing.T, url string, sec *security.SecurityConfig, co
 
 // Without a token, a carrier pipe is kept past its probation only once a
 // command over it is authorized at DAEMON or an ADVERTISE level by a peer that
-// authenticated: CCB_REGISTER counts; a READ-level CCB_REQUEST does not, nor
-// does a register on a session that did not authenticate.
+// authenticated: CCB_REGISTER and CCB_PROXY_CONNECT count -- the latter is all
+// an inside broker that only tunnels out ever sends -- while a READ-level
+// CCB_REQUEST does not, nor does a register on a session that did not
+// authenticate.
 func TestPipeProbationRequiresAnAuthorizedCommand(t *testing.T) {
 	const probation = time.Second
 	authURL := startNoTokenBroker(t, claimSec, probation)
 	openURL := startNoTokenBroker(t, plaintextSec, probation)
 
 	registered := pipeAfterCommand(t, authURL, claimSec(), ccb.CommandRegister)
+	proxied := pipeAfterCommand(t, authURL, claimSec(), ccb.CommandProxyConnect)
 	requested := pipeAfterCommand(t, authURL, claimSec(), ccb.CommandRequest)
 	unauthenticated := pipeAfterCommand(t, openURL, plaintextSec(), ccb.CommandRegister)
 
 	time.Sleep(3 * probation) // past the probation, with room to act on it
 	if registered.Closed() {
 		t.Error("a pipe whose peer registered, authenticated, was closed by its probation")
+	}
+	if proxied.Closed() {
+		t.Error("a pipe whose peer sent an authenticated CCB_PROXY_CONNECT was closed by its probation")
 	}
 	if !requested.Closed() {
 		t.Error("a pipe whose only command was a READ-level CCB_REQUEST outlived its probation")
