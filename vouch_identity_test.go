@@ -100,7 +100,7 @@ func TestClaimedRegistrationDoesNotVouch(t *testing.T) {
 func TestPipeClaimedDoesNotVouch(t *testing.T) {
 	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
 	authorizedPipe(t, wsURL)
-	waitUntil(t, "the pipe to be authorized", func() bool { return pendingFrom(srv.limits, "127.0.0.1") == 0 })
+	waitUntil(t, "the pipe to be authorized", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
 	if repVouched(srv.limits, "127.0.0.1") {
 		t.Fatal("a pipe authorized as CLAIMTOBE vouched for its source")
 	}
@@ -202,7 +202,7 @@ func TestRealIdentityVouches(t *testing.T) {
 		if neg.NegotiatedAuth == security.AuthClaimToBe || neg.NegotiatedAuth == security.AuthNone {
 			t.Fatalf("the handshake negotiated %q, not a token", neg.NegotiatedAuth)
 		}
-		waitUntil(t, "the pipe to be authorized", func() bool { return pendingFrom(srv.limits, "127.0.0.1") == 0 })
+		waitUntil(t, "the pipe to be authorized", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
 		// The pipe itself holds the source's immunity, as a registration
 		// does, not only the command's own vouch.
 		if !repVouched(srv.limits, "127.0.0.1") || repLiveRegs(srv.limits, "127.0.0.1") != 1 {

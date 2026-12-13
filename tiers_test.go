@@ -437,6 +437,7 @@ type restartSim struct {
 	floodMax           int
 	siteRefusedByTier  int
 	siteRefusedByCap   int
+	siteRefusedOther   error
 	floodRefusedByTier int
 }
 
@@ -497,7 +498,9 @@ func (s *restartSim) tick(tick int, flood bool) {
 	}
 	s.floodHeld = append(s.floodHeld, held)
 	s.floodMax = max(s.floodMax, s.floodNow)
-	for range min(s.siteLeft, 1000) {
+	// The site's brokers come back as places free, as their Retry-After
+	// tells them, plus one each tick that finds none.
+	for range min(s.siteLeft, max(s.maxUnauth-s.listener, 0)+1) {
 		t, err := s.open("198.51.100.10:1", 4<<10)
 		if err != nil {
 			var le *LimitError
@@ -506,6 +509,8 @@ func (s *restartSim) tick(tick int, flood bool) {
 				s.siteRefusedByCap++
 			case errors.As(err, &le) && le.Scope == scopeTier.String():
 				s.siteRefusedByTier++
+			default:
+				s.siteRefusedOther = err
 			}
 			continue
 		}
@@ -558,7 +563,7 @@ func runRestart(t *testing.T, share, maxTicks int) (int, *restartSim) {
 func TestBigSiteRestartUnderFlood(t *testing.T) {
 	ticks, s := runRestart(t, DefaultUnknownShare, 2*probationTicks)
 	if ticks < 0 {
-		t.Fatalf("the site got %d of 10000 pipes in", s.siteDone)
+		t.Fatalf("the site got %d of 10000 pipes in; last other refusal: %v", s.siteDone, s.siteRefusedOther)
 	}
 	if ticks > 2*10000/256 {
 		t.Errorf("the site took %d ticks, want about %d at its pending cap of 256", ticks, 10000/256)
@@ -656,7 +661,7 @@ func TestPublishPriorities(t *testing.T) {
 	for attr, want := range map[string]int64{
 		"CCBKnownBlocks":          2,
 		"CCBKnownASNs":            2,
-		"CCBUnknownPending":       2, // the connection and the HTTPS session
+		"CCBUnknownPending":       1, // the TCP connection; pipes count apart
 		"CCBASNBudgetsShrunk":     1,
 		"CCBASNBudgetShrinks":     1,
 		"CCBUnknownCarrierPipes":  1,
@@ -692,4 +697,32 @@ func TestObserveModeChangesNoPriorities(t *testing.T) {
 	if !known(lm, "198.51.100.1") || lm.asn.shrunk(time.Now()) != 0 {
 		t.Fatal("observed lockouts demoted a block or shrank an ASN budget")
 	}
+}
+
+// Carrier pipes not yet authorized have a per-ASN budget of their own, a
+// quarter of the listener's limit on them; a known source is not refused at
+// it.
+func TestASNBudgetForUnauthorizedPipes(t *testing.T) {
+	l := tierLimits()
+	l.ASNTable = parseTable(t, asnTierData)
+	a, lm, _ := newAdmitter(t, l, 0)
+	a.setCaps(100, 0)
+	var held []*pipeTicket
+	for i := range 25 {
+		held = append(held, mustAdmit(t, a, fmt.Sprintf("192.0.2.%d:1", i+1)))
+	}
+	_, err := a.admit("192.0.2.100:1")
+	if le := asLimitError(t, err); le.Scope != scopeASN.String() || !wscarrier.Busy(err) || le.asn != "AS64500" {
+		t.Fatalf("refusal %+v, want AS64500's budget", le)
+	}
+	mustAdmit(t, a, "198.51.100.1:1") // another ASN
+	// An authorized pipe frees its place (authorized by CLAIMTOBE, so its
+	// block stays unknown).
+	authorizeClaimToBe(held[0])
+	mustAdmit(t, a, "192.0.2.101:1")
+	if _, err := a.admit("192.0.2.102:1"); err == nil {
+		t.Fatal("the budget let a 26th pipe in")
+	}
+	makeKnown(lm, "192.0.3.1")
+	mustAdmit(t, a, "192.0.3.2:1")
 }

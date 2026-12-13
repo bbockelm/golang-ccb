@@ -33,11 +33,20 @@ const (
 	kindRequest      limitKind = "request"
 	kindProxyConnect limitKind = "proxy_connect"
 	kindBandwidth    limitKind = "bandwidth"
+	// kindPipeChurn is spent by a carrier pipe that closes before its peer
+	// is authorized (ClassLimits.PipeChurn).
+	kindPipeChurn limitKind = "carrier pipes closed before authorization"
 
 	kindPending       limitKind = "pending connections"
+	kindPendingPipes  limitKind = "pending carrier pipes"
 	kindRegistrations limitKind = "registrations"
 	kindSplices       limitKind = "relayed connections"
 )
+
+// perSourceOnly reports whether a count of kind has no broker-wide count,
+// and no class-wide one but kindPending's for TCP connections
+// (MaxPendingClass).
+func (k limitKind) perSourceOnly() bool { return k == kindPending || k == kindPendingPipes }
 
 // limitScope says whose bucket or counter a limit draws on.
 type limitScope int
@@ -290,9 +299,10 @@ const maxSpreadWait = wscarrier.MaxScheduledRetryAfter
 
 // waitFor is how long a refusal at now should wait, delay being when the
 // bucket would admit it: delay itself for a source's own bucket, and the
-// spread time at the tail for a shared one.
+// spread time at the tail for a shared one. A source's pipe churn counts as
+// shared: one address may front a whole site's inside brokers.
 func (b *bucket) waitFor(now time.Time, delay time.Duration) time.Duration {
-	if b.key.scope == scopeSource || !b.rate.Limited() {
+	if (b.key.scope == scopeSource && b.key.kind != kindPipeChurn) || !b.rate.Limited() {
 		return delay
 	}
 	b.tailMu.Lock()
@@ -488,6 +498,8 @@ func rateFor(lim *ClassLimits, kind limitKind, scope limitScope) Rate {
 		return pick(src, lim.ProxyConnect, lim.ProxyConnectClass)
 	case kindBandwidth:
 		return pick(src, lim.Bandwidth, lim.BandwidthClass)
+	case kindPipeChurn:
+		return pick(src, lim.PipeChurn, Rate{})
 	}
 	return Rate{}
 }
@@ -671,6 +683,10 @@ func capFor(lim *ClassLimits, kind limitKind, scope limitScope) int {
 			return lim.MaxPending
 		}
 		return lim.MaxPendingClass
+	case kindPendingPipes:
+		if scope == scopeSource {
+			return lim.MaxPendingPipes
+		}
 	case kindRegistrations:
 		if scope == scopeSource {
 			return lim.MaxRegistrations
@@ -733,23 +749,27 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)},
 				capFor(&c.lim, kind, scopeSource))
 		}
-		if kind == kindPending && ep.noSource {
+		switch {
+		case kind == kindPending && ep.noSource:
 			// A stream over a carrier pipe: its pipe holds the source's
 			// pending place while it is not authorized, and once it is the
 			// stream is authorized traffic, bounded by cedar's own limit.
-			continue
-		}
-		classKey := countKey{kind: kind, scope: scopeClass, class: c.name}
-		add(classKey, capFor(&c.lim, kind, scopeClass))
-		if kind == kindPending && ep.addr.IsValid() {
-			pr := l.pendingPriorityFor(p, c, ep, classKey, now)
-			for _, k := range pr.counted() {
-				add(k, 0)
+		case kind == kindPending, !kind.perSourceOnly():
+			// TCP pending connections count against MaxPendingClass too;
+			// pending pipes are bounded broker-wide by the carrier's own
+			// limit on pipes not yet authorized.
+			classKey := countKey{kind: kind, scope: scopeClass, class: c.name}
+			add(classKey, capFor(&c.lim, kind, scopeClass))
+			if kind == kindPending && ep.addr.IsValid() {
+				pr := l.pendingPriorityFor(p, c, ep, classKey, now)
+				for _, k := range pr.counted() {
+					add(k, 0)
+				}
+				prio = append(prio, pr)
 			}
-			prio = append(prio, pr)
 		}
 	}
-	if anyCounted && kind != kindPending {
+	if anyCounted && !kind.perSourceOnly() {
 		add(countKey{kind: kind, scope: scopeTotal}, totalCap(&p.limits.Total, kind))
 	}
 	for _, h := range keys {
@@ -833,11 +853,14 @@ func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 
 // admitCapacity is admitEndpoint after the lockout check: it refuses while
 // the source, its class or the broker holds too many bytes for what is
-// pending, then takes a place among the source's and the class's pending
-// connections, then a connect token -- from the source's own bucket too
-// unless perSource is false, as for a carrier pipe: a pipe is one inside
-// broker, and a site of thousands behind one address reconnects all of them
-// at once after a broker restart.
+// pending, then takes the source's pending place, then a connect token.
+// perSource false is a carrier pipe: it takes a place among the source's
+// pending pipes (MaxPendingPipes) rather than its pending connections (and
+// the class's), and its connect token comes from the class's and the
+// broker's buckets only. A pipe is one inside broker, and a site of
+// thousands behind one address reconnects all of them at once after a
+// broker restart; what bounds one source's pipes instead is its pending
+// pipes, its pipe churn (ClassLimits.PipeChurn) and its pending bytes.
 func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 	if ep.exempt {
 		return func() {}, nil
@@ -846,7 +869,11 @@ func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 		l.refusals.note(le)
 		return nil, le
 	}
-	release, err := l.acquire(kindPending, ep)
+	pending := kindPending
+	if !perSource {
+		pending = kindPendingPipes
+	}
+	release, err := l.acquire(pending, ep)
 	if err != nil {
 		var le *LimitError
 		if errors.As(err, &le) {
@@ -868,6 +895,47 @@ func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
 		return nil, err
 	}
 	return release, nil
+}
+
+// pipeChurnRoom refuses a new carrier pipe from ep's source while the
+// source's pipe-churn bucket holds less than one token. It spends nothing: a
+// pipe spends its token only if it closes before it is authorized
+// (spendPipeChurn).
+func (l *limiter) pipeChurnRoom(ep endpoint) error {
+	if ep.exempt || !ep.addr.IsValid() {
+		return nil
+	}
+	eps := []endpoint{ep}
+	l.mu.Lock()
+	bs := l.bucketsFor(kindPipeChurn, eps)
+	l.mu.Unlock()
+	now := time.Now()
+	for _, b := range bs {
+		if tokens := b.lim.TokensAt(now); tokens < 1 {
+			e := l.refuse(kindPipeChurn, b, eps)
+			e.Wait = time.Duration((1 - tokens) / b.rate.PerSecond * float64(time.Second))
+			e.spreadOn, e.refusedAt = b, now
+			return e
+		}
+	}
+	return nil
+}
+
+// spendPipeChurn spends a token of ep's source's pipe churn for a pipe that
+// closed before it was authorized. The bucket may go below empty: pipes
+// admitted together and closed together all pay, and the source waits for
+// the bucket to refill past what they took.
+func (l *limiter) spendPipeChurn(ep endpoint) {
+	if ep.exempt || !ep.addr.IsValid() {
+		return
+	}
+	l.mu.Lock()
+	bs := l.bucketsFor(kindPipeChurn, []endpoint{ep})
+	l.mu.Unlock()
+	now := time.Now()
+	for _, b := range bs {
+		b.lim.ReserveN(now, 1)
+	}
 }
 
 // scoreEndpointOf is who a CEDAR outcome on conn is scored against: conn's

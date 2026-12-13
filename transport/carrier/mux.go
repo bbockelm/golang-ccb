@@ -92,10 +92,12 @@ const DefaultUnauthorizedStreams = 4
 // streams are being drained the pipe accepts no more streams: new ones wait
 // in yamux's accept backlog, which resets those past it, until some of the
 // refused are closed or the pipe is authorized. A burst never closes the
-// pipe.
+// pipe. Since reaching maxRefusedDraining only pauses accepting, it need not
+// be large: each refused stream being drained costs about 16 KiB, so 256 is
+// about 4 MiB a pipe.
 const (
 	overrunBytes       = 64 << 10
-	maxRefusedDraining = 4096
+	maxRefusedDraining = 256
 )
 
 // PipeHooks observe the lifetime of individual pipes behind a MuxListener.
@@ -377,7 +379,7 @@ func (l *MuxListener) acceptPipes() {
 		conn := pipe
 		if l.budget != nil && mustAuthorize(pipe) {
 			if b := l.budget(pipe); b != nil {
-				m = newMeter(pipe, b)
+				m = newMeter(pipe, b, yamuxConfig(0).AcceptBacklog)
 				conn = m
 			}
 		}

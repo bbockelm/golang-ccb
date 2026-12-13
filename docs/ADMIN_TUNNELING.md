@@ -1003,18 +1003,37 @@ holds one tunnel.
   GiB. A WebSocket tunnel's buffers are yamux's, a few hundred KiB at most.
 - **Reconnecting after a restart.** Every glidein's broker reconnects at once.
   `CCB_CARRIER_MAX_UNAUTHORIZED` (1024) bounds the tunnels not yet
-  authorized; each is authorized within a few round trips, and those refused
-  are told a `Retry-After` that spreads them out. The broker remembers which
-  address blocks have authorized before, across restarts
-  (`$(SPOOL)/htc-ccb-trust.json`), and while the limit is over three quarters
-  full it keeps all but 15% of it for those blocks, so a flood from elsewhere
-  cannot keep a known site out ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-priorities)).
-  The per-source connection
-  rate (`CCB_LIMIT_CONNECT_RATE`) does not apply to tunnels -- at 50 a second,
-  10,000 glideins behind one address would take over three minutes -- though
-  a class or broker-wide rate does, if you set one. Leave
-  `CCB_CARRIER_MAX_PER_SOURCE` and `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`
-  off for such a site.
+  authorized, broker-wide, and `CCB_LIMIT_MAX_PENDING_PIPES` (1024) those
+  from one address; each is authorized within a few round trips, and those
+  refused are told a `Retry-After` that spreads them out. The broker
+  remembers which address blocks have authorized before, across restarts
+  (`$(SPOOL)/htc-ccb-trust.json`), and while the broker-wide limit is over
+  three quarters full it keeps all but 15% of it for those blocks, so a
+  flood from elsewhere cannot keep a known site out
+  ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-priorities)). Simulated with
+  HTCondor's default reconnect delays and 2 s to authorize, 10,000 glideins
+  behind one address are half back in 10 s and all in 74 s; held to the TCP
+  connections' per-source cap, `CCB_LIMIT_MAX_PENDING` (256), it would be 39 s
+  and 106 s, and 96 s and 234 s at 5 s to authorize. Tunnels count against
+  neither that cap nor the per-source connection rate
+  (`CCB_LIMIT_CONNECT_RATE`), which at 50 a second would take over three
+  minutes. Leave `CCB_CARRIER_MAX_PER_SOURCE` and
+  `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` off for such a site.
+- **Class and broker-wide rates.** These do apply to tunnels and to what
+  comes over them. A tunnel takes a token from `CCB_LIMIT_CONNECT_CLASS_RATE`
+  and `CCB_LIMIT_CONNECT_TOTAL_RATE` when it opens, and each glidein's broker
+  registers over its tunnel, against `CCB_LIMIT_REGISTER_CLASS_RATE` and
+  `CCB_LIMIT_REGISTER_TOTAL_RATE` for the class of the address the tunnel came
+  from. Size them for the site: with the
+  [offsite example's](RATE_LIMITS.md#offsite-clients-get-less)
+  `REGISTER_CLASS_RATE = 50`, burst 500, 10,000 registrations take over three
+  minutes.
+- **Tunnels that never authorize.** Each address may have
+  `CCB_LIMIT_PIPE_CHURN_RATE` tunnels a second (50, burst 2000) close before
+  they are authorized; past that it is refused new tunnels until the bucket
+  refills. A tunnel that is authorized costs nothing however often it
+  reconnects, so only a site whose glideins mostly fail to authorize reaches
+  it.
 - **File descriptors.** Plan for one per WebSocket or `tcp://` tunnel, one or
   two per HTTPS session, one per daemon registered over plain TCP, and one per
   relayed connection's TCP end (two for a relay with neither end on a
@@ -1023,6 +1042,11 @@ holds one tunnel.
   `condor_master` and inherits its limits: check the master's hard limit
   (`grep 'open files' /proc/$(pgrep -o condor_master)/limits`) and raise it --
   for a systemd unit, `LimitNOFILE` -- before the site arrives, not after.
+- **Memory.** An idle WebSocket tunnel with one stream open measured about
+  96 KiB and 9 goroutines, for both ends together in one process; the
+  broker's part is less. Budget up to 1.3 GiB for the 14,000 tunnels of the
+  example and 3 GiB at the `CCB_CARRIER_MAX_SESSIONS` limit, plus what
+  relayed connections buffer.
 
 ## 8. Security
 
@@ -1092,8 +1116,8 @@ reconnecting after a broker restart spreads out.
 The bytes the outside broker holds for a tunnel before its broker is
 authorized -- HTTPS buffers and request bodies, data on its streams not yet
 read, and CEDAR's buffers for its streams' handshakes -- count against `CCB_LIMIT_MAX_PENDING_BYTES` for the address it
-came from (64 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (192
-MiB) and `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` for the broker (256 MiB). A
+came from (128 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (384
+MiB) and `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` for the broker (512 MiB). A
 glidein's broker holds about a KiB while it registers, plus its largest
 handshake message, counted about twice over WebSocket and three times over
 HTTPS. Near these caps new tunnels from the
@@ -1163,7 +1187,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_PIPE_FIRST_BYTES` | without a token, seconds a tunnel may stay open before the broker receives the start of a command over it (15; `0` disables) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` | streams a tunnel may hold open before its broker is authorized (4; `0` = no cap) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | concurrent tunnels not yet authorized from one source, an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6` (0 = off; leave off behind a proxy) |
-| `CCB_LIMIT_MAX_PENDING_BYTES` / `_CLASS` / `_TOTAL` | bytes held for tunnels not yet authorized, per source, per class and broker-wide (64M / 192M / 256M); see [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization) |
+| `CCB_LIMIT_MAX_PENDING_BYTES` / `_CLASS` / `_TOTAL` | bytes held for tunnels not yet authorized, per source, per class and broker-wide (128M / 384M / 512M); see [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |
 | `CCB_CARRIER_RETRY_INITIAL` / `CCB_CARRIER_RETRY_MAX` | seconds before, and the ceiling on, retrying a `cmd:` carrier (1 / 60) |

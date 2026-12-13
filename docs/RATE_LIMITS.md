@@ -63,8 +63,10 @@ replaced. 0 means no limit, for rates and caps alike.
 |---|---|---|
 | Connections per source | 50/s, burst 500 | An access point asking for dozens of execute points a second stays under it. A client stuck reconnecting in a loop does not. |
 | Pending handshakes per source | 256 | Without it one source can take all 4096 of the broker's pending slots and lock everyone else out. |
-| Pending handshakes per class | 3072 | Three quarters of the broker's 4096. The rest is left to classes you configure. |
-| Bytes held before authorization | 64 MiB per source, 192 MiB per class, 256 MiB broker-wide | See [Bytes held before authorization](#bytes-held-before-authorization). |
+| Pending handshakes per class | 3072 | Three quarters of the broker's 4096. The rest is left to classes you configure. Carrier pipes do not count. |
+| Carrier pipes not yet authorized per source | 1024 | A site of 10,000 inside brokers behind one address reconnects in about 20 s at 2 s to authorize each. See [Carrier pipes](#carrier-pipes). |
+| Carrier pipes closed before authorization per source | 50/s, burst 2000 | A fifth of such a site failing at once fits in the burst; a source opening and dropping pipes in a loop does not. |
+| Bytes held before authorization | 128 MiB per source, 384 MiB per class, 512 MiB broker-wide | See [Bytes held before authorization](#bytes-held-before-authorization). |
 | Registrations per source | 5/s, burst 100 | A host registers a handful of daemons. A NAT with a thousand behind it gets through a broker restart in a few minutes rather than all at once. |
 | Requests per source | 50/s, burst 500 | Same reasoning as connections; every request is one. |
 | Outbound proxy requests per source | 20/s, burst 200 | |
@@ -111,8 +113,8 @@ Requests within an established HTTPS carrier session are not admitted again.
 |---|---|
 | The source is locked out | 503, `Retry-After`: the time left on the lockout |
 | Connections per class and broker-wide (`CCB_LIMIT_CONNECT_CLASS_RATE`, `CCB_LIMIT_CONNECT_TOTAL_RATE`), if set | 503, `Retry-After`: a time spread at the rate (below) |
-| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` from the source's schedule (below) |
-| Pending per class (`CCB_LIMIT_MAX_PENDING_CLASS`) | 503, `Retry-After` from the schedule for pipes not yet authorized |
+| Pending pipes per source (`CCB_LIMIT_MAX_PENDING_PIPES`, default 1024) | 503, `Retry-After` from the source's schedule (below) |
+| Pipes closed before authorization per source (`CCB_LIMIT_PIPE_CHURN_RATE`, `_BURST`, default 50/s, burst 2000) | 503, `Retry-After`: a time spread at the rate (below) |
 | Bytes held per source (`CCB_LIMIT_MAX_PENDING_BYTES`) | 503, `Retry-After` from the source's schedule |
 | Bytes held per class and broker-wide (`CCB_LIMIT_MAX_PENDING_BYTES_CLASS`, `_TOTAL`), for a source over its fair share | 503, `Retry-After` from the schedule for pipes not yet authorized |
 | Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` from the source's schedule |
@@ -128,27 +130,39 @@ caps, that rate is the limit's size over how long a place in it has lately
 been held; for the session limit, whose sessions may last days, it is how
 often sessions have lately ended. The carrier's session limit, its HTTPS
 session limit and its limit on pipes not yet authorized each have their own
-schedule, and the class-wide pending cap and a source's fair share of the
-class and broker-wide byte caps share the last of these; a source's own caps
-(pending, bytes held, pipes not yet authorized, and
-`CCB_CARRIER_MAX_PER_SOURCE`) have one per source, so one source's refusals
-do not set any other source's `Retry-After`. A
-carrier pipe refused on a connect rate a class or the whole broker shares
-is likewise given a time spread at that rate; TCP connections refused there
+schedule, and a source's fair share of the class and broker-wide byte caps
+shares the last of these; a source's own caps (pending pipes, bytes held,
+pipes not yet authorized, and `CCB_CARRIER_MAX_PER_SOURCE`) have one per
+source, so one source's refusals do not set any other source's
+`Retry-After`. A carrier pipe refused on a connect rate a class or the whole
+broker shares, or on its source's pipe churn, is likewise given a time spread
+at that rate; TCP connections refused there
 are told nothing and take no place in it. Inside brokers wait at least the
 `Retry-After` before opening another pipe.
 
-The per-source connection rate (`CCB_LIMIT_CONNECT_RATE`) does not apply to
-pipes: a pipe is one inside broker, and a site of thousands behind one
-address reconnects them all at once after a broker restart.
+The per-source connection rate (`CCB_LIMIT_CONNECT_RATE`) and pending cap
+(`CCB_LIMIT_MAX_PENDING`) do not apply to pipes: a pipe is one inside broker,
+and a site of thousands behind one address reconnects them all at once after
+a broker restart. Pipes have their own per-source pending cap,
+`CCB_LIMIT_MAX_PENDING_PIPES`, and their own rate, `CCB_LIMIT_PIPE_CHURN_RATE`,
+which is spent only by a pipe that closes before it is authorized. An inside
+broker whose pipe is authorized reconnects as often as it needs to; a source
+that opens pipes and drops them is refused new ones once its burst is spent,
+until the bucket refills.
+
+An HTTPS carrier session keeps its ID for 30 s after it starts, in a set of
+at least 100,000 IDs. One address (one /64 for IPv6) may start new HTTPS
+sessions at a sixteenth of the set at once, refilled over 30 s, so it holds
+at most an eighth of the set; past that its SYNs and first requests are
+refused with 503 and a `Retry-After` of when its allowance next has room,
+spread at the rate it refills.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until
 it closes. With `CCB_CARRIER_AUTH = token`, a pipe is authorized when its
-token is verified. Pending pipes share the per-source pending count with the
-source's TCP connections. With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes
+token is verified. With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes
 that are never authorized are expected, a pipe is checked against the
-pending cap as it opens but does not hold a place there; nothing then bounds
+pending-pipes cap as it opens but does not hold a place there; nothing then bounds
 the pipes one source holds unauthorized except
 `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, which such a broker should set
 unless its tunnels all arrive through one proxy. A locked-out source's HTTPS
@@ -162,7 +176,7 @@ whatever it sends before its peer closes it is read and discarded. The cap
 lifts when the pipe is authorized, and with `CCB_CARRIER_PIPE_PROBATION = 0`
 it applies only if set. A burst of streams past the cap -- outbound
 connections an inside broker queued while its pipe was down -- costs those
-connections a retry and never closes the pipe. While 4096 refused streams
+connections a retry and never closes the pipe. While 256 refused streams
 are still open the pipe takes no new ones until some close or it is
 authorized; meanwhile yamux holds up to 256 waiting and resets any past
 that. A pipe not yet authorized is closed if its peer sends more than 64 KiB
@@ -193,8 +207,8 @@ yet authorized:
 - yamux's buffers for each stream of a carrier pipe: what the peer sent that
   the broker has not yet read, including streams refused over
   `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` until they are drained. A stream
-  yamux resets because its queue of streams awaiting accept is full stops
-  counting once a stream opened after it is accepted;
+  yamux resets because its queue of streams awaiting accept is full is not
+  counted;
 - CEDAR's frame buffers for a connection still in its security handshake,
   until it reaches its command handler or closes.
 
@@ -215,9 +229,9 @@ The bytes count against the pipe's source, its class and the broker:
 
 | Knob | Scope | Default |
 |---|---|---|
-| `CCB_LIMIT_MAX_PENDING_BYTES` | per source | 64 MiB |
-| `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` | per class | 192 MiB |
-| `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` | broker-wide | 256 MiB |
+| `CCB_LIMIT_MAX_PENDING_BYTES` | per source | 128 MiB |
+| `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` | per class | 384 MiB |
+| `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` | broker-wide | 512 MiB |
 
 A source's **fair share** of the class's or the broker's cap is the cap
 divided by one more than the number of sources holding bytes against it,
@@ -567,11 +581,12 @@ more than half of its pending-connection allowance is in use, while at least
 half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` is in use and the source holds
 bytes but no more than its fair share (see
 [Bytes held before authorization](#bytes-held-before-authorization)), or for a minute after
-the source hit its `CCB_LIMIT_MAX_PENDING` cap or its class hit
-`CCB_LIMIT_MAX_PENDING_CLASS`. Nor does one on a connection, or a stream of a
-carrier pipe, that the broker refused bytes within the last ten seconds at a
-class or broker-wide byte cap while its source held no more than its fair
-share (see [Bytes held before authorization](#bytes-held-before-authorization)). A connection that sent
+the source hit its `CCB_LIMIT_MAX_PENDING` or `CCB_LIMIT_MAX_PENDING_PIPES`
+cap or its class hit `CCB_LIMIT_MAX_PENDING_CLASS`. Nor does one on a
+connection, or a stream of a carrier pipe, that the broker refused bytes
+within the last ten seconds at a class or broker-wide byte cap while its
+source held no more than its fair share (see
+[Bytes held before authorization](#bytes-held-before-authorization)). A connection that sent
 nothing at all still scores.
 
 ### Thresholds and lockout lengths
@@ -784,7 +799,7 @@ of the resource. Known blocks may use the rest.
 | Resource | Refused how |
 |---|---|
 | Carrier pipes not yet authorized (`CCB_CARRIER_MAX_UNAUTHORIZED`), on a carrier listener without a token | `503`, `Retry-After` from the schedule for pipes not yet authorized |
-| Pending connections and pipes, per class (`CCB_LIMIT_MAX_PENDING_CLASS`) | A connection closed unread; a pipe as above |
+| TCP connections in their handshake, per class (`CCB_LIMIT_MAX_PENDING_CLASS`) | Closed unread |
 | Bytes held before authorization, per class and broker-wide (`CCB_LIMIT_MAX_PENDING_BYTES_CLASS`, `_TOTAL`) | At accept, as above. Bytes refused later are refused as at the class's cap, and do not score a handshake they cut off. |
 | HTTPS carrier sessions (`CCB_CARRIER_HTTPS_MAX_SESSIONS`) | `503`, `Retry-After` from the HTTPS session limit's own schedule |
 
@@ -801,15 +816,16 @@ source's share is of the whole cap, among the known sources holding bytes.
 After a broker restart, for example, 10,000 inside brokers behind one known
 address reconnect while a flood from hundreds of networks opens pipes that
 never authorize. The flood holds at most 768 of the 1024 places for pipes not
-yet authorized, and the site's brokers take the other 256 at once, as many as
-the per-source pending cap lets one address hold.
+yet authorized, and the site's brokers take the other 256 as places free,
+however many more of them are waiting.
 
 ### Per-ASN budgets
 
 With a prefix-to-AS table loaded (`CCB_LIMIT_ASN_FILES`), every source also
-counts against a budget for its origin ASNs, one per class:
-`CCB_LIMIT_ASN_SHARE` (25%) of the class's `CCB_LIMIT_MAX_PENDING_CLASS`, and
-of its `CCB_LIMIT_MAX_PENDING_BYTES_CLASS`. Only sources in the unknown tier
+counts against budgets for its origin ASNs: `CCB_LIMIT_ASN_SHARE` (25%) of
+its class's `CCB_LIMIT_MAX_PENDING_CLASS` for TCP connections in their
+handshake, and of its class's `CCB_LIMIT_MAX_PENDING_BYTES_CLASS`; and, for
+carrier pipes not yet authorized, of `CCB_CARRIER_MAX_UNAUTHORIZED`. Only sources in the unknown tier
 are refused at it; known blocks count toward it and are always admitted. A
 source the table does not list has no ASN budget.
 
@@ -916,11 +932,13 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_CONNECT_RATE`, `_BURST` | class | New connections per source. |
 | `CCB_LIMIT_CONNECT_CLASS_RATE`, `_BURST` | class | New connections, whole class. |
 | `CCB_LIMIT_CONNECT_TOTAL_RATE`, `_BURST` | | New connections, broker-wide. |
-| `CCB_LIMIT_MAX_PENDING` | class | Connections per source still in their handshake, and carrier pipes not yet authorized. Default 256. |
-| `CCB_LIMIT_MAX_PENDING_CLASS` | class | The same, whole class. Streams over carrier pipes do not count. Default 3072. |
-| `CCB_LIMIT_MAX_PENDING_BYTES` | class | Bytes held for one source's pending connections and pipes. Takes `K`, `M`, `G`. Default 64M. |
-| `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` | class | The same, whole class. Default 192M. |
-| `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` | | The same, broker-wide. Default 256M. |
+| `CCB_LIMIT_MAX_PENDING` | class | Connections per source still in their handshake. Default 256. |
+| `CCB_LIMIT_MAX_PENDING_CLASS` | class | The same, whole class. Carrier pipes and streams over them do not count. Default 3072. |
+| `CCB_LIMIT_MAX_PENDING_PIPES` | class | Carrier pipes per source not yet authorized. Default 1024. |
+| `CCB_LIMIT_PIPE_CHURN_RATE`, `_BURST` | class | Carrier pipes per source that close before they are authorized. Default 50/s, burst 2000. |
+| `CCB_LIMIT_MAX_PENDING_BYTES` | class | Bytes held for one source's pending connections and pipes. Takes `K`, `M`, `G`. Default 128M. |
+| `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` | class | The same, whole class. Default 384M. |
+| `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` | | The same, broker-wide. Default 512M. |
 | `CCB_LIMIT_HTTPS_SESSIONS` | class | HTTPS carrier sessions per source. Default 64. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | `CCB_LIMIT_UNKNOWN_SHARE`, `CCB_LIMIT_ASN_SHARE` | | See [Automatic admission priorities](#knobs). |
 | `CCB_LIMIT_REGISTER_RATE`, `_BURST` | class | CCB_REGISTER per source. |

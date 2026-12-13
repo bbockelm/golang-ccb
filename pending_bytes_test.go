@@ -773,3 +773,23 @@ func TestVouchedSourceGetsABoundedShare(t *testing.T) {
 	}
 	mustReserve(t, lm.newByteAccount(ep("203.0.113.20"), ""), 64<<10)
 }
+
+// Carrier pipes do not count toward the class's pending cap, which covers
+// TCP connections: the carrier's own limit on pipes not yet authorized bounds
+// them broker-wide.
+func TestPipesSkipClassPending(t *testing.T) {
+	l := lockoutLimits(BanEnforce)
+	l.Default.MaxPendingClass = 2
+	a, lm, _ := newAdmitter(t, l, 0)
+	for i := range 4 {
+		mustAdmit(t, a, fmt.Sprintf("198.51.100.%d:1", i+1))
+	}
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		if _, err := lm.admitConn(connFrom(ip)); err != nil {
+			t.Fatalf("a TCP connection from %s was refused with four pipes pending: %v", ip, err)
+		}
+	}
+	if _, err := lm.admitConn(connFrom("203.0.113.3")); err == nil {
+		t.Fatal("a third TCP connection was admitted past a class pending cap of 2")
+	}
+}

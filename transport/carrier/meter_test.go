@@ -226,7 +226,7 @@ func TestMeterParsesFraming(t *testing.T) {
 	wire.Write(yamuxFrame(yamuxTypeData, yamuxFlagSYN, 3, 300, make([]byte, 300)))
 	for _, chunk := range []int{1, 5, 13, 4096} {
 		fb := &fakeBudget{t: t}
-		m := newMeter(&chunkConn{r: bytes.NewReader(wire.Bytes()), chunk: chunk}, fb)
+		m := newMeter(&chunkConn{r: bytes.NewReader(wire.Bytes()), chunk: chunk}, fb, 256)
 		if _, err := io.Copy(io.Discard, m); err != nil {
 			t.Fatalf("chunk %d: %v", chunk, err)
 		}
@@ -256,15 +256,21 @@ func TestMeterParsesFraming(t *testing.T) {
 	}
 }
 
-// A peer that opens more streams than the meter tracks has its pipe closed.
+// A peer that keeps more streams open than the meter tracks has its pipe
+// closed.
 func TestMeterBoundsStreams(t *testing.T) {
-	var wire bytes.Buffer
-	for id := range uint32(maxMeteredStreams + 1) {
-		wire.Write(yamuxFrame(1, yamuxFlagSYN, 2*id+1, 0, nil))
+	m := newMeter(nil, &fakeBudget{t: t}, 256)
+	var err error
+	for id := uint32(1); err == nil && id <= uint32(4*maxMeteredStreams); id += 2 {
+		m.Conn = &chunkConn{r: bytes.NewReader(yamuxFrame(1, yamuxFlagSYN, id, 0, nil)), chunk: 4096}
+		_, err = io.Copy(io.Discard, m)
+		m.accepted(id) // accepted, and never closed
 	}
-	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, &fakeBudget{t: t})
-	if _, err := io.Copy(io.Discard, m); !errors.Is(err, errTooManyStreams) {
-		t.Fatalf("reading %d stream openings: %v, want errTooManyStreams", maxMeteredStreams+1, err)
+	if !errors.Is(err, errTooManyStreams) {
+		t.Fatalf("keeping streams open: %v, want errTooManyStreams", err)
+	}
+	if n := m.tracked(); n != 0 {
+		t.Fatalf("the meter still tracks %d streams after giving up", n)
 	}
 }
 
@@ -277,7 +283,7 @@ func TestMeterDataAndFINInOneRead(t *testing.T) {
 	var wire bytes.Buffer
 	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 0, nil))
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 500, make([]byte, 500)))
-	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb, 256)
 	if _, err := io.Copy(io.Discard, m); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +307,7 @@ func TestMeterRefusalReturnsEverything(t *testing.T) {
 	var wire bytes.Buffer
 	wire.Write(yamuxFrame(1, yamuxFlagSYN, 1, 0, nil))
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 600, make([]byte, 600)))
-	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb, 256)
 	if _, err := io.Copy(io.Discard, m); err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +356,7 @@ func TestMeterCloseRacesReserve(t *testing.T) {
 	hb := &hookBudget{t: t}
 	var wire bytes.Buffer
 	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 0, nil))
-	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, hb)
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, hb, 256)
 	if _, err := io.Copy(io.Discard, m); err != nil {
 		t.Fatal(err)
 	}
@@ -367,8 +373,10 @@ func TestMeterCloseRacesReserve(t *testing.T) {
 	}
 }
 
-// A burst of refused streams, held open while they drain, does not close a
-// metered pipe: the meter tracks as many as the listener lets drain.
+// A burst of streams past the cap, held open, does not close a metered pipe:
+// the listener drains as many refused streams as it lets, and yamux holds
+// the rest in its backlog (a yamux client opens no more than that before the
+// broker answers). Once the burst closes, nothing stays counted.
 func TestMeterKeepsAPipeThroughARefusedBurst(t *testing.T) {
 	fb := &fakeBudget{t: t}
 	b, _ := meteredBroker(t, fb, WithUnauthorizedStreams(1))
@@ -377,28 +385,27 @@ func TestMeterKeepsAPipeThroughARefusedBurst(t *testing.T) {
 	_, first := b.stream(t, d)
 	m := first.(*pipeConn).state.meter
 	var open []net.Conn
-	for range 1500 {
+	for range maxRefusedDraining + 143 {
 		st, err := d.Open(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := st.Write(make([]byte, 100)); err != nil {
+			t.Fatal(err)
+		}
 		open = append(open, st)
 	}
-	// One more, after all of them: once it is refused, every one before it
-	// has been seen by the meter.
-	last, refused := refusedStream(t, d)
-	if !refused {
-		t.Fatal("a stream past the cap was not refused")
+	waitFor(t, "the burst past what drains to wait in yamux's backlog", func() bool { return m.queued() == 143 })
+	if n := m.tracked(); n > maxMeteredStreams {
+		t.Fatalf("the meter tracks %d streams, over its bound", n)
 	}
-	if pipe.(*trackedPipe).closed.Load() {
-		t.Fatal("a burst of refused streams closed the metered pipe")
-	}
-	for _, st := range append(open, last) {
+	for _, st := range open {
 		_ = st.Close()
 	}
-	waitFor(t, "the refused streams to be forgotten", func() bool { return m.tracked() <= 1 })
-	if h, _, _ := fb.state(); h != 0 {
-		t.Fatalf("%d bytes still counted after the refused streams closed", h)
+	waitFor(t, "the burst to be drained and forgotten", func() bool { return m.tracked() == 1 && m.queued() == 0 })
+	waitFor(t, "nothing of the burst to stay counted", fb.heldIs(0))
+	if pipe.(*trackedPipe).closed.Load() {
+		t.Fatal("a burst of refused streams closed the metered pipe")
 	}
 }
 
@@ -423,9 +430,9 @@ func TestMeterForgetsStreamsYamuxReset(t *testing.T) {
 	fb := &fakeBudget{t: t}
 	srvEnd, cliEnd := net.Pipe()
 	t.Cleanup(func() { _ = srvEnd.Close(); _ = cliEnd.Close() })
-	m := newMeter(srvEnd, fb)
 	cfg := yamuxConfig(0)
 	cfg.AcceptBacklog = 2
+	m := newMeter(srvEnd, fb, cfg.AcceptBacklog)
 	srv, err := yamux.Server(m, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -482,7 +489,7 @@ func TestMeterAcceptedOrder(t *testing.T) {
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 50, make([]byte, 50)))
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 3, 100, make([]byte, 100)))
 	wire.Write(yamuxFrame(yamuxTypeData, 0, 5, 200, make([]byte, 200)))
-	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb)
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb, 256)
 	if _, err := io.Copy(io.Discard, m); err != nil {
 		t.Fatal(err)
 	}
@@ -502,5 +509,34 @@ func TestMeterAcceptedOrder(t *testing.T) {
 	m.accepted(3)
 	if h, _, _ := fb.state(); h != 50 || m.tracked() != 2 {
 		t.Fatalf("%d held over %d streams, want 50 over 2", h, m.tracked())
+	}
+}
+
+// A stream opened while yamux's backlog is full is reset by yamux: the meter
+// does not track it, and counts nothing sent on it, even before any later
+// stream is accepted.
+func TestMeterSkipsStreamsPastBacklog(t *testing.T) {
+	const typeWindowUpdate = 1
+	fb := &fakeBudget{t: t}
+	var wire bytes.Buffer
+	for _, id := range []uint32{1, 3, 5} {
+		wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, id, 0, nil))
+	}
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 50, make([]byte, 50)))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 5, 200, make([]byte, 200)))
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, fb, 2)
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := fb.state(); h != 50 || m.tracked() != 2 {
+		t.Fatalf("%d held over %d streams, want 50 over 2: stream 5 found the backlog full", h, m.tracked())
+	}
+	m.accepted(1)
+	m.Conn = &chunkConn{r: bytes.NewReader(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 7, 0, nil)), chunk: 4096}
+	if _, err := io.Copy(io.Discard, m); err != nil {
+		t.Fatal(err)
+	}
+	if m.tracked() != 3 {
+		t.Fatalf("a stream opened once the backlog had room is not tracked (%d tracked)", m.tracked())
 	}
 }

@@ -14,8 +14,11 @@ import (
 // Carrier-port admission: a pipe opened on the HTTP carrier listener (a
 // WebSocket upgrade, or an HTTPS carrier session) is admitted like a TCP
 // connection, by the address the HTTP request came from: lockouts, the
-// connect rate and the per-source pending cap. The pipe is pending until its
-// peer is authorized or it closes. While it is not authorized, CEDAR outcomes
+// source's pending pipes (MaxPendingPipes, in place of the pending cap) and
+// its pipe churn, and the class's and the broker's connect rates (not the
+// source's own: one address may front a whole site). The pipe is pending
+// until its peer is authorized or it closes, and one that closes first
+// spends a token of its source's pipe churn. While it is not authorized, CEDAR outcomes
 // on its streams are scored against that address; once it is, the address is
 // vouched for as by a live registration, and its streams count against their
 // class only, since one pipe then fronts a whole cluster.
@@ -85,6 +88,9 @@ type pipeAdmitter struct {
 	// unauthTotal and unauthUnknown count the pipes not yet authorized, all
 	// and those from the unknown tier.
 	unauthTotal, unauthUnknown int
+	// unauthASN counts the pipes not yet authorized per ASN key, for the
+	// per-ASN budgets (tiers.go).
+	unauthASN map[string]int
 	// https holds each source's HTTPS carrier sessions and allowance, and
 	// httpsTotal and httpsUnknown count the sessions held, all and those
 	// from the unknown tier.
@@ -104,7 +110,7 @@ type pipeAdmitter struct {
 
 func newPipeAdmitter(lim *limiter, maxUnauthPerSource int, holdPending bool) *pipeAdmitter {
 	return &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, holdPending: holdPending,
-		unauth: map[srcKey]int{}, https: map[srcKey]*httpsAllowance{},
+		unauth: map[srcKey]int{}, unauthASN: map[string]int{}, https: map[srcKey]*httpsAllowance{},
 		scheds:      wscarrier.NewSourceSchedules(nil, wscarrier.MaxSourceSchedules),
 		httpsScheds: wscarrier.NewSourceSchedules(nil, wscarrier.MaxSourceSchedules),
 		httpsSched:  wscarrier.NewReleaseSchedule(nil, 1)}
@@ -143,9 +149,19 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	if ep.exempt || !ep.addr.IsValid() {
 		return t, nil
 	}
-	// A locked-out source first, then the caps on what is held, and the
-	// connect token last, so a refusal for a cap spends no token.
+	// A locked-out source first, then the source's pipe churn and the caps
+	// on what is held, and the connect token last, so a refusal for a cap
+	// spends no token.
 	if err := a.lim.rep.admit(ep); err != nil {
+		return nil, err
+	}
+	if err := a.lim.pipeChurnRoom(ep); err != nil {
+		var le *LimitError
+		if errors.As(err, &le) {
+			// The source's own rate, which all of a site behind one address
+			// shares: refusals take their places on its tail.
+			le.spreadWait()
+		}
 		return nil, err
 	}
 	p := a.lim.policy()
@@ -154,6 +170,9 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	unknown := a.lim.unknownFor(ep)
 	active := a.lim.tiersActive(p)
 	t.unknown = unknown
+	asnK := asnKey(p.asn, ep.addr)
+	t.asnKey = asnK
+	asnLevel := a.lim.asn.level(asnK, time.Now())
 	a.mu.Lock()
 	if a.maxUnauthPerSource > 0 && a.unauth[key] >= a.maxUnauthPerSource {
 		a.mu.Unlock()
@@ -177,6 +196,16 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 		a.lim.refusals.note(e)
 		return nil, e
 	}
+	if unknown && asnK != "" && a.maxUnauth > 0 {
+		if budget := asnBudgetCap(int64(a.maxUnauth), p.limits.ASNShare, asnLevel, minASNPending); budget > 0 &&
+			int64(a.unauthASN[asnK]) >= budget {
+			a.mu.Unlock()
+			// Busy: told a time on the schedule for pipes not yet authorized.
+			e := asnRefusal("unauthorized carrier pipes", key.class, key.source, asnK, p.origins(ep.addr), budget, false)
+			a.lim.refusals.note(e)
+			return nil, e
+		}
+	}
 	if https {
 		if e := a.holdHTTPSLocked(c, key, unknown, active, p.limits.UnknownShare); e != nil {
 			a.mu.Unlock()
@@ -190,22 +219,25 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	if unknown {
 		a.unauthUnknown++
 	}
+	if asnK != "" {
+		a.unauthASN[asnK]++
+	}
 	a.mu.Unlock()
 	t.unauthKey, t.holdsUnauth = key, true
 	release, err := a.lim.admitCapacity(ep, false)
 	if err != nil {
-		a.freeUnauth(key, unknown)
+		a.freeUnauth(key, unknown, asnK)
 		if t.https {
 			a.releaseHTTPS(key, unknown, 0)
 		}
 		var le *LimitError
 		if errors.As(err, &le) {
 			if le.AtCap && le.Scope == scopeSource.String() {
-				// The source's own pending or byte cap: its own schedule,
-				// not the broker-wide one. Both are freed as the source's
-				// pipes are authorized or close, so one schedule, sized by
-				// its pending cap, serves both.
-				le.AtCap, le.Wait = false, a.sourceRefused(key, c.lim.MaxPending)
+				// The source's own pending-pipes or byte cap: its own
+				// schedule, not the broker-wide one. Both are freed as the
+				// source's pipes are authorized or close, so one schedule,
+				// sized by its pending-pipes cap, serves both.
+				le.AtCap, le.Wait = false, a.sourceRefused(key, c.lim.MaxPendingPipes)
 			}
 			// This refusal will tell its peer a Retry-After: on a rate many
 			// sources share, it takes its place on that rate's tail.
@@ -277,7 +309,7 @@ func (a *pipeAdmitter) overrun(pipe net.Conn) {
 	}
 }
 
-func (a *pipeAdmitter) freeUnauth(key srcKey, unknown bool) {
+func (a *pipeAdmitter) freeUnauth(key srcKey, unknown bool, asnK string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if n := a.unauth[key] - 1; n > 0 {
@@ -288,6 +320,13 @@ func (a *pipeAdmitter) freeUnauth(key srcKey, unknown bool) {
 	a.unauthTotal--
 	if unknown {
 		a.unauthUnknown--
+	}
+	if asnK != "" {
+		if n := a.unauthASN[asnK] - 1; n > 0 {
+			a.unauthASN[asnK] = n
+		} else {
+			delete(a.unauthASN, asnK)
+		}
 	}
 }
 
@@ -327,6 +366,8 @@ type pipeTicket struct {
 	// from httpsAt until it is done.
 	unknown, https bool
 	httpsAt        time.Time
+	// asnKey is the pipe's ASN key, counted while it is not authorized.
+	asnKey string
 }
 
 // commandAuthorizes records, before the pipe is authorized by a command
@@ -376,7 +417,8 @@ func (t *pipeTicket) Authorized() {
 	}
 }
 
-// Done returns whatever the pipe still holds.
+// Done returns whatever the pipe still holds. A pipe closed before it was
+// authorized spends a token of its source's pipe churn.
 func (t *pipeTicket) Done() {
 	t.mu.Lock()
 	if t.done {
@@ -384,6 +426,7 @@ func (t *pipeTicket) Done() {
 		return
 	}
 	t.done = true
+	churned := !t.authorized
 	t.releaseHeldLocked()
 	reg := t.releaseReg
 	t.releaseReg = nil
@@ -395,6 +438,9 @@ func (t *pipeTicket) Done() {
 	}
 	if https {
 		t.a.releaseHTTPS(t.unauthKey, t.unknown, t.a.clock().Sub(t.httpsAt))
+	}
+	if churned {
+		t.a.lim.spendPipeChurn(t.ep)
 	}
 }
 
@@ -410,7 +456,7 @@ func (t *pipeTicket) releaseHeldLocked() {
 	}
 	if t.holdsUnauth {
 		t.holdsUnauth = false
-		t.a.freeUnauth(t.unauthKey, t.unknown)
+		t.a.freeUnauth(t.unauthKey, t.unknown, t.asnKey)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+
+	"github.com/hashicorp/yamux"
 )
 
 // Budget counts bytes held for a pipe whose peer is not yet authorized. Its
@@ -27,12 +29,12 @@ func WithPreAuthBudget(budget func(pipe net.Conn) Budget) MuxOption {
 	return func(l *MuxListener) { l.budget = budget }
 }
 
-// maxMeteredStreams bounds the streams a meter tracks at once: twice what a
-// pipe not yet authorized may have open while refused streams drain
-// (maxRefusedDraining), which covers yamux's backlog and the streams it
-// resets past it. A peer that opens more than this many without closing them
-// has its pipe closed.
-const maxMeteredStreams = 2 * maxRefusedDraining
+// maxMeteredStreams bounds the streams a meter tracks at once: those yamux
+// holds awaiting accept (its accept backlog) and twice the refused streams
+// the listener lets drain at once (maxRefusedDraining), which covers the
+// streams the listener holds. A peer that keeps more than this many open has
+// its pipe closed.
+var maxMeteredStreams = 2*maxRefusedDraining + yamux.DefaultConfig().AcceptBacklog
 
 var errTooManyStreams = errors.New("carrier: too many streams on a pipe not yet authorized")
 
@@ -70,9 +72,10 @@ type meter struct {
 
 	mu      sync.Mutex
 	streams map[uint32]*meteredStream
-	// unaccepted are the tracked streams the listener has not yet accepted,
-	// in the order their SYNs arrived (see accepted).
+	// unaccepted are the streams yamux holds awaiting accept, in the order
+	// their SYNs arrived (see accepted); backlog is how many it holds.
 	unaccepted []*meteredStream
+	backlog    int
 	// outstanding is what the meter has reserved and not released.
 	outstanding int64
 }
@@ -89,8 +92,10 @@ type meteredStream struct {
 	peerClosed  bool
 }
 
-func newMeter(pipe net.Conn, b Budget) *meter {
-	return &meter{Conn: pipe, budget: b, streams: map[uint32]*meteredStream{}}
+// newMeter meters pipe, as read by a yamux session whose accept backlog is
+// backlog.
+func newMeter(pipe net.Conn, b Budget, backlog int) *meter {
+	return &meter{Conn: pipe, budget: b, backlog: backlog, streams: map[uint32]*meteredStream{}}
 }
 
 // Read reads from the pipe and reserves what it read for the streams it is
@@ -189,14 +194,16 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 		id := binary.BigEndian.Uint32(m.hdr[4:8])
 		length := binary.BigEndian.Uint32(m.hdr[8:12])
 		s := m.streams[id]
-		// Stream 0 is the session's own: a ping carries SYN on it.
-		if s == nil && flags&yamuxFlagSYN != 0 && id != 0 {
+		// Stream 0 is the session's own: a ping carries SYN on it. A stream
+		// opened while yamux's accept backlog is full is reset by yamux,
+		// which discards what is sent on it: it is not tracked.
+		if s == nil && flags&yamuxFlagSYN != 0 && id != 0 && len(m.unaccepted) < m.backlog {
 			if len(m.streams) >= maxMeteredStreams {
 				return charge, release, errTooManyStreams
 			}
 			s = &meteredStream{id: id}
 			m.streams[id] = s
-			m.queueLocked(s)
+			m.unaccepted = append(m.unaccepted, s)
 		}
 		m.target = nil
 		if typ == yamuxTypeData {
@@ -225,51 +232,47 @@ func (m *meter) parse(b []byte) (charge, release int64, err error) {
 	return charge, release, nil
 }
 
-// queueLocked adds a newly opened stream to those awaiting accept,
-// dropping from the queue, now and then, the streams no longer tracked.
-// The caller holds m.mu.
-func (m *meter) queueLocked(s *meteredStream) {
-	if len(m.unaccepted) >= 2*maxMeteredStreams {
-		kept := m.unaccepted[:0]
-		for _, q := range m.unaccepted {
-			if m.streams[q.id] == q {
-				kept = append(kept, q)
-			}
-		}
-		m.unaccepted = kept
-	}
-	m.unaccepted = append(m.unaccepted, s)
-}
-
 // accepted notes that the listener accepted stream id from yamux. yamux
 // queues the streams it accepts in the order their SYNs arrive, and resets
 // a stream whose SYN finds its accept backlog full, dropping it and
-// discarding what is sent on it. So a tracked stream whose SYN came before
-// id's and that was not accepted first was reset: the meter forgets it,
-// releasing what it counted, and counts nothing sent on it after.
+// discarding what is sent on it. So a stream awaiting accept whose SYN came
+// before id's was reset: the meter forgets it, releasing what it counted,
+// and counts nothing sent on it after. Streams the meter's own count of the
+// backlog took as reset are never tracked at all; one yamux accepted after
+// all, the listener having taken another meanwhile, is accepted untracked.
 func (m *meter) accepted(id uint32) {
 	if m.stopped.Load() {
 		return
 	}
 	m.mu.Lock()
-	s := m.streams[id]
-	if m.stopped.Load() || s == nil || s.accepted {
+	if m.stopped.Load() {
+		m.mu.Unlock()
+		return
+	}
+	at := -1
+	for i, q := range m.unaccepted {
+		if q.id == id {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
 		m.mu.Unlock()
 		return
 	}
 	var release int64
-	for len(m.unaccepted) > 0 {
-		q := m.unaccepted[0]
-		m.unaccepted[0] = nil
-		m.unaccepted = m.unaccepted[1:]
-		if q == s {
-			s.accepted = true
-			break
-		}
-		if m.streams[q.id] == q && !q.accepted {
+	for i, q := range m.unaccepted[:at+1] {
+		m.unaccepted[i] = nil
+		switch {
+		case m.streams[q.id] != q:
+			// Forgotten meanwhile: closed at both ends, or reset.
+		case i == at:
+			q.accepted = true
+		default:
 			release += m.forget(q.id, q)
 		}
 	}
+	m.unaccepted = m.unaccepted[at+1:]
 	m.outstanding -= release
 	m.mu.Unlock()
 	if release > 0 {

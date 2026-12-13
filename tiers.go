@@ -30,10 +30,11 @@ import (
 // source's tier. Until some block is known, every source is unknown and the
 // tiers change nothing.
 //
-// With a prefix-to-AS table loaded, every source also counts against a
-// budget for its origin ASNs (asnKey), one per class: Limits.ASNShare per
-// cent of the class's pending cap and of its cap on bytes held before
-// authorization. Only unknown sources are refused at it. A lockout of a
+// With a prefix-to-AS table loaded, every source also counts against
+// budgets for its origin ASNs (asnKey): Limits.ASNShare per cent of its
+// class's pending cap (TCP connections), of its class's cap on bytes held
+// before authorization, and of the carrier listener's limit on pipes not yet
+// authorized. Only unknown sources are refused at it. A lockout of a
 // source whose ASNs have no known block halves the budget, down to a
 // sixteenth; it doubles back for each hour without one.
 //
