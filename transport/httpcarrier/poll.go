@@ -485,6 +485,8 @@ func (c *client) retry(what string, err error, backoff *time.Duration) bool {
 		// slot, say -- so wait that long, with jitter, as Dial does for a SYN.
 		wait = se.RetryAfter/2 + rand.N(se.RetryAfter)
 	}
+	// Never wait past Grace: the pipe fails then, whatever the broker asked.
+	wait = max(min(wait, c.cfg.Grace-since), 0)
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
