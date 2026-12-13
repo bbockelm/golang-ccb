@@ -247,6 +247,10 @@ type asnFileState struct {
 	// again: a prefix-to-AS file's path, or the organizations file's ETag.
 	Rejected     string `json:"rejected,omitempty"`
 	RejectedETag string `json:"rejected_etag,omitempty"`
+	// DamagedSHA256 is the SHA-256 of the last download whose compressed
+	// stream was damaged. The same bytes damaged twice are the server's
+	// file, not the network: that file is refused.
+	DamagedSHA256 string `json:"damaged_sha256,omitempty"`
 }
 
 func (s asnStore) readState() (asnState, error) {
@@ -916,14 +920,21 @@ func (d *asnDownloader) checkedElsewhere(j *asnJob) bool {
 			return true
 		}
 	}
-	d.adoptLocked(disk)
+	if d.adoptLocked(disk) && d.updated != nil {
+		d.updated() // does not block
+	}
 	return false
 }
 
 // adoptLocked takes the state file's record of the files, which is what is
 // on disk, keeping this process's own job records where the file has none.
-func (d *asnDownloader) adoptLocked(disk asnState) {
+// It reports whether that names a file other than the one this process
+// last knew: another process installed it, and it should be loaded.
+func (d *asnDownloader) adoptLocked(disk asnState) (changed bool) {
 	for k, v := range disk.Files {
+		if mine := d.st.Files[k]; mine == nil || mine.SHA256 != v.SHA256 {
+			changed = changed || v.SHA256 != ""
+		}
 		c := *v
 		d.st.Files[k] = &c
 	}
@@ -933,6 +944,7 @@ func (d *asnDownloader) adoptLocked(disk asnState) {
 			d.st.Jobs[k] = &c
 		}
 	}
+	return changed
 }
 
 func (d *asnDownloader) cloneStateLocked() asnState {
@@ -1129,7 +1141,12 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 		err = checkCollapse(n, &fs, ok, "prefixes")
 	}
 	if err != nil && asnDamaged(err) {
-		return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
+		if got.sum != fs.DamagedSHA256 {
+			fs.DamagedSHA256 = got.sum
+			d.saveFileState(ds, fs)
+			return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
+		}
+		err = fmt.Errorf("the same damaged bytes twice; the file is damaged on the server: %w", err)
 	}
 	if err != nil {
 		fs.Rejected = e.path
@@ -1146,7 +1163,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 	}
 	fs.Source, fs.SourceURL, fs.Seq, fs.Generated = e.path, base, e.seq, e.time
 	fs.ETag, fs.LastModified = got.header.Get("ETag"), got.header.Get("Last-Modified")
-	fs.SHA256, fs.Records, fs.Installed, fs.Rejected = got.sum, n, time.Now(), ""
+	fs.SHA256, fs.Records, fs.Installed, fs.Rejected, fs.DamagedSHA256 = got.sum, n, time.Now(), "", ""
 	d.saveFileState(ds, fs)
 	d.log.Info(asnDescribePrefixes+" downloaded", "dataset", ds.key, "file", path.Base(e.path),
 		"prefixes", n, "bytes", got.size)
@@ -1202,7 +1219,12 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 		err = checkCollapse(n, &fs, ok, "AS numbers")
 	}
 	if err != nil && asnDamaged(err) {
-		return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
+		if got.sum != fs.DamagedSHA256 {
+			fs.DamagedSHA256 = got.sum
+			d.saveFileState(ds, fs)
+			return false, fmt.Errorf("%s: damaged in transit: %w", fileURL, err)
+		}
+		err = fmt.Errorf("the same damaged bytes twice; the file is damaged on the server: %w", err)
 	}
 	if err != nil {
 		fs.URL, fs.RejectedETag = base, etag
@@ -1219,7 +1241,7 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 	}
 	fs.URL, fs.Source, fs.SourceURL, fs.Generated = base, ds.latest, base, mtime.Unix()
 	fs.ETag, fs.LastModified, fs.RejectedETag = etag, lm, ""
-	fs.SHA256, fs.Records, fs.Installed = got.sum, n, time.Now()
+	fs.SHA256, fs.Records, fs.Installed, fs.DamagedSHA256 = got.sum, n, time.Now(), ""
 	d.saveFileState(ds, fs)
 	d.log.Info(asnDescribeOrgs+" downloaded", "asns", n, "bytes", got.size,
 		"data_time", mtime.UTC().Format(time.RFC3339))

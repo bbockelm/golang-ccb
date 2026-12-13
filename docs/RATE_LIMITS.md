@@ -220,12 +220,19 @@ The packaged `htc-ccb.conf` has this line, but an upgrade keeps a copy of
 that file you have edited as it was. At startup and on reconfig the broker
 logs `condor_preen will remove this file from SPOOL; add its name to
 VALID_SPOOL_FILES` for the download directory, and for
-`CCB_SESSION_CACHE_FILE`, when either is directly in SPOOL and not listed.
+`CCB_SESSION_CACHE_FILE` and its SQLite `-wal` and `-shm` files, when either
+is directly in SPOOL and not listed. It matches the list as `condor_preen`
+does: case-sensitively, with `*` the only wildcard. The line it suggests for
+the session cache ends in `*`, so that it covers all three files.
 
 The directory must be an absolute path. The broker creates it if its parent
 exists, and does not download into it if it is a symbolic link, is owned
 by another user, or can be written by its group or others: whoever can
-write there chooses the table sources are classified by. One process at a
+write there chooses the table sources are classified by. A directory
+created ahead of time as root, or made a symbolic link, is refused with
+`download directory:` in the log; give it to the user the broker runs as
+(`chown condor: /var/lib/condor/spool/htc-ccb-asn`, mode 755), and point
+`CCB_LIMIT_ASN_DOWNLOAD_DIR` at the real directory rather than a link. One process at a
 time downloads into a directory; another broker sharing it loads what the
 first downloads, and does not check again what the first checked within
 half an interval.
@@ -280,7 +287,8 @@ would replace, and not be a gzip stream inside another. A complete file
 that fails these checks is refused: it is logged and not downloaded again,
 and every check that finds it still the newest counts as a failure until a
 newer one is published. A file damaged in transit is not refused; it is
-fetched again.
+fetched again. The same bytes damaged the same way twice are the server's
+file, not the network, and are refused.
 
 What it keeps, in the download directory:
 
