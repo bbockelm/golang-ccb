@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,6 +99,9 @@ type ListenConfig struct {
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	IdleTimeout       time.Duration
+	// MaxUnauthorized caps the pipes whose peers are not yet authorized, when
+	// serving without a token. Zero means UnauthorizedLimit(MaxSessions).
+	MaxUnauthorized int
 	// Mount, if set, builds a handler for the requests on Path that are not
 	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
 	// how a second carrier shares this listener's port, session limits,
@@ -124,6 +128,13 @@ type Admission struct {
 	// Available reports whether Acquire would succeed for source now, without
 	// taking a slot.
 	Available func(source string) bool
+	// HoldUnauthorized claims a place among the pipes whose peers are not yet
+	// authorized, reporting whether one was free; FreeUnauthorized returns it.
+	// They are counted only when the listener serves without a token, and a
+	// pipe frees its place when it is authorized or closes. With a token they
+	// always succeed.
+	HoldUnauthorized func() bool
+	FreeUnauthorized func()
 	// Acquire claims a session slot for a peer at source (see SourceOf),
 	// reporting whether one was free. Release returns it.
 	Acquire func(source string) bool
@@ -181,7 +192,21 @@ type Listener struct {
 	mu           sync.Mutex
 	sessions     int
 	perSource    map[string]int
+
+	// Pipes whose peers are not yet authorized, when serving without a token,
+	// and the most there may be at once.
+	unauthorized    int
+	maxUnauthorized int
+	// authReadLimit is the read limit once a pipe's peer is authorized.
+	authReadLimit int64
 }
+
+// UnauthorizedLimit is how many pipes whose peers are not yet authorized a
+// listener serving without a token holds at once: half its session limit, and
+// at least 256. A peer is authorized a few round trips after its pipe opens,
+// so this bounds a burst -- every node redialling after a broker restart --
+// rather than the steady state.
+func UnauthorizedLimit(maxSessions int) int { return max(256, maxSessions/2) }
 
 // Listen starts serving the WebSocket carrier on cfg.Addr.
 func Listen(cfg ListenConfig) (*Listener, error) {
@@ -219,19 +244,29 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		maxPerSource: cfg.MaxPerSource,
 		perSource:    make(map[string]int),
 	}
+	l.maxUnauthorized = UnauthorizedLimit(maxSessions)
+	if cfg.MaxUnauthorized > 0 {
+		l.maxUnauthorized = cfg.MaxUnauthorized
+	}
+	l.authReadLimit = -1 // unlimited: an authorized peer, yamux-bounded
+	if cfg.ReadLimit > 0 {
+		l.authReadLimit = cfg.ReadLimit
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, l.handle)
 	if cfg.Mount != nil {
 		l.mounted = cfg.Mount(Admission{
-			Path:        path,
-			Verify:      cfg.Verify,
-			ReadLimit:   readLimit,
-			MaxSessions: maxSessions,
-			Available:   l.available,
-			Acquire:     l.acquire,
-			Release:     l.release,
-			Deliver:     l.deliver,
-			Done:        ctx.Done(),
+			Path:             path,
+			Verify:           cfg.Verify,
+			ReadLimit:        readLimit,
+			MaxSessions:      maxSessions,
+			Available:        l.available,
+			HoldUnauthorized: l.holdUnauthorized,
+			FreeUnauthorized: l.freeUnauthorized,
+			Acquire:          l.acquire,
+			Release:          l.release,
+			Deliver:          l.deliver,
+			Done:             ctx.Done(),
 		})
 		// Everything below the path goes to the mounted handler. A path that
 		// already ends in "/" is itself that subtree pattern, and handle
@@ -282,13 +317,21 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	// no longer an HTTP response to refuse with.
 	source := SourceOf(r)
 	if !l.acquire(source) {
+		w.Header().Set("Retry-After", "1")
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
+		return
+	}
+	if !l.holdUnauthorized() {
+		l.release(source)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many carrier sessions not yet authorized", http.StatusServiceUnavailable)
 		return
 	}
 	released := false
 	defer func() {
 		if !released {
 			l.release(source)
+			l.freeUnauthorized()
 		}
 	}()
 
@@ -296,14 +339,21 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return // Accept already wrote a response
 	}
-	if l.readLimit != 0 {
-		c.SetReadLimit(l.readLimit)
-	} else {
-		c.SetReadLimit(-1) // unlimited: authenticated peer, yamux-bounded
-	}
-
+	// NetConn lifts the read limit, so it is set after.
 	nc := websocket.NetConn(l.ctx, c, websocket.MessageBinary)
-	wc := &connWrap{Conn: nc, done: make(chan struct{}), release: func() { l.release(source) }}
+	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), release: func() { l.release(source) }}
+	if l.verify != nil {
+		wc.authorized.Store(true)
+		c.SetReadLimit(l.authReadLimit)
+	} else {
+		limit := l.readLimit
+		if limit == 0 {
+			limit = -1
+		}
+		c.SetReadLimit(limit)
+		wc.onAuthorize = func() { c.SetReadLimit(l.authReadLimit) }
+		wc.freeUnauthorized = l.freeUnauthorized
+	}
 	released = true // wc owns the slot from here
 	select {
 	case l.conns <- wc:
@@ -507,9 +557,16 @@ func FailedInPath(err error) bool {
 // returns the pipe's admission slot.
 type connWrap struct {
 	net.Conn
+	ws      *websocket.Conn
 	done    chan struct{}
 	release func()
 	once    sync.Once
+
+	authorized       atomic.Bool
+	onAuthorize      func() // lifts the read limit
+	unauthMu         sync.Mutex
+	unauthFreed      bool
+	freeUnauthorized func() // nil when the listener counts none
 }
 
 func (c *connWrap) Close() error {
@@ -518,8 +575,33 @@ func (c *connWrap) Close() error {
 		if c.release != nil {
 			c.release()
 		}
+		c.freeUnauthorizedOnce()
 	})
 	return c.Conn.Close()
+}
+
+// Authorized reports whether the pipe's peer presented a verified token.
+func (c *connWrap) Authorized() bool { return c.authorized.Load() }
+
+// Authorize lifts the pipe's read limit to an authorized peer's and frees its
+// place among the pipes not yet authorized. See carrier.Authorizer.
+func (c *connWrap) Authorize() {
+	if !c.authorized.CompareAndSwap(false, true) {
+		return
+	}
+	if c.onAuthorize != nil {
+		c.onAuthorize()
+	}
+	c.freeUnauthorizedOnce()
+}
+
+func (c *connWrap) freeUnauthorizedOnce() {
+	c.unauthMu.Lock()
+	defer c.unauthMu.Unlock()
+	if c.freeUnauthorized != nil && !c.unauthFreed {
+		c.unauthFreed = true
+		c.freeUnauthorized()
+	}
 }
 
 // acquire takes an admission slot for a pipe from source, reporting whether one
@@ -543,6 +625,40 @@ func (l *Listener) available(source string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.sessions < l.maxSessions && (l.maxPerSource <= 0 || l.perSource[source] < l.maxPerSource)
+}
+
+// holdUnauthorized takes a place among the pipes not yet authorized, when the
+// listener serves without a token.
+func (l *Listener) holdUnauthorized() bool {
+	if l.verify != nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthorized >= l.maxUnauthorized {
+		return false
+	}
+	l.unauthorized++
+	return true
+}
+
+func (l *Listener) freeUnauthorized() {
+	if l.verify != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthorized > 0 {
+		l.unauthorized--
+	}
+}
+
+// Unauthorized reports the number of pipes whose peers are not yet
+// authorized, when the listener serves without a token.
+func (l *Listener) Unauthorized() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unauthorized
 }
 
 // release returns a slot taken by acquire. It is idempotent per connWrap, which
