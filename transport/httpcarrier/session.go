@@ -32,6 +32,9 @@ type ServerConfig struct {
 	Window int
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
+
+	// expirySlack overrides the package's expirySlack (tests).
+	expirySlack time.Duration
 }
 
 // Server serves the HTTPS carrier: SYN requests on the carrier path, and the
@@ -699,9 +702,18 @@ func (sess *session) expired(now time.Time) bool {
 		if hold == 0 {
 			hold = DefaultHold
 		}
-		ttl = 2*hold + expirySlack
+		ttl = 2*hold + sess.srv.idleSlack()
 	}
 	return now.Sub(sess.lastSeen) > ttl
+}
+
+// idleSlack is what a confirmed session's idle lifetime adds to twice its
+// hold time.
+func (s *Server) idleSlack() time.Duration {
+	if s.cfg.expirySlack > 0 {
+		return s.cfg.expirySlack
+	}
+	return expirySlack
 }
 
 // remove ends a session: its pipe fails with err (a no-op if it already

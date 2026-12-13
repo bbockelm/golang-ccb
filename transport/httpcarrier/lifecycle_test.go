@@ -390,3 +390,127 @@ func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
 	}
 	t.Logf("%d nodes in %s", nodes, took.Round(100*time.Millisecond))
 }
+
+// takeWholeTransport reads each response whole, as a buffering proxy does,
+// then hands it on at about rate bytes/second, as a slow link does: the broker
+// is done with the response long before the client has it.
+type takeWholeTransport struct {
+	base http.RoundTripper
+	rate int
+}
+
+func (s takeWholeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := s.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &slowBody{ReadCloser: io.NopCloser(bytes.NewReader(b)), rate: s.rate}
+	return resp, nil
+}
+
+// A response that takes longer than a session's idle lifetime to reach the
+// client, after the broker has finished sending it, does not end the session:
+// the client, still receiving, sends an ACK. (Lifetimes are shortened to keep
+// the test short.)
+func TestSlowDeliveryOfATakenResponseKeepsTheSession(t *testing.T) {
+	ts := startServer(t, serverOpts{window: 32 << 20, expirySlack: 3 * time.Second})
+	c := dial(t, ts, DialConfig{
+		Transport:        takeWholeTransport{base: &http.Transport{}, rate: 128 << 10},
+		Hold:             time.Second,
+		Grace:            10 * time.Second,
+		Window:           32 << 20,
+		receiveKeepalive: time.Second,
+	})
+	sc := ts.accept(t)
+	payload := randomBytes(43, 1<<20) // 8 s at the link's rate; the idle lifetime is 5 s
+	go func() { _, _ = sc.Write(payload) }()
+	got := make([]byte, len(payload))
+	_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
+	start := time.Now()
+	n, err := io.ReadFull(c, got)
+	if err != nil {
+		t.Fatalf("after %s and %d of %d bytes: %v", time.Since(start).Round(time.Second), n, len(payload), err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("the bytes downloaded differ from those sent")
+	}
+	// The session is still there: an exchange after the delivery works.
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatalf("write after the delivery: %v", err)
+	}
+	ping := make([]byte, 4)
+	_ = sc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(sc, ping); err != nil || string(ping) != "ping" {
+		t.Fatalf("the broker side read %q, %v after the delivery", ping, err)
+	}
+}
+
+// The keepalive counts bytes as they arrive, not whole frames: a link so slow
+// that one 256 KiB frame takes longer than the idle lifetime still keeps the
+// session. (6.4 s a frame here, against a 5 s lifetime.)
+func TestKeepaliveCountsBytesNotFrames(t *testing.T) {
+	ts := startServer(t, serverOpts{window: 32 << 20, expirySlack: 3 * time.Second})
+	c := dial(t, ts, DialConfig{
+		Transport:        takeWholeTransport{base: &http.Transport{}, rate: 40 << 10},
+		Hold:             time.Second,
+		Grace:            10 * time.Second,
+		Window:           32 << 20,
+		receiveKeepalive: time.Second,
+	})
+	sc := ts.accept(t)
+	payload := randomBytes(44, 512<<10)
+	go func() { _, _ = sc.Write(payload) }()
+	got := make([]byte, len(payload))
+	_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
+	start := time.Now()
+	n, err := io.ReadFull(c, got)
+	if err != nil {
+		t.Fatalf("after %s and %d of %d bytes: %v", time.Since(start).Round(time.Second), n, len(payload), err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("the bytes downloaded differ from those sent")
+	}
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatalf("write after the delivery: %v", err)
+	}
+	ping := make([]byte, 4)
+	_ = sc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(sc, ping); err != nil || string(ping) != "ping" {
+		t.Fatalf("the broker side read %q, %v after the delivery", ping, err)
+	}
+}
+
+// On a healthy streamed session, where every poll ends within its hold, the
+// keepalive adds no requests.
+func TestKeepaliveAddsNothingToAHealthySession(t *testing.T) {
+	const hold = 2 * time.Second
+	count := func(keepalive time.Duration) int64 {
+		ts := startServer(t, serverOpts{})
+		c := dial(t, ts, DialConfig{Hold: hold, receiveKeepalive: keepalive})
+		sc := ts.accept(t)
+		go func() { _, _ = io.Copy(io.Discard, c) }()
+		before := ts.requests.Load()
+		for end := time.Now().Add(5 * hold); time.Now().Before(end); {
+			if _, err := sc.Write(make([]byte, 1024)); err != nil {
+				t.Errorf("write: %v", err)
+				return 0
+			}
+			time.Sleep(hold / 8) // a trickle of downstream data
+		}
+		return ts.requests.Load() - before
+	}
+	var with, without int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); with = count(100 * time.Millisecond) }()
+	go func() { defer wg.Done(); without = count(time.Hour) }()
+	wg.Wait()
+	if with > without+1 {
+		t.Fatalf("%d session requests with the keepalive, %d without", with, without)
+	}
+}
