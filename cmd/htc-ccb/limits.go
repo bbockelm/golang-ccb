@@ -40,6 +40,8 @@ func logLimits(log *logging.Logger, l ccbserver.Limits) {
 // reloadLimits applies a reconfigured policy. A configuration that does not
 // parse keeps the policy already in force: a broker that dropped its limits
 // because of a typo would be open to exactly the traffic they were set for.
+// The server reloads CCB_LIMIT_ASN_FILES if they changed, and keeps the
+// table it has if they cannot be loaded.
 func reloadLimits(log *logging.Logger, srv *ccbserver.Server, cfg *config.Config) {
 	l, err := brokerLimits(cfg)
 	if err == nil {
@@ -49,5 +51,5 @@ func reloadLimits(log *logging.Logger, srv *ccbserver.Server, cfg *config.Config
 		log.Error(logging.DestinationGeneral, "rate limits not reconfigured; keeping the previous policy", "error", err)
 		return
 	}
-	logLimits(log, l)
+	logLimits(log, srv.Limits())
 }
