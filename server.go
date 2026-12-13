@@ -211,17 +211,6 @@ type Config struct {
 	CarrierMaxUnauthorizedStreams    int
 	CarrierMaxUnauthorizedStreamsOff bool
 
-	// CarrierUnauthorizedSocketBuffer is the size of the kernel send and
-	// receive buffers of each TCP connection to a WebSocket or HTTPS carrier
-	// listener serving without a token, until a pipe on it is authorized; then
-	// they are set to CarrierSocketBuffer. <= 0 ⇒ the wscarrier defaults;
-	// CarrierSocketBuffersOff leaves the kernel's buffers alone.
-	CarrierUnauthorizedSocketBuffer int
-	CarrierSocketBuffer             int
-	CarrierSocketBuffersOff         bool
-	// carrierSetSocketBuffer, for tests, replaces how a buffer size is set.
-	carrierSetSocketBuffer func(c net.Conn, size int)
-
 	// CarrierMaxUnauthorizedPerSource caps the WebSocket and HTTPS carrier
 	// pipes from one source (an address masked to its class's source prefix)
 	// whose peers are not yet authorized. 0 disables it, the default.
@@ -586,7 +575,7 @@ func New(cfg Config) (*Server, error) {
 	lim.setStats(st)
 	s := &Server{
 		limits:           lim,
-		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource),
+		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource, !cfg.CarrierPipeProbationOff),
 		stats:            st,
 		cfg:              cfg,
 		log:              cfg.Logger,

@@ -103,8 +103,8 @@ type firstBytesBroker struct {
 	timers  *fakeTimers
 	pipes   chan net.Conn
 	silent  atomic.Int32
-	flooded atomic.Int32
-	last    atomic.Value // net.Conn: the last pipe Silent or Flooded was told of
+	overrun atomic.Int32
+	last    atomic.Value // net.Conn: the last pipe Silent or Overrun was told of
 }
 
 func newFirstBytesBroker(t *testing.T, pre, bare bool, opts ...MuxOption) *firstBytesBroker {
@@ -116,7 +116,7 @@ func newFirstBytesBroker(t *testing.T, pre, bare bool, opts ...MuxOption) *first
 		WithFirstBytesTimeout(15 * time.Second),
 		WithPipeHooks(PipeHooks{
 			Silent:  func(p net.Conn) { b.silent.Add(1); b.last.Store(p) },
-			Flooded: func(p net.Conn) { b.flooded.Add(1); b.last.Store(p) },
+			Overrun: func(p net.Conn) { b.overrun.Add(1); b.last.Store(p) },
 		}),
 		func(l *MuxListener) { l.afterFunc = b.timers.afterFunc },
 	}

@@ -68,7 +68,7 @@ func lockOut(t *testing.T, lm *limiter, ip string) {
 func newAdmitter(t *testing.T, l Limits, maxUnauth int) (*pipeAdmitter, *limiter, *fakeJournal) {
 	t.Helper()
 	lm, j, _ := newRepLimiter(t, l)
-	return newPipeAdmitter(lm, maxUnauth), lm, j
+	return newPipeAdmitter(lm, maxUnauth, true), lm, j
 }
 
 func mustAdmit(t *testing.T, a *pipeAdmitter, remote string) *pipeTicket {
@@ -256,18 +256,18 @@ func TestPipeRejectionsAndSilenceScore(t *testing.T) {
 	}
 
 	tk3 := mustAdmit(t, a, "198.51.100.11:1")
-	a.flooded(&ticketedPipe{ticket: tk3})
-	if got := repReasons(lm, "198.51.100.11", trackProbe); got[reasonStreamFlood] != 1 {
-		t.Fatalf("a flooding pipe scored %v", got)
+	a.overrun(&ticketedPipe{ticket: tk3})
+	if got := repReasons(lm, "198.51.100.11", trackProbe); got[reasonStreamOverrun] != 1 {
+		t.Fatalf("an overrunning pipe scored %v", got)
 	}
 	if lv := repLevel(lm, "198.51.100.11", trackProbe); lv < 4.9 || lv > 5 {
-		t.Fatalf("a flooding pipe scored %v, want 5", lv)
+		t.Fatalf("an overrunning pipe scored %v, want 5", lv)
 	}
 	tk4 := mustAdmit(t, a, "198.51.100.12:1")
 	tk4.Authorized()
-	a.flooded(&ticketedPipe{ticket: tk4})
+	a.overrun(&ticketedPipe{ticket: tk4})
 	if lv := repLevel(lm, "198.51.100.12", trackProbe); lv != 0 {
-		t.Fatalf("an authorized pipe's flood scored %v", lv)
+		t.Fatalf("an authorized pipe's overrun scored %v", lv)
 	}
 }
 
@@ -387,28 +387,89 @@ func TestStreamsScoreAgainstThePipeUntilAuthorized(t *testing.T) {
 	}
 }
 
-// The stream cap and the small socket buffers apply by default, and step
-// aside by default when the probation is off -- pipes that are never
-// authorized are then expected -- unless set explicitly.
+// The stream cap applies by default, and steps aside by default when the
+// probation is off -- pipes that are never authorized are then expected --
+// unless set explicitly.
 func TestUnauthorizedLimitsFollowProbation(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		cfg                Config
-		streams, bufferSet int
+		name    string
+		cfg     Config
+		streams int
 	}{
-		{"defaults", Config{}, carrier.DefaultUnauthorizedStreams, 0},
-		{"probation off", Config{CarrierPipeProbationOff: true}, 0, -1},
-		{"probation off, set", Config{CarrierPipeProbationOff: true, CarrierMaxUnauthorizedStreams: 3, CarrierUnauthorizedSocketBuffer: 8192}, 3, 8192},
-		{"turned off", Config{CarrierMaxUnauthorizedStreamsOff: true, CarrierSocketBuffersOff: true}, 0, -1},
+		{"defaults", Config{}, carrier.DefaultUnauthorizedStreams},
+		{"probation off", Config{CarrierPipeProbationOff: true}, 0},
+		{"probation off, set", Config{CarrierPipeProbationOff: true, CarrierMaxUnauthorizedStreams: 3}, 3},
+		{"turned off", Config{CarrierMaxUnauthorizedStreamsOff: true}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Server{cfg: tc.cfg}
 			if got := s.unauthorizedStreams(); got != tc.streams {
 				t.Errorf("stream cap %d, want %d", got, tc.streams)
 			}
-			if got := s.unauthorizedSocketBuffer(); got != tc.bufferSet {
-				t.Errorf("unauthorized socket buffer %d, want %d", got, tc.bufferSet)
-			}
 		})
+	}
+}
+
+// unauthorizedFrom is how many pipes from the source at ip are not yet
+// authorized, for tests.
+func (a *pipeAdmitter) unauthorizedFrom(ip string) int {
+	ep := a.lim.endpointForString(ip)
+	key := keyIn(a.lim.policy().classify(ep.addr), ep.addr)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unauth[key]
+}
+
+// With the probation off, a pipe is still checked against its source's
+// pending cap as it opens, but does not hold a place there: a pipe that is
+// never authorized would hold it for life.
+func TestPipeHoldsNoPendingWithProbationOff(t *testing.T) {
+	const src = "198.51.100.7"
+	l := lockoutLimits(BanEnforce)
+	l.Default.MaxPending = 2
+	lm, _, _ := newRepLimiter(t, l)
+	a := newPipeAdmitter(lm, 0, false)
+	for i := range 10 {
+		if _, err := a.admit(src + ":1"); err != nil {
+			t.Fatalf("pipe %d refused: %v", i, err)
+		}
+	}
+	if n := pendingFrom(lm, src); n != 0 {
+		t.Fatalf("%d pending places held with the probation off, want none", n)
+	}
+}
+
+// A first-bytes closure is not scored while the broker is the slow one: for
+// a minute after the source hit its pending cap, as other handshake
+// timeouts are not.
+func TestSilentPipeIsSaturable(t *testing.T) {
+	const src = "198.51.100.7"
+	a, lm, _ := newAdmitter(t, lockoutLimits(BanEnforce), 0)
+	tk := mustAdmit(t, a, src+":1")
+	lm.rep.pendingCapHit(ep(src))
+	a.silent(&ticketedPipe{ticket: tk})
+	if lv := repLevel(lm, src, trackProbe); lv != 0 {
+		t.Fatalf("a silent pipe scored %v while its source was at its pending cap", lv)
+	}
+	tk2 := mustAdmit(t, a, "198.51.100.8:1")
+	a.silent(&ticketedPipe{ticket: tk2})
+	if lv := repLevel(lm, "198.51.100.8", trackProbe); lv < 1.9 || lv > 2 {
+		t.Fatalf("a silent pipe scored %v, want 2", lv)
+	}
+}
+
+// A pipe refused by the per-source unauthorized cap spends no connect token.
+func TestUnauthorizedCapRefusalSpendsNoToken(t *testing.T) {
+	const src = "198.51.100.7"
+	l := lockoutLimits(BanEnforce)
+	l.Default.Connect = Rate{PerSecond: 0.001, Burst: 2}
+	a, _, _ := newAdmitter(t, l, 1)
+	first := mustAdmit(t, a, src+":1")
+	if _, err := a.admit(src + ":2"); err == nil {
+		t.Fatal("a second unauthorized pipe was admitted past the cap of 1")
+	}
+	first.Done()
+	if _, err := a.admit(src + ":3"); err != nil {
+		t.Fatalf("the source's second token was spent by the refused pipe: %v", err)
 	}
 }

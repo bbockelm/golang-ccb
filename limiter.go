@@ -638,6 +638,15 @@ func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
 	}
+	return l.admitCapacity(ep)
+}
+
+// admitCapacity is admitEndpoint after the lockout check: the source's
+// pending place, then a connect token.
+func (l *limiter) admitCapacity(ep endpoint) (func(), error) {
+	if ep.exempt {
+		return func() {}, nil
+	}
 	release, err := l.acquire(kindPending, ep)
 	if err != nil {
 		var le *LimitError

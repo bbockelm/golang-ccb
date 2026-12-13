@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -47,49 +49,29 @@ func TestUnauthorizedStreamCap(t *testing.T) {
 	for range 5 {
 		b.stream(t, d)
 	}
-	if n := b.flooded.Load(); n != 0 {
-		t.Fatalf("Flooded ran %d times for refusals its peer closed", n)
+	if n := b.overrun.Load(); n != 0 {
+		t.Fatalf("Overrun ran %d times for refusals its peer closed", n)
 	}
 }
 
-// A peer that keeps refused streams open, or sends on one after it is closed,
-// has its pipe closed and reported; a peer that closes them as a CEDAR
-// client does is left alone however many it opens.
-func TestUnauthorizedStreamFlood(t *testing.T) {
+// A peer that sends well past a CEDAR command on a stream the broker refused
+// has its pipe closed and reported; one that closes its refused streams as a
+// CEDAR client does is left alone however many it opens.
+func TestRefusedStreamOverrun(t *testing.T) {
 	t.Run("closes what is refused", func(t *testing.T) {
 		b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1))
 		d, pipe := b.dial(t)
 		b.timers.await(t)
 		b.stream(t, d)
-		for i := range 3 * floodLingering {
+		for i := range 64 {
 			st, refused := refusedStream(t, d)
 			if !refused {
 				t.Fatalf("stream %d past the cap was not refused", i)
 			}
 			_ = st.Close()
 		}
-		if n := b.flooded.Load(); n != 0 || pipe.(*trackedPipe).closed.Load() {
-			t.Fatalf("a peer that closed its refused streams was treated as flooding (Flooded %d)", n)
-		}
-	})
-	t.Run("keeps them open", func(t *testing.T) {
-		b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1))
-		d, pipe := b.dial(t)
-		b.timers.await(t)
-		b.stream(t, d)
-		for range floodLingering + 1 {
-			st, err := d.Open(t.Context())
-			if err != nil {
-				break // the pipe is already gone
-			}
-			t.Cleanup(func() { _ = st.Close() })
-		}
-		waitFor(t, "the flooding pipe to close", pipe.(*trackedPipe).closed.Load)
-		if n := b.flooded.Load(); n != 1 {
-			t.Fatalf("Flooded ran %d times, want 1", n)
-		}
-		if b.last.Load() != pipe {
-			t.Fatal("Flooded was not handed the pipe")
+		if n := b.overrun.Load(); n != 0 || pipe.(*trackedPipe).closed.Load() {
+			t.Fatalf("a peer that closed its refused streams was reported (Overrun %d)", n)
 		}
 	})
 	t.Run("sends on a refused stream", func(t *testing.T) {
@@ -101,16 +83,158 @@ func TestUnauthorizedStreamFlood(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		go func() { _, _ = st.Write(make([]byte, 4*floodDrain)) }()
-		waitFor(t, "the flooding pipe to close", pipe.(*trackedPipe).closed.Load)
-		if n := b.flooded.Load(); n != 1 {
-			t.Fatalf("Flooded ran %d times, want 1", n)
+		go func() { _, _ = st.Write(make([]byte, 4*overrunBytes)) }()
+		waitFor(t, "the pipe to close", pipe.(*trackedPipe).closed.Load)
+		if n := b.overrun.Load(); n != 1 {
+			t.Fatalf("Overrun ran %d times, want 1", n)
+		}
+		if b.last.Load() != pipe {
+			t.Fatal("Overrun was not handed the pipe")
 		}
 	})
 }
 
-// The cap applies only to a pipe whose peer must still be authorized, and
-// only such a pipe gets the short accept backlog.
+// A burst of streams opened at once -- outbound connections queued while a
+// pipe was down, released when the new one comes up -- each behaving as a
+// CEDAR client does (send its command, read, close when the broker closes
+// it), is not reported and does not close the pipe, however long the
+// refused streams take to be closed: on a real path every client reads its
+// refusal a round trip after the whole burst was sent.
+func TestBurstOfWellBehavedStreams(t *testing.T) {
+	const capN, burst = DefaultUnauthorizedStreams, 64
+	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(capN))
+	d, pipe := b.dial(t)
+	b.timers.await(t)
+
+	accepted := make(chan net.Conn, burst)
+	go func() {
+		for {
+			c, err := b.ml.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	release := make(chan struct{})
+	var eofs atomic.Int32
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := d.Open(t.Context())
+			if err != nil {
+				return
+			}
+			defer st.Close()
+			_, _ = st.Write([]byte("a CEDAR command header"))
+			<-release // the round trip before the refusal is seen
+			_ = st.SetReadDeadline(time.Now().Add(30 * time.Second))
+			if _, err := io.Copy(io.Discard, st); err == nil {
+				eofs.Add(1)
+			}
+		}()
+	}
+	var held []net.Conn
+	for range capN {
+		held = append(held, <-accepted)
+	}
+	state := held[0].(*pipeConn).state
+	waitFor(t, "the burst to be refused", func() bool { return state.refused.Load() == burst-capN })
+	close(release)
+	waitFor(t, "the refused streams' peers to close them", func() bool { return eofs.Load() == burst-capN })
+	for _, c := range held {
+		_ = c.Close()
+	}
+	wg.Wait()
+	if n := b.overrun.Load(); n != 0 || pipe.(*trackedPipe).closed.Load() {
+		t.Fatalf("a burst of %d well-behaved streams was reported (Overrun %d) or closed the pipe (%v)",
+			burst, n, pipe.(*trackedPipe).closed.Load())
+	}
+}
+
+// A peer that keeps more refused streams open than yamux would hold in its
+// accept backlog has its pipe closed, unreported.
+func TestTooManyRefusedStreamsOpen(t *testing.T) {
+	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(1))
+	d, pipe := b.dial(t)
+	b.timers.await(t)
+	_, srv := b.stream(t, d)
+	state := srv.(*pipeConn).state
+	for range maxRefusedOpen + 1 {
+		st, err := d.Open(t.Context())
+		if err != nil {
+			break
+		}
+		t.Cleanup(func() { _ = st.Close() })
+	}
+	waitFor(t, "the pipe to close", pipe.(*trackedPipe).closed.Load)
+	if n := b.overrun.Load(); n != 0 {
+		t.Fatalf("Overrun ran %d times for streams left open", n)
+	}
+	if r := state.refused.Load(); r < maxRefusedOpen {
+		t.Fatalf("closed after %d refusals, want more than %d", r, maxRefusedOpen)
+	}
+}
+
+// Once a pipe that started capped is authorized, it takes a burst as large
+// as a pipe authorized on arrival does, every stream served.
+func TestAuthorizedPipeTakesABurst(t *testing.T) {
+	for _, pre := range []bool{false, true} {
+		name := "authorized later"
+		if pre {
+			name = "authorized on arrival"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newFirstBytesBroker(t, pre, false, WithUnauthorizedStreams(DefaultUnauthorizedStreams))
+			d, _ := b.dial(t)
+			if !pre {
+				b.timers.await(t)
+				_, s := b.stream(t, d)
+				AuthorizePipe(s)
+			}
+			go func() {
+				for {
+					c, err := b.ml.Accept()
+					if err != nil {
+						return
+					}
+					go func() { _, _ = io.Copy(c, c) }() // echo
+				}
+			}()
+			const burst = 500
+			var failed atomic.Int32
+			var wg sync.WaitGroup
+			for range burst {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					st, err := d.Open(t.Context())
+					if err != nil {
+						failed.Add(1)
+						return
+					}
+					defer st.Close()
+					_ = st.SetDeadline(time.Now().Add(30 * time.Second))
+					if _, err := st.Write([]byte("x")); err != nil {
+						failed.Add(1)
+						return
+					}
+					if _, err := io.ReadFull(st, make([]byte, 1)); err != nil {
+						failed.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if n := failed.Load(); n != 0 {
+				t.Fatalf("%d of %d streams on an authorized pipe failed", n, burst)
+			}
+		})
+	}
+}
+
+// The cap applies only to a pipe whose peer must still be authorized.
 func TestStreamCapScope(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -124,20 +248,6 @@ func TestStreamCapScope(t *testing.T) {
 			}
 		})
 	}
-	l := &MuxListener{unauthStreams: 4}
-	a, c := net.Pipe()
-	defer a.Close()
-	defer c.Close()
-	if got := l.serverConfig(&trackedPipe{Conn: a}).AcceptBacklog; got != unauthorizedBacklog {
-		t.Errorf("a pipe not yet authorized gets a backlog of %d, want %d", got, unauthorizedBacklog)
-	}
-	if got := l.serverConfig(&trackedPipe{Conn: a, pre: true}).AcceptBacklog; got != yamuxConfig(0).AcceptBacklog {
-		t.Errorf("an authorized pipe gets a backlog of %d, want yamux's", got)
-	}
-	l.unauthStreams = 0
-	if got := l.serverConfig(&trackedPipe{Conn: a}).AcceptBacklog; got != yamuxConfig(0).AcceptBacklog {
-		t.Errorf("with no cap, a backlog of %d, want yamux's", got)
-	}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -148,5 +258,41 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Once a pipe is authorized its streams are handed on one at a time, in the
+// order they were opened, as on a pipe that was never capped.
+func TestAuthorizedPipeHandsOnInOrder(t *testing.T) {
+	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(DefaultUnauthorizedStreams))
+	d, _ := b.dial(t)
+	b.timers.await(t)
+	_, s := b.stream(t, d)
+	AuthorizePipe(s)
+	const n = 200
+	for i := range n {
+		st, err := d.Open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if _, err := st.Write([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range n {
+		c, err := b.ml.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		var one [1]byte
+		_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(c, one[:]); err != nil {
+			t.Fatal(err)
+		}
+		if int(one[0]) != i%256 {
+			t.Fatalf("stream %d handed on as number %d: out of order", one[0], i)
+		}
 	}
 }

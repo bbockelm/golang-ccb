@@ -1016,15 +1016,8 @@ and `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` (both default off: behind an
 intercepting proxy every glidein arrives from the proxy's address, so these
 limits would fall on the one source that must not be limited). Until its
 broker is authorized a connection may also hold at most
-`CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4), and its TCP
-connections have small kernel socket buffers
-(`CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER`, default 32 KiB), raised to
-`CCB_CARRIER_SOCKET_BUFFER` (default 4 MiB) once it is authorized. On Linux
-the raised size is final -- setting it turns off the kernel's autotuning --
-and is capped by `net.core.rmem_max` and `net.core.wmem_max`; raise those
-for long, fast paths, or set `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER = 0` to
-leave the buffers to the kernel. With `CCB_CARRIER_PIPE_PROBATION = 0` neither
-the stream cap nor the small buffers apply unless their knobs are set.
+`CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4); with
+`CCB_CARRIER_PIPE_PROBATION = 0` that cap applies only if set.
 
 Each new tunnel is also admitted by the broker's rate limits and source
 lockouts, by the address it came from, as a TCP connection is: see
@@ -1085,7 +1078,6 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may stay open before its broker is authorized -- without a token -- or, with one, before it opens a connection (60; `0` disables) |
 | `CCB_CARRIER_PIPE_FIRST_BYTES` | without a token, seconds a tunnel may stay open before the broker receives the start of a command over it (15; `0` disables) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` | streams a tunnel may hold open before its broker is authorized (4; `0` = no cap) |
-| `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER` / `CCB_CARRIER_SOCKET_BUFFER` | without a token, the kernel socket buffer size in bytes of a carrier-port connection before and after a tunnel on it is authorized (32768 / 4194304; `0` for the first leaves the buffers to the kernel) |
 | `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | concurrent tunnels not yet authorized from one source, an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6` (0 = off; leave off behind a proxy) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |

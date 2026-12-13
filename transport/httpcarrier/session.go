@@ -530,11 +530,6 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 	// here on, while the rest of its body arrives.
 	sess.begin()
 	defer sess.end()
-	if raise := s.cfg.Admission.RaiseBuffers; raise != nil && sess.p.Authorized() {
-		// The session's peer is authorized: the connection this request
-		// came on gets an authorized pipe's socket buffers.
-		raise(r.Context())
-	}
 	limit := sess.p.requestLimit()
 	rest, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0)))
 	if err != nil {
@@ -831,8 +826,9 @@ func (sess *session) supersededBy(gen uint64) bool {
 func (sess *session) closedLocally() {
 	// Closed before its peer was authorized -- its probation ran out, say --
 	// the session never will be: its place among those not yet authorized is
-	// free from now.
+	// free from now, and so is what its admission holds.
 	sess.freeUnauthorized()
+	sess.ticket.Done()
 	if sess.p.finished() {
 		sess.srv.remove(sess, net.ErrClosed)
 	}

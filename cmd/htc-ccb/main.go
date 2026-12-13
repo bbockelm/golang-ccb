@@ -325,9 +325,6 @@ func run() error {
 		CarrierMaxUnauthorizedPerSource:  cc.maxUnauthPerSource,
 		CarrierMaxUnauthorizedStreams:    cc.unauthStreams,
 		CarrierMaxUnauthorizedStreamsOff: cc.unauthStreamsOff,
-		CarrierUnauthorizedSocketBuffer:  cc.unauthSocketBuffer,
-		CarrierSocketBuffer:              cc.socketBuffer,
-		CarrierSocketBuffersOff:          cc.socketBuffersOff,
 		CarrierClientTLS:                 cc.clientTLS,
 		CarrierToken:                     cc.token,
 		CarrierTokenSource:               cc.tokenSource,
@@ -756,11 +753,6 @@ type carrierSettings struct {
 	// unauthStreams is CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS.
 	unauthStreams    int
 	unauthStreamsOff bool
-	// unauthSocketBuffer and socketBuffer are
-	// CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER and CCB_CARRIER_SOCKET_BUFFER.
-	unauthSocketBuffer int
-	socketBuffer       int
-	socketBuffersOff   bool
 	// cmd: carrier child-process settings.
 	commandEnv   []string
 	commandDir   string
@@ -788,8 +780,6 @@ func readCarrierPipeLimits(cfg *config.Config, cc *carrierSettings) {
 	cc.firstBytes = time.Duration(secs) * time.Second
 	cc.maxUnauthPerSource = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE", 0)
 	cc.unauthStreams, cc.unauthStreamsOff = knobOrOff(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS")
-	cc.unauthSocketBuffer, cc.socketBuffersOff = knobOrOff(cfg, "CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER")
-	cc.socketBuffer = configInt(cfg, "CCB_CARRIER_SOCKET_BUFFER", 0)
 }
 
 // knobOrOff reads a knob whose explicit 0 turns its feature off while leaving

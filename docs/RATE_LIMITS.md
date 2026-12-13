@@ -112,24 +112,22 @@ A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until
 it closes. With `CCB_CARRIER_AUTH = token`, a pipe is authorized when its
 token is verified. Pending pipes share the per-source pending count with the
-source's TCP connections. A locked-out source's HTTPS carrier SYN is refused
-too, before a session is offered.
+source's TCP connections. With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes
+that are never authorized are expected, a pipe is checked against the
+pending cap as it opens but does not hold a place there. A locked-out
+source's HTTPS carrier SYN is refused too, before a session is offered.
 
-Until a pipe is authorized it also holds fewer resources:
-
-- at most `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4) open at
-  once. A stream past the cap is closed as it arrives; it is not queued. The
-  cap lifts when the pipe is authorized. Each stream may buffer up to 256
-  KiB, the window yamux gives every stream.
-- without a token, small kernel socket buffers:
-  `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER` (default 32 KiB) for each TCP
-  connection to the carrier port as it is accepted, raised to
-  `CCB_CARRIER_SOCKET_BUFFER` (default 4 MiB) once a pipe on it is
-  authorized. An HTTPS carrier session may use several connections; each is
-  raised when a request of an authorized session arrives on it.
-
-With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes that are never authorized
-are expected, neither applies unless its knob is set.
+Until a pipe is authorized it holds at most
+`CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4) open at once. Each
+stream may buffer up to 256 KiB, the window yamux gives every stream. A
+stream past the cap is closed as it arrives, not queued, and is not scored;
+whatever it sends before its peer closes it is read and discarded. The cap
+lifts when the pipe is authorized, and with `CCB_CARRIER_PIPE_PROBATION = 0`
+it applies only if set. A burst of streams past the cap -- outbound
+connections an inside broker queued while its pipe was down -- costs those
+connections a retry and nothing more. A pipe is closed if its peer sends
+more than 64 KiB on one refused stream (scored, below), or keeps more than
+256 refused streams open at once (not scored).
 
 While a pipe is not yet authorized, what its streams do is scored against the
 address it came from, exactly as for a TCP connection from that address (see
@@ -254,9 +252,9 @@ does any of these, so the lockouts are long.
 | Sent a command the broker has no handler for, without a security handshake | 1 |
 | Sent `CCB_REVERSE_CONNECT` for a request the broker is not waiting on | 1 |
 | Closed before sending a byte | `CCB_LIMIT_PROBE_WEIGHT_EMPTY`, default 0 |
-| Opened a carrier pipe that was not authorized and sent no command over it within `CCB_CARRIER_PIPE_FIRST_BYTES` | 2 |
-| Sent a request on the carrier path that is not a carrier request: a malformed HTTPS carrier SYN, or, where a token is required, neither a token nor a WebSocket upgrade | 1 |
-| On a carrier pipe not yet authorized, kept more than 16 streams open after the broker closed them for being over `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`, or sent more than 64 KiB on one; the pipe is closed (`stream_flood`) | 5 |
+| Opened a carrier pipe that was not authorized and sent no command over it within `CCB_CARRIER_PIPE_FIRST_BYTES` (not while the broker is saturated, as below) | 2 |
+| Sent a POST to the carrier path whose body is not an HTTPS carrier SYN (`not_carrier`) | 1 |
+| On a carrier pipe not yet authorized, sent more than 64 KiB on a stream the broker had closed for being over `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`; the pipe is closed (`stream_overrun`) | 5 |
 
 **Auth track**: CEDAR peers that failed security. In an HTCondor pool this is
 nearly always a misconfiguration (an expired token, a rotated signing key, a
