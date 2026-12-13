@@ -72,6 +72,12 @@ func yamuxConfig(keepalive time.Duration) *yamux.Config {
 // peer can park on the broker.
 const DefaultFirstStreamTimeout = 60 * time.Second
 
+// DefaultFirstBytesTimeout bounds how long a newly accepted pipe whose peer
+// must still be authorized may go before the broker reads the first bytes of
+// a command over it. A real inside broker opens its first stream, and starts
+// CEDAR on it, within a round trip of getting its pipe.
+const DefaultFirstBytesTimeout = 15 * time.Second
+
 // PipeHooks observe the lifetime of individual pipes behind a MuxListener.
 // One pipe is one carrier: a consumer that must tell a target reached over pipe
 // A from one reached over pipe B registers here and reads each stream's pipe id
@@ -79,6 +85,9 @@ const DefaultFirstStreamTimeout = 60 * time.Second
 type PipeHooks struct {
 	Open  func(pipeID uint64)
 	Close func(pipeID uint64)
+	// Silent, if set, is called for a pipe the first-bytes deadline is about
+	// to close (WithFirstBytesTimeout), before it is closed.
+	Silent func(pipe net.Conn)
 }
 
 // pipeConn is a stream tagged with the pipe it arrived on.
@@ -91,6 +100,31 @@ type pipeConn struct {
 	net.Conn
 	pipeID uint64
 	state  *pipeState
+	// readTried is set once something has read from the stream.
+	readTried atomic.Bool
+}
+
+// Read notes the first bytes read from any stream of the pipe, which ends
+// the pipe's first-bytes deadline.
+func (c *pipeConn) Read(p []byte) (int, error) {
+	if c.state.awaitingBytes() {
+		c.readTried.Store(true)
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.state.started()
+	}
+	return n, err
+}
+
+// Close ends the pipe's first-bytes deadline when the stream is closed
+// before anything read from it: the broker turned the stream away unread
+// (an admission limit, say), which is not the peer's silence.
+func (c *pipeConn) Close() error {
+	if !c.readTried.Load() {
+		c.state.started()
+	}
+	return c.Conn.Close()
 }
 
 // Authorizer is a carrier pipe whose peer is not trusted until something over
@@ -110,9 +144,30 @@ type pipeState struct {
 	pipe   net.Conn
 	once   sync.Once
 	onAuth func() // set before the pipe's first stream is handed out
+
+	// The first-bytes deadline: firstBytes is one of the fb* states, and
+	// fbTimer (set before the first stream is handed out) closes the pipe.
+	firstBytes atomic.Int32
+	fbStop     func() bool
+}
+
+const (
+	fbWaiting int32 = iota // the deadline is running
+	fbStarted              // bytes arrived, or the deadline does not apply
+	fbExpired              // the deadline closed the pipe
+)
+
+func (p *pipeState) awaitingBytes() bool { return p.firstBytes.Load() == fbWaiting }
+
+// started ends the first-bytes deadline, if it is running.
+func (p *pipeState) started() {
+	if p.firstBytes.CompareAndSwap(fbWaiting, fbStarted) && p.fbStop != nil {
+		p.fbStop()
+	}
 }
 
 func (p *pipeState) authorize() {
+	p.started()
 	p.once.Do(func() {
 		if p.onAuth != nil {
 			p.onAuth()
@@ -143,6 +198,16 @@ func (c *pipeConn) CloseWrite() error {
 	return fmt.Errorf("carrier: %T cannot half-close", c.Conn)
 }
 
+// PipeOf returns the carrier pipe a connection arrived on, for a connection
+// that came from a MuxListener: the net.Conn its inner listener accepted.
+func PipeOf(c net.Conn) (net.Conn, bool) {
+	pc, ok := c.(*pipeConn)
+	if !ok {
+		return nil, false
+	}
+	return pc.state.pipe, true
+}
+
 // PipeIDOf reports the pipe a connection arrived on, for a connection that came
 // from a MuxListener. Pipe ids are unique for the life of that listener.
 func PipeIDOf(c net.Conn) (uint64, bool) {
@@ -171,6 +236,16 @@ func WithFirstStreamTimeout(d time.Duration) MuxOption {
 	return func(l *MuxListener) { l.firstStream = d }
 }
 
+// WithFirstBytesTimeout closes a pipe whose peer must still be authorized (an
+// Authorizer not authorized on arrival) unless, within d, the broker reads the
+// first bytes of a stream over it. A stream the broker closes before reading
+// from it, and the pipe's authorization, also end the deadline. PipeHooks.Silent
+// is told of each pipe it closes. Zero or negative disables it, which is the
+// default.
+func WithFirstBytesTimeout(d time.Duration) MuxOption {
+	return func(l *MuxListener) { l.firstBytes = d }
+}
+
 // MuxListener accepts pipes from an inner carrier listener, runs a yamux server
 // over each, and presents every accepted stream (from any pipe) as a net.Conn.
 // It implements net.Listener.
@@ -180,8 +255,11 @@ type MuxListener struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	firstStream time.Duration
-	hooks       PipeHooks
-	nextPipe    atomic.Uint64
+	firstBytes  time.Duration
+	// afterFunc starts the first-bytes timer: time.AfterFunc, except in tests.
+	afterFunc func(d time.Duration, f func()) (stop func() bool)
+	hooks     PipeHooks
+	nextPipe  atomic.Uint64
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -197,6 +275,9 @@ func NewMuxListener(inner net.Listener, opts ...MuxOption) *MuxListener {
 		ctx:         ctx,
 		cancel:      cancel,
 		firstStream: DefaultFirstStreamTimeout,
+		afterFunc: func(d time.Duration, f func()) func() bool {
+			return time.AfterFunc(d, f).Stop
+		},
 	}
 	for _, o := range opts {
 		o(l)
@@ -243,6 +324,20 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 		probation = time.AfterFunc(l.firstStream, func() { _ = sess.Close() })
 		defer probation.Stop()
 		state.onAuth = func() { probation.Stop() }
+	}
+	state.firstBytes.Store(fbStarted)
+	if mustAuthorize && l.firstBytes > 0 {
+		state.firstBytes.Store(fbWaiting)
+		state.fbStop = l.afterFunc(l.firstBytes, func() {
+			if !state.firstBytes.CompareAndSwap(fbWaiting, fbExpired) {
+				return
+			}
+			if l.hooks.Silent != nil {
+				l.hooks.Silent(pipe)
+			}
+			_ = sess.Close()
+		})
+		defer state.fbStop()
 	}
 	for {
 		raw, err := sess.AcceptStream()

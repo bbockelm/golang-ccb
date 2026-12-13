@@ -39,6 +39,10 @@ type serverOpts struct {
 	wrap   func(http.Handler) http.Handler
 	// refuse, if set, makes Acquire refuse while it reports true.
 	refuse func() bool
+	// admit, screen and rejected are the listener's hooks.
+	admit    func(string) (wscarrier.Ticket, error)
+	screen   func(string) error
+	rejected func(string, wscarrier.Rejection)
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -66,7 +70,10 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 					return net.ErrClosed
 				}
 			},
-			Done: ts.done,
+			Done:     ts.done,
+			Admit:    o.admit,
+			Screen:   o.screen,
+			Rejected: o.rejected,
 		},
 		Window: o.window,
 	})

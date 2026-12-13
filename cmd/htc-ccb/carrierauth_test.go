@@ -176,3 +176,42 @@ func TestCarrierTokenFromConfiguredTokenDirectory(t *testing.T) {
 		t.Fatalf("token source returned %q, not the token in the configured SEC_TOKEN_DIRECTORY", tok)
 	}
 }
+
+// TestCarrierAdmissionKnobsFromConfig: the first-bytes deadline and the
+// per-source cap on unauthorized pipes reach the settings; unset, they leave
+// the defaults (15 s, no cap), and an explicit 0 turns the deadline off.
+func TestCarrierAdmissionKnobsFromConfig(t *testing.T) {
+	cc, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_PIPE_FIRST_BYTES = 7
+CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE = 12
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.firstBytes != 7*time.Second || cc.firstBytesOff {
+		t.Fatalf("first bytes = %v off=%v, want 7s", cc.firstBytes, cc.firstBytesOff)
+	}
+	if cc.maxUnauthPerSource != 12 {
+		t.Fatalf("unauthorized per source = %d, want 12", cc.maxUnauthPerSource)
+	}
+
+	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.firstBytes != 0 || bare.firstBytesOff || bare.maxUnauthPerSource != 0 {
+		t.Fatalf("unset knobs should stay zero, got %v off=%v cap=%d", bare.firstBytes, bare.firstBytesOff, bare.maxUnauthPerSource)
+	}
+
+	off, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_PIPE_FIRST_BYTES = 0
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !off.firstBytesOff {
+		t.Fatal("CCB_CARRIER_PIPE_FIRST_BYTES = 0 did not turn the deadline off")
+	}
+}

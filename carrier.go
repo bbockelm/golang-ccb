@@ -667,6 +667,7 @@ func (s *Server) startCarrierListener(ctx context.Context) {
 	// and the nesting the splice model depends on never happens.
 	ml := carrier.NewMuxListener(inner,
 		carrier.WithFirstStreamTimeout(s.pipeProbation()),
+		carrier.WithFirstBytesTimeout(s.pipeFirstBytes()),
 		carrier.WithPipeHooks(s.CarrierHooks()),
 	)
 	go func() {
@@ -713,7 +714,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.cfg.CarrierUnauthenticated {
 			verify = nil // the knob wins over a verifier the daemon also built
 		}
-		return wscarrier.Listen(wscarrier.ListenConfig{
+		lc := wscarrier.ListenConfig{
 			Addr:                 u.Host,
 			Inner:                s.cfg.CarrierInner,
 			Path:                 u.Path,
@@ -725,7 +726,11 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			Mount: func(a wscarrier.Admission) http.Handler {
 				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log})
 			},
-		})
+		}
+		if s.pipes != nil {
+			lc.Admit, lc.Screen, lc.Rejected = s.pipes.admit, s.pipes.screen, s.pipes.rejected
+		}
+		return wscarrier.Listen(lc)
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", ref.scheme)
 	}
@@ -781,4 +786,17 @@ func (s *Server) pipeProbation() time.Duration {
 		return s.cfg.CarrierPipeProbation
 	}
 	return carrier.DefaultFirstStreamTimeout
+}
+
+// pipeFirstBytes resolves how long a carrier pipe whose peer is not
+// authorized on arrival may go before the broker reads the first bytes of a
+// command over it. A negative value disables the check.
+func (s *Server) pipeFirstBytes() time.Duration {
+	if s.cfg.CarrierPipeFirstBytesOff {
+		return -1
+	}
+	if s.cfg.CarrierPipeFirstBytes > 0 {
+		return s.cfg.CarrierPipeFirstBytes
+	}
+	return carrier.DefaultFirstBytesTimeout
 }

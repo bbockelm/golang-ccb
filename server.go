@@ -195,6 +195,20 @@ type Config struct {
 	// CarrierPipeProbationOff disables the probation timer outright.
 	CarrierPipeProbationOff bool
 
+	// CarrierPipeFirstBytes closes a WebSocket or HTTPS carrier pipe whose
+	// peer is not authorized on arrival unless the broker reads the first
+	// bytes of a command over it within the interval. <= 0 ⇒
+	// carrier.DefaultFirstBytesTimeout; CarrierPipeFirstBytesOff disables it.
+	CarrierPipeFirstBytes time.Duration
+
+	// CarrierPipeFirstBytesOff disables the first-bytes deadline outright.
+	CarrierPipeFirstBytesOff bool
+
+	// CarrierMaxUnauthorizedPerSource caps the WebSocket and HTTPS carrier
+	// pipes from one source (an address masked to its class's source prefix)
+	// whose peers are not yet authorized. 0 disables it, the default.
+	CarrierMaxUnauthorizedPerSource int
+
 	// CarrierClientTLS is the client TLS config used when THIS (inside) CCB dials
 	// a wss:// upstream/next-hop (CA roots, etc.).
 	CarrierClientTLS *tls.Config
@@ -424,6 +438,8 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+	// pipes admits the HTTP carrier listener's pipes (carrier_admission.go).
+	pipes *pipeAdmitter
 
 	stats *brokerStats // published by PublishStats (see stats.go)
 
@@ -552,6 +568,7 @@ func New(cfg Config) (*Server, error) {
 	lim.setStats(st)
 	s := &Server{
 		limits:           lim,
+		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource),
 		stats:            st,
 		cfg:              cfg,
 		log:              cfg.Logger,

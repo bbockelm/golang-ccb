@@ -302,44 +302,47 @@ func run() error {
 	defer stopTracing()
 
 	srv, az, err := newBroker(d, ccbserver.Config{
-		PublicAddress:           pub,
-		Security:                sec,
-		ReconnectStore:          store,
-		ReconnectAllowAnyIP:     configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
-		OutboundProxy:           outboundProxy,
-		OutboundTargetAllowlist: outboundAllowlist,
-		OutboundNextHops:        nextHops,
-		OutboundNextHopSecurity: nextHopSec,
-		Upstream:                upstream,
-		CarrierListen:           cc.listen,
-		CarrierInner:            early.ln,
-		CarrierTLS:              cc.tls,
-		CarrierTokenVerify:      cc.verify,
-		CarrierUnauthenticated:  cc.unauthenticated,
-		CarrierMaxSessions:      cc.maxSessions,
-		CarrierMaxPerSource:     cc.maxPerSource,
-		CarrierPipeProbation:    cc.probation,
-		CarrierPipeProbationOff: cc.probationOff,
-		CarrierClientTLS:        cc.clientTLS,
-		CarrierToken:            cc.token,
-		CarrierTokenSource:      cc.tokenSource,
-		CarrierProxy:            cc.proxy,
-		CarrierKeepalive:        cc.keepalive,
-		CarrierFallback:         cc.fallback,
-		CarrierPollHold:         cc.pollHold,
-		CarrierCommandEnv:       cc.commandEnv,
-		CarrierCommandDir:       cc.commandDir,
-		CarrierCommandGrace:     cc.commandGrace,
-		CarrierRetryInitial:     cc.retryInitial,
-		CarrierRetryMax:         cc.retryMax,
-		CarrierPipe:             cc.pipe,
-		CarrierSSH:              cc.ssh,
-		OperatorWait:            cc.operatorWait,
-		DialControl:             dialControl,
-		StatsWindow:             configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
-		StatsQuantum:            configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
-		Tracing:                 traceHooks,
-		Logger:                  d.Slog(),
+		PublicAddress:                   pub,
+		Security:                        sec,
+		ReconnectStore:                  store,
+		ReconnectAllowAnyIP:             configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
+		OutboundProxy:                   outboundProxy,
+		OutboundTargetAllowlist:         outboundAllowlist,
+		OutboundNextHops:                nextHops,
+		OutboundNextHopSecurity:         nextHopSec,
+		Upstream:                        upstream,
+		CarrierListen:                   cc.listen,
+		CarrierInner:                    early.ln,
+		CarrierTLS:                      cc.tls,
+		CarrierTokenVerify:              cc.verify,
+		CarrierUnauthenticated:          cc.unauthenticated,
+		CarrierMaxSessions:              cc.maxSessions,
+		CarrierMaxPerSource:             cc.maxPerSource,
+		CarrierPipeProbation:            cc.probation,
+		CarrierPipeProbationOff:         cc.probationOff,
+		CarrierPipeFirstBytes:           cc.firstBytes,
+		CarrierPipeFirstBytesOff:        cc.firstBytesOff,
+		CarrierMaxUnauthorizedPerSource: cc.maxUnauthPerSource,
+		CarrierClientTLS:                cc.clientTLS,
+		CarrierToken:                    cc.token,
+		CarrierTokenSource:              cc.tokenSource,
+		CarrierProxy:                    cc.proxy,
+		CarrierKeepalive:                cc.keepalive,
+		CarrierFallback:                 cc.fallback,
+		CarrierPollHold:                 cc.pollHold,
+		CarrierCommandEnv:               cc.commandEnv,
+		CarrierCommandDir:               cc.commandDir,
+		CarrierCommandGrace:             cc.commandGrace,
+		CarrierRetryInitial:             cc.retryInitial,
+		CarrierRetryMax:                 cc.retryMax,
+		CarrierPipe:                     cc.pipe,
+		CarrierSSH:                      cc.ssh,
+		OperatorWait:                    cc.operatorWait,
+		DialControl:                     dialControl,
+		StatsWindow:                     configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
+		StatsQuantum:                    configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
+		Tracing:                         traceHooks,
+		Logger:                          d.Slog(),
 	})
 	if err != nil {
 		return err
@@ -741,6 +744,10 @@ type carrierSettings struct {
 	maxPerSource    int
 	probation       time.Duration
 	probationOff    bool
+	firstBytes      time.Duration
+	firstBytesOff   bool
+	// maxUnauthPerSource is CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE.
+	maxUnauthPerSource int
 	// cmd: carrier child-process settings.
 	commandEnv   []string
 	commandDir   string
@@ -783,6 +790,16 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 			cc.probation = time.Duration(secs) * time.Second
 		}
 	}
+	// Likewise: an explicit 0 turns the first-bytes deadline off.
+	if v, ok := cfg.Get("CCB_CARRIER_PIPE_FIRST_BYTES"); ok && strings.TrimSpace(v) != "" {
+		secs := configInt(cfg, "CCB_CARRIER_PIPE_FIRST_BYTES", -1)
+		if secs <= 0 {
+			cc.firstBytesOff = true
+		} else {
+			cc.firstBytes = time.Duration(secs) * time.Second
+		}
+	}
+	cc.maxUnauthPerSource = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE", 0)
 
 	// CCB_CARRIER_AUTH selects the carrier's upgrade credential. "none" sends
 	// and expects none: a token in the upgrade header is plaintext to any

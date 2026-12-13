@@ -165,8 +165,10 @@ not a requirement.
   Two consequences of removing the upgrade check, both covered by §6 and §8.4
   of CARRIER_AUTH.md: the endpoint is open, so the accept path carries explicit
   limits (`CCB_CARRIER_MAX_SESSIONS`, `CCB_CARRIER_MAX_PER_SOURCE`,
-  `CCB_CARRIER_PIPE_PROBATION`, plus HTTP read timeouts that apply in both
-  modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
+  `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, `CCB_CARRIER_PIPE_PROBATION`,
+  `CCB_CARRIER_PIPE_FIRST_BYTES`, the broker's per-source rate limits and
+  lockouts as RATE_LIMITS.md "Carrier pipes" describes, plus HTTP read
+  timeouts that apply in both modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
   than at the dial, so the symptom of a misconfiguration moves from a 401 to a
   carrier that comes up but never registers.
 
@@ -331,7 +333,8 @@ of `wss://`. Nothing changes on the outside broker: the `CCB_CARRIER_LISTEN`
 listener serves both. A `GET` with `Upgrade` goes to the WebSocket handler; a
 `POST` to the carrier path, or to anything below it, goes to the HTTPS carrier.
 Both share the port, the auth mode, the bearer token check, `CCB_CARRIER_MAX_SESSIONS`,
-`CCB_CARRIER_MAX_PER_SOURCE`, pipe probation and the HTTP timeouts.
+`CCB_CARRIER_MAX_PER_SOURCE`, the per-source admission of RATE_LIMITS.md
+"Carrier pipes", pipe probation, the first-bytes deadline and the HTTP timeouts.
 `CCB_CARRIER_LISTEN` may itself be spelled `https://` (or `http://`); it means the
 same listener as `wss://` (or `ws://`).
 
@@ -463,9 +466,12 @@ session ID stands for it.
 The broker keeps no state for a session until its first request. The `SYN` is
 answered with an ID and key and nothing more; a `SYN` that is never followed
 costs nothing after its answer. The first request presenting a valid ID and key
-before the ID's expiry (30 s) takes a slot -- `CCB_CARRIER_MAX_SESSIONS`, and
-`CCB_CARRIER_MAX_PER_SOURCE` when set -- makes the session and hands it to
-`Accept`. An ID starts one session: once used it is remembered until its expiry.
+before the ID's expiry (30 s) is admitted by the broker's per-source limits
+and lockouts (RATE_LIMITS.md "Carrier pipes"), takes a slot --
+`CCB_CARRIER_MAX_SESSIONS`, and `CCB_CARRIER_MAX_PER_SOURCE` when set -- makes
+the session and hands it to `Accept`. Later requests of the session are not
+admitted again. A `SYN` from a locked-out source is answered `503` with
+`Retry-After`. An ID starts one session: once used it is remembered until its expiry.
 The broker remembers up to 64 used IDs per `CCB_CARRIER_MAX_SESSIONS` slot (at
 least 100,000); at that limit new sessions wait until some expire. A first
 request that finds no slot free, or the limit reached, is answered `503` with

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // pipe is the byte-stream state both ends share: a send buffer of data the peer
@@ -53,6 +55,16 @@ type pipe struct {
 	// authorized and onAuthorize: see Authorize.
 	authorized  atomic.Bool
 	onAuthorize func()
+	// ticket is the broker-side session's admission; nil on the client's side.
+	ticket *wscarrier.PipeTicket
+}
+
+// Ticket is the session's admission; see wscarrier.Ticketed.
+func (p *pipe) Ticket() wscarrier.Ticket {
+	if p.ticket == nil {
+		return nil
+	}
+	return p.ticket.Ticket()
 }
 
 // Authorized reports whether the session's peer was authorized when it was

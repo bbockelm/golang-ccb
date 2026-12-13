@@ -167,11 +167,11 @@ func realIdentity(user, method string) bool {
 
 // eventEndpoint is the peer an event is about, as the limiter sees it. The
 // connection, when cedar supplies it, says what the address cannot: that it
-// arrived over a carrier, or through this broker's own upstream
-// registration.
+// arrived over a carrier -- and, while the carrier is not authorized, from
+// where -- or through this broker's own upstream registration.
 func (l *limiter) eventEndpoint(ctx context.Context, e audit.Event) endpoint {
 	if conn, ok := cedarserver.ConnFromContext(ctx); ok {
-		return l.endpointOf(conn)
+		return l.scoreEndpointOf(conn)
 	}
 	return l.endpointForString(e.Peer)
 }

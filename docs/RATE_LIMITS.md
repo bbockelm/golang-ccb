@@ -69,6 +69,8 @@ Loopback sources are exempt, as the local `condor_master` and tools are; set
 `CCB_LIMIT_LOOPBACK = true` to limit them too. Connections that arrive over a
 carrier (`CCB_CARRIER_LISTEN`) count against their class and the broker-wide
 limits but not a per-source one, because one carrier fronts a whole cluster.
+The carrier itself is admitted per source when it is opened on a WebSocket or
+HTTPS carrier listener: see [Carrier pipes](#carrier-pipes).
 Connections an inside broker receives through its own upstream registration
 are exempt: the outside broker already limited whoever made them. On the
 outside broker, the per-daemon (`TARGET_*`) limits do not apply to requests
@@ -83,6 +85,39 @@ a class with connection, pending and relay limits sized for the whole cluster.
 `htc-ccb` logs the policy in force at startup and after every reconfig, one
 line per class. A reconfig whose limits do not parse keeps the previous
 policy and logs why.
+
+## Carrier pipes
+
+On an outside broker with a `wss://` or `https://` `CCB_CARRIER_LISTEN`, each
+pipe an inside broker opens -- a WebSocket upgrade, or the first request of an
+HTTPS carrier session -- is admitted like a connection, by the address the
+HTTP request came from. `X-Forwarded-For` and similar headers are not read.
+Requests within an established HTTPS carrier session are not admitted again.
+
+| Check | Refused how |
+|---|---|
+| The source is locked out | 503, `Retry-After` |
+| Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After` |
+| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` |
+| Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` |
+
+A pipe is pending, and not yet authorized, until a command over it is
+authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until
+it closes. With `CCB_CARRIER_AUTH = token`, a pipe is authorized when its
+token is verified. Pending pipes share the per-source pending count with the
+source's TCP connections. A locked-out source's HTTPS carrier SYN is refused
+too, before a session is offered.
+
+While a pipe is not yet authorized, what its streams do is scored against the
+address it came from, exactly as for a TCP connection from that address (see
+[What is scored](#what-is-scored)), and a new stream over it is refused, and
+the pipe closed, once that address is locked out. Once the pipe is
+authorized, its streams count against their class only.
+
+A refusal for capacity -- a rate, the pending cap, the unauthorized caps, the
+carrier's session limit -- never scores. After a broker restart every inside
+broker reconnects at once, and many are refused until the others are
+authorized.
 
 ## Examples
 
@@ -196,6 +231,8 @@ does any of these, so the lockouts are long.
 | Sent a command the broker has no handler for, without a security handshake | 1 |
 | Sent `CCB_REVERSE_CONNECT` for a request the broker is not waiting on | 1 |
 | Closed before sending a byte | `CCB_LIMIT_PROBE_WEIGHT_EMPTY`, default 0 |
+| Opened a carrier pipe that was not authorized and sent no command over it within `CCB_CARRIER_PIPE_FIRST_BYTES` | 2 |
+| Sent a request on the carrier path that is not a carrier request: a malformed HTTPS carrier SYN, or, where a token is required, neither a token nor a WebSocket upgrade | 1 |
 
 **Auth track**: CEDAR peers that failed security. In an HTCondor pool this is
 nearly always a misconfiguration (an expired token, a rotated signing key, a
@@ -209,6 +246,8 @@ missing `ALLOW_DAEMON` entry), so the lockouts are short.
 | Session lacks the security the command requires; unknown command after the handshake | 1 |
 | Connection failed or hit the deadline after the command was read | 1 |
 | Resumed a session the broker no longer has (`session_not_found`) | 0 |
+| Carrier token refused (`bad_token`) | 2 |
+| Carrier upgrade or HTTPS carrier SYN without the token the listener requires (`no_token`) | 1 |
 
 `session_not_found` is what every client gets once after a broker restart.
 
@@ -218,10 +257,13 @@ These never score:
 - a command handler failing, a request timing out, a target that cannot be
   reached;
 - the broker shutting down or reconfiguring;
-- connections over a carrier, connections an inside broker receives through
-  its upstream registration, and loopback unless `CCB_LIMIT_LOOPBACK` is set.
-  Carrier connections count toward their class's total in the log, and are
-  never locked out.
+- connections over an authorized carrier pipe, or over a carrier that is not
+  a WebSocket or HTTPS one, connections an inside broker receives through its
+  upstream registration, and loopback unless `CCB_LIMIT_LOOPBACK` is set.
+  These carrier connections count toward their class's total in the log, and
+  are never locked out. Connections over a carrier pipe not yet authorized
+  score against the address the pipe came from (see
+  [Carrier pipes](#carrier-pipes)).
 
 A connection that is cut off part-way through its handshake, or that stalls
 after part of a frame, does not score while the broker is saturated: while
@@ -257,7 +299,10 @@ locked out, while it:
 - holds a CCB registration, or held one within `CCB_LIMIT_VOUCH_TIME`
   (1 hour); or
 - ran a command within `CCB_LIMIT_VOUCH_TIME` as an authenticated identity:
-  not anonymous, not unmapped, not `CLAIMTOBE`, and at a level above `READ`.
+  not anonymous, not unmapped, not `CLAIMTOBE`, and at a level above `READ`; or
+- holds an authorized carrier pipe opened from it, or held one within
+  `CCB_LIMIT_VOUCH_TIME`. Behind a site proxy every inside broker arrives from
+  the proxy's address, so one authorized pipe vouches for all of them.
 
 A command at `READ` never vouches, since many pools grant `READ` to anyone.
 

@@ -581,11 +581,34 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 
 // admitConn is the cedar server's AdmitConnection: it refuses a locked-out
 // source, and bounds how often a source may connect and how many of its
-// connections may be mid-handshake.
+// connections may be mid-handshake. A stream over a carrier pipe whose peer
+// is not yet authorized is also refused while the address the pipe was
+// opened from is locked out, and the pipe is closed.
 func (l *limiter) admitConn(conn net.Conn) (func(), error) {
 	ep := l.endpointOf(conn)
 	if ep.exempt {
 		return nil, nil
+	}
+	if t := pipeTicketOf(conn); t != nil && !t.isAuthorized() && !t.ep.exempt {
+		if err := l.rep.admit(t.ep); err != nil {
+			if pipe, ok := carrier.PipeOf(conn); ok {
+				// Closing a WebSocket waits on its close handshake; this is
+				// the accept path, which must not.
+				go func() { _ = pipe.Close() }()
+			}
+			return nil, err
+		}
+	}
+	return l.admitEndpoint(ep)
+}
+
+// admitEndpoint admits one connection, or carrier pipe, from ep: it refuses a
+// locked-out source, takes a place among the source's pending connections,
+// and draws a connect token. The returned release gives back the pending
+// place.
+func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
+	if ep.exempt {
+		return func() {}, nil
 	}
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
@@ -603,6 +626,16 @@ func (l *limiter) admitConn(conn net.Conn) (func(), error) {
 		return nil, err
 	}
 	return release, nil
+}
+
+// scoreEndpointOf is who a CEDAR outcome on conn is scored against: conn's
+// own peer, except for a stream over a carrier pipe whose peer is not yet
+// authorized, which is scored against the address the pipe was opened from.
+func (l *limiter) scoreEndpointOf(conn net.Conn) endpoint {
+	if t := pipeTicketOf(conn); t != nil && !t.isAuthorized() {
+		return t.ep
+	}
+	return l.endpointOf(conn)
 }
 
 // bandwidthFor returns the bandwidth buckets a splice between eps draws on,

@@ -299,7 +299,7 @@ func (s *Server) handleReverseConnect(ctx context.Context, c *cedarserver.Conn) 
 		// A late answer to a timed-out request is legitimate, and likelier
 		// while the broker is slow; repeated misses look like guessing
 		// connect ids.
-		s.limits.rep.score(s.limits.endpointOf(c.Stream.GetConnection()), unknownReversePenalty)
+		s.limits.rep.score(s.limits.scoreEndpointOf(c.Stream.GetConnection()), unknownReversePenalty)
 		return fmt.Errorf("reverse-connect: no pending proxy session for connect id")
 	}
 

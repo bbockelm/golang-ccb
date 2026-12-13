@@ -441,6 +441,12 @@ Then check two things:
 | `CCB_CARRIER_MAX_SESSIONS` | 1024 | Concurrent carrier pipes. One per inside broker, so this is a node count — raise it if you tunnel more nodes than this through one broker. |
 | `CCB_CARRIER_MAX_PER_SOURCE` | 0 (off) | Concurrent pipes from one address. **Leave this off behind an intercepting proxy**, where every node arrives from the proxy's address and this limit would fall on the one source that must not be limited. Useful only for brokers reached directly. |
 | `CCB_CARRIER_PIPE_PROBATION` | 60 (seconds) | Without a token, closes a pipe whose peer is not authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`) in this long; with one, a pipe that opens no connection. A real inside broker registers immediately, so this is invisible to working traffic. Set it to `0` to turn the check off. |
+| `CCB_CARRIER_PIPE_FIRST_BYTES` | 15 (seconds) | Without a token, closes a pipe over which the broker has not received the start of a command in this long. A real inside broker opens its first connection, and starts CEDAR on it, within a round trip of getting its pipe. Set it to `0` to turn the check off. |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | 0 (off) | Concurrent pipes not yet authorized from one source: an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6`. Leave it off behind an intercepting proxy, as `CCB_CARRIER_MAX_PER_SOURCE`. |
+
+WebSocket and HTTPS carrier pipes are also admitted by the broker's rate
+limits and source lockouts, by the address the request came from; see
+RATE_LIMITS.md, "Carrier pipes".
 
 The first three apply to a `tcp://` carrier too, which has no credential of any
 kind and so is always an open endpoint in this sense. The HTTP timeouts below

@@ -1009,10 +1009,20 @@ The upgrade endpoint is open in this mode, so it carries its own limits:
 `CCB_CARRIER_MAX_SESSIONS` (default 1024 — one per glidein broker, so raise it
 if you tunnel more nodes than that through one broker),
 `CCB_CARRIER_PIPE_PROBATION` (default 60s — drops a connection whose broker has
-not been authorized by then; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE`
-(default off: behind an intercepting proxy every glidein arrives from the
-proxy's address, so this limit would fall on the one source that must not be
-limited).
+not been authorized by then; `0` disables it), `CCB_CARRIER_PIPE_FIRST_BYTES`
+(default 15s — drops a connection over which the broker has not received the
+start of a command by then; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE`
+and `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` (both default off: behind an
+intercepting proxy every glidein arrives from the proxy's address, so these
+limits would fall on the one source that must not be limited).
+
+Each new tunnel is also admitted by the broker's rate limits and source
+lockouts, by the address it came from, as a TCP connection is: see
+[RATE_LIMITS.md](RATE_LIMITS.md#carrier-pipes). Until the glidein's broker is
+authorized, failures over the tunnel count against that address; once it is,
+the address is vouched for, so one healthy glidein behind a site proxy keeps
+the proxy's address from being locked out for the rest. A tunnel refused for
+any of these reasons is answered `503` with `Retry-After`.
 
 In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
 requests of up to 1 MiB. It gets the full buffers -- 8 MiB, and 4 MiB requests --
@@ -1060,6 +1070,8 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (1024) |
 | `CCB_CARRIER_MAX_PER_SOURCE` | concurrent tunnels from one address (0 = off; leave off behind a proxy) |
 | `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may stay open before its broker is authorized -- without a token -- or, with one, before it opens a connection (60; `0` disables) |
+| `CCB_CARRIER_PIPE_FIRST_BYTES` | without a token, seconds a tunnel may stay open before the broker receives the start of a command over it (15; `0` disables) |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | concurrent tunnels not yet authorized from one source, an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6` (0 = off; leave off behind a proxy) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |
 | `CCB_CARRIER_RETRY_INITIAL` / `CCB_CARRIER_RETRY_MAX` | seconds before, and the ceiling on, retrying a `cmd:` carrier (1 / 60) |
