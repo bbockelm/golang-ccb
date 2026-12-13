@@ -375,7 +375,8 @@ whose codec lives in `transport/frame`, plus two frame types:
 `DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
 Control data is in frames, not query strings. The session ID is in the path,
 `/ccb/tunnel/<id>`, which is what a load balancer can route on: 128 random bits,
-then the ID's expiry, the latest its first request may arrive. Each session also
+then the ID's expiry, the latest its first request may arrive, in lowercase hex
+exactly as issued. Each session also
 has a key, 256 bits from the `SYN`'s answer that the broker derives from the ID
 with a secret of its own, sent with every
 later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
@@ -455,11 +456,13 @@ session ID stands for it.
 The broker keeps no state for a session until its first request. The `SYN` is
 answered with an ID and key and nothing more; a `SYN` that is never followed
 costs nothing after its answer. The first request presenting a valid ID and key
-before the ID's expiry (60 s) takes a slot -- `CCB_CARRIER_MAX_SESSIONS`, and
+before the ID's expiry (30 s) takes a slot -- `CCB_CARRIER_MAX_SESSIONS`, and
 `CCB_CARRIER_MAX_PER_SOURCE` when set -- makes the session and hands it to
 `Accept`. An ID starts one session: once used it is remembered until its expiry.
-A first request that finds no slot free is answered `503` with `Retry-After`;
-nothing has been made, so the client simply retries it. A `SYN` that finds the
+The broker remembers up to 64 used IDs per `CCB_CARRIER_MAX_SESSIONS` slot (at
+least 100,000); at that limit new sessions wait until some expire. A first
+request that finds no slot free, or the limit reached, is answered `503` with
+`Retry-After`; nothing has been made, so the client retries it after that long. A `SYN` that finds the
 broker full is answered the same way, and the client retries the `SYN` after
 that long, with jitter, for up to 10 s before the dial fails. A broker that
 restarts no longer recognises the IDs it handed out: their requests are answered
