@@ -20,9 +20,10 @@ import (
 
 // Scoring of the carrier listener's own outcomes.
 const (
-	reasonBadToken   = "bad_token"   // auth: a carrier token the verifier refused
-	reasonNoToken    = "no_token"    // auth: a carrier request with no token where one is required
-	reasonNotCarrier = "not_carrier" // probe: a request on the carrier path that is no carrier request
+	reasonBadToken    = "bad_token"    // auth: a carrier token the verifier refused
+	reasonNoToken     = "no_token"     // auth: a carrier request with no token where one is required
+	reasonNotCarrier  = "not_carrier"  // probe: a request on the carrier path that is no carrier request
+	reasonStreamFlood = "stream_flood" // probe: kept refused streams open on a pipe not yet authorized
 
 	// carrierDetail is the detail recorded for the carrier's own outcomes,
 	// in place of an authentication method or a fingerprint.
@@ -47,6 +48,10 @@ func rejectionPenalty(why wscarrier.Rejection) (penalty, bool) {
 // a carrier open and sent no command over it, as reasonSilent does a
 // connection.
 var silentPipePenalty = penalty{track: trackProbe, reason: reasonSilent, weight: 2, detail: carrierDetail}
+
+// floodPenalty scores a pipe not yet authorized that kept streams open past
+// its cap after the broker closed them: nothing an inside broker does.
+var floodPenalty = penalty{track: trackProbe, reason: reasonStreamFlood, weight: 5, detail: carrierDetail}
 
 // pipeAdmitter admits the carrier listener's pipes.
 type pipeAdmitter struct {
@@ -117,6 +122,13 @@ func (a *pipeAdmitter) rejected(remote string, why wscarrier.Rejection) {
 func (a *pipeAdmitter) silent(pipe net.Conn) {
 	if t := ticketOfPipe(pipe); t != nil && !t.isAuthorized() {
 		a.lim.rep.score(t.ep, silentPipePenalty)
+	}
+}
+
+// flooded is carrier.PipeHooks.Flooded.
+func (a *pipeAdmitter) flooded(pipe net.Conn) {
+	if t := ticketOfPipe(pipe); t != nil && !t.isAuthorized() {
+		a.lim.rep.score(t.ep, floodPenalty)
 	}
 }
 

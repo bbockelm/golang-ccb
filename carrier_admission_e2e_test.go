@@ -3,9 +3,11 @@ package ccbserver
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,13 +102,7 @@ func authorizedPipe(t *testing.T, url string) *carrier.MuxDialer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	cfg := *claimSec()
-	cfg.Command = ccb.CommandProxyConnect
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := security.NewAuthenticator(&cfg, stream.NewStream(conn)).ClientHandshake(ctx); err != nil {
-		t.Fatalf("handshake: %v", err)
-	}
+	handshake(t, conn, ccb.CommandProxyConnect)
 	return md
 }
 
@@ -210,5 +206,105 @@ func TestCarrierPortScoresRefusedTokens(t *testing.T) {
 	}
 	if n := repReasons(srv.limits, "127.0.0.1", trackAuth)[reasonBadToken]; n != 1 {
 		t.Fatalf("bad_token scored %d times, want 1", n)
+	}
+}
+
+// Through a real broker: a pipe not yet authorized holds at most its cap of
+// streams, a stream past it is closed at once, and once a command over the
+// pipe is authorized further streams are served.
+func TestCarrierUnauthorizedStreamCap(t *testing.T) {
+	_, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
+		c.CarrierMaxUnauthorizedStreams = 2
+	})
+	md := openPipe(t, wsURL)
+	idle, err := md.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idle.Close() })
+	// The second stream authorizes the pipe; until then a third is refused.
+	cmd, err := md.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Close() })
+	extra, err := md.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = extra.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("a third stream on a pipe capped at 2 read %v, want EOF", err)
+	}
+	_ = extra.Close()
+	handshake(t, cmd, ccb.CommandProxyConnect)
+	for range 3 {
+		st, err := md.Open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		handshake(t, st, ccb.CommandProxyConnect)
+	}
+}
+
+// handshake runs an authenticated CEDAR handshake for command over conn.
+func handshake(t *testing.T, conn net.Conn, command int) {
+	t.Helper()
+	cfg := *claimSec()
+	cfg.Command = command
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := security.NewAuthenticator(&cfg, stream.NewStream(conn)).ClientHandshake(ctx); err != nil {
+		t.Fatalf("handshake for command %d: %v", command, err)
+	}
+}
+
+// Through a real broker, over both carriers: each connection to the carrier
+// port starts with small socket buffers, and a connection carrying an
+// authorized pipe -- for HTTPS, a request of an authorized session -- gets
+// the authorized size.
+func TestCarrierSocketBuffers(t *testing.T) {
+	for _, scheme := range []string{"ws", "https"} {
+		t.Run(scheme, func(t *testing.T) {
+			var mu sync.Mutex
+			sets := map[net.Conn][]int{}
+			_, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), func(c *Config) {
+				c.carrierSetSocketBuffer = func(conn net.Conn, size int) {
+					mu.Lock()
+					defer mu.Unlock()
+					sets[conn] = append(sets[conn], size)
+				}
+			})
+			url := wsURL
+			if scheme == "https" {
+				url = pollURL(wsURL)
+			}
+			md := authorizedPipe(t, url)
+			raised := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, s := range sets {
+					if len(s) == 2 && s[0] == wscarrier.DefaultUnauthorizedSocketBuffer && s[1] == wscarrier.DefaultAuthorizedSocketBuffer {
+						return true
+					}
+				}
+				return false
+			}
+			// An HTTPS session's connections are raised by its next requests.
+			st, err := md.Open(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			waitUntil(t, "a connection's buffers to be raised", raised)
+			mu.Lock()
+			defer mu.Unlock()
+			for c, s := range sets {
+				if s[0] != wscarrier.DefaultUnauthorizedSocketBuffer {
+					t.Errorf("connection %v started at %d, want %d", c.RemoteAddr(), s[0], wscarrier.DefaultUnauthorizedSocketBuffer)
+				}
+			}
+		})
 	}
 }

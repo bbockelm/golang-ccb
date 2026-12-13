@@ -98,24 +98,29 @@ func (l trackedListener) Accept() (net.Conn, error) {
 // firstBytesBroker is a MuxListener with the first-bytes deadline on fake
 // timers, and what its Silent hook was told.
 type firstBytesBroker struct {
-	ml     *MuxListener
-	addr   string
-	timers *fakeTimers
-	pipes  chan net.Conn
-	silent atomic.Int32
-	last   atomic.Value // net.Conn: the last pipe Silent was told of
+	ml      *MuxListener
+	addr    string
+	timers  *fakeTimers
+	pipes   chan net.Conn
+	silent  atomic.Int32
+	flooded atomic.Int32
+	last    atomic.Value // net.Conn: the last pipe Silent or Flooded was told of
 }
 
-func newFirstBytesBroker(t *testing.T, pre, bare bool) *firstBytesBroker {
+func newFirstBytesBroker(t *testing.T, pre, bare bool, opts ...MuxOption) *firstBytesBroker {
 	t.Helper()
 	inner := tcpListener(t)
 	b := &firstBytesBroker{addr: inner.Addr().String(), timers: newFakeTimers(), pipes: make(chan net.Conn, 4)}
-	b.ml = NewMuxListener(trackedListener{Listener: inner, pre: pre, bare: bare, pipes: b.pipes},
+	base := []MuxOption{
 		WithFirstStreamTimeout(time.Hour),
-		WithFirstBytesTimeout(15*time.Second),
-		WithPipeHooks(PipeHooks{Silent: func(p net.Conn) { b.silent.Add(1); b.last.Store(p) }}),
+		WithFirstBytesTimeout(15 * time.Second),
+		WithPipeHooks(PipeHooks{
+			Silent:  func(p net.Conn) { b.silent.Add(1); b.last.Store(p) },
+			Flooded: func(p net.Conn) { b.flooded.Add(1); b.last.Store(p) },
+		}),
 		func(l *MuxListener) { l.afterFunc = b.timers.afterFunc },
-	)
+	}
+	b.ml = NewMuxListener(trackedListener{Listener: inner, pre: pre, bare: bare, pipes: b.pipes}, append(base, opts...)...)
 	t.Cleanup(func() { _ = b.ml.Close() })
 	return b
 }

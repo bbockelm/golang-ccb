@@ -302,47 +302,52 @@ func run() error {
 	defer stopTracing()
 
 	srv, az, err := newBroker(d, ccbserver.Config{
-		PublicAddress:                   pub,
-		Security:                        sec,
-		ReconnectStore:                  store,
-		ReconnectAllowAnyIP:             configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
-		OutboundProxy:                   outboundProxy,
-		OutboundTargetAllowlist:         outboundAllowlist,
-		OutboundNextHops:                nextHops,
-		OutboundNextHopSecurity:         nextHopSec,
-		Upstream:                        upstream,
-		CarrierListen:                   cc.listen,
-		CarrierInner:                    early.ln,
-		CarrierTLS:                      cc.tls,
-		CarrierTokenVerify:              cc.verify,
-		CarrierUnauthenticated:          cc.unauthenticated,
-		CarrierMaxSessions:              cc.maxSessions,
-		CarrierMaxPerSource:             cc.maxPerSource,
-		CarrierPipeProbation:            cc.probation,
-		CarrierPipeProbationOff:         cc.probationOff,
-		CarrierPipeFirstBytes:           cc.firstBytes,
-		CarrierPipeFirstBytesOff:        cc.firstBytesOff,
-		CarrierMaxUnauthorizedPerSource: cc.maxUnauthPerSource,
-		CarrierClientTLS:                cc.clientTLS,
-		CarrierToken:                    cc.token,
-		CarrierTokenSource:              cc.tokenSource,
-		CarrierProxy:                    cc.proxy,
-		CarrierKeepalive:                cc.keepalive,
-		CarrierFallback:                 cc.fallback,
-		CarrierPollHold:                 cc.pollHold,
-		CarrierCommandEnv:               cc.commandEnv,
-		CarrierCommandDir:               cc.commandDir,
-		CarrierCommandGrace:             cc.commandGrace,
-		CarrierRetryInitial:             cc.retryInitial,
-		CarrierRetryMax:                 cc.retryMax,
-		CarrierPipe:                     cc.pipe,
-		CarrierSSH:                      cc.ssh,
-		OperatorWait:                    cc.operatorWait,
-		DialControl:                     dialControl,
-		StatsWindow:                     configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
-		StatsQuantum:                    configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
-		Tracing:                         traceHooks,
-		Logger:                          d.Slog(),
+		PublicAddress:                    pub,
+		Security:                         sec,
+		ReconnectStore:                   store,
+		ReconnectAllowAnyIP:              configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
+		OutboundProxy:                    outboundProxy,
+		OutboundTargetAllowlist:          outboundAllowlist,
+		OutboundNextHops:                 nextHops,
+		OutboundNextHopSecurity:          nextHopSec,
+		Upstream:                         upstream,
+		CarrierListen:                    cc.listen,
+		CarrierInner:                     early.ln,
+		CarrierTLS:                       cc.tls,
+		CarrierTokenVerify:               cc.verify,
+		CarrierUnauthenticated:           cc.unauthenticated,
+		CarrierMaxSessions:               cc.maxSessions,
+		CarrierMaxPerSource:              cc.maxPerSource,
+		CarrierPipeProbation:             cc.probation,
+		CarrierPipeProbationOff:          cc.probationOff,
+		CarrierPipeFirstBytes:            cc.firstBytes,
+		CarrierPipeFirstBytesOff:         cc.firstBytesOff,
+		CarrierMaxUnauthorizedPerSource:  cc.maxUnauthPerSource,
+		CarrierMaxUnauthorizedStreams:    cc.unauthStreams,
+		CarrierMaxUnauthorizedStreamsOff: cc.unauthStreamsOff,
+		CarrierUnauthorizedSocketBuffer:  cc.unauthSocketBuffer,
+		CarrierSocketBuffer:              cc.socketBuffer,
+		CarrierSocketBuffersOff:          cc.socketBuffersOff,
+		CarrierClientTLS:                 cc.clientTLS,
+		CarrierToken:                     cc.token,
+		CarrierTokenSource:               cc.tokenSource,
+		CarrierProxy:                     cc.proxy,
+		CarrierKeepalive:                 cc.keepalive,
+		CarrierFallback:                  cc.fallback,
+		CarrierPollHold:                  cc.pollHold,
+		CarrierCommandEnv:                cc.commandEnv,
+		CarrierCommandDir:                cc.commandDir,
+		CarrierCommandGrace:              cc.commandGrace,
+		CarrierRetryInitial:              cc.retryInitial,
+		CarrierRetryMax:                  cc.retryMax,
+		CarrierPipe:                      cc.pipe,
+		CarrierSSH:                       cc.ssh,
+		OperatorWait:                     cc.operatorWait,
+		DialControl:                      dialControl,
+		StatsWindow:                      configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
+		StatsQuantum:                     configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
+		Tracing:                          traceHooks,
+		Logger:                           d.Slog(),
 	})
 	if err != nil {
 		return err
@@ -748,6 +753,14 @@ type carrierSettings struct {
 	firstBytesOff   bool
 	// maxUnauthPerSource is CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE.
 	maxUnauthPerSource int
+	// unauthStreams is CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS.
+	unauthStreams    int
+	unauthStreamsOff bool
+	// unauthSocketBuffer and socketBuffer are
+	// CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER and CCB_CARRIER_SOCKET_BUFFER.
+	unauthSocketBuffer int
+	socketBuffer       int
+	socketBuffersOff   bool
 	// cmd: carrier child-process settings.
 	commandEnv   []string
 	commandDir   string
@@ -765,6 +778,34 @@ type carrierSettings struct {
 	operatorWait time.Duration
 }
 
+// readCarrierPipeLimits reads the limits on carrier pipes whose peers are not
+// yet authorized.
+func readCarrierPipeLimits(cfg *config.Config, cc *carrierSettings) {
+	var secs int
+	secs, cc.probationOff = knobOrOff(cfg, "CCB_CARRIER_PIPE_PROBATION")
+	cc.probation = time.Duration(secs) * time.Second
+	secs, cc.firstBytesOff = knobOrOff(cfg, "CCB_CARRIER_PIPE_FIRST_BYTES")
+	cc.firstBytes = time.Duration(secs) * time.Second
+	cc.maxUnauthPerSource = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE", 0)
+	cc.unauthStreams, cc.unauthStreamsOff = knobOrOff(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS")
+	cc.unauthSocketBuffer, cc.socketBuffersOff = knobOrOff(cfg, "CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER")
+	cc.socketBuffer = configInt(cfg, "CCB_CARRIER_SOCKET_BUFFER", 0)
+}
+
+// knobOrOff reads a knob whose explicit 0 turns its feature off while leaving
+// it unset keeps the default; the two have to be told apart, so presence is
+// read as well as value. It returns the value, 0 when unset, or off.
+func knobOrOff(cfg *config.Config, key string) (n int, off bool) {
+	v, ok := cfg.Get(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return 0, false
+	}
+	if n = configInt(cfg, key, -1); n <= 0 {
+		return 0, true
+	}
+	return n, false
+}
+
 // buildCarrierSettings resolves the carrier knobs from config: the listener side
 // (CCB_CARRIER_LISTEN + TLS + token verification for a ws/wss listener) and the
 // client side (bearer token + CA for dialing a ws/wss upstream or next hop).
@@ -780,26 +821,7 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 	cc.retryMax = configSeconds(cfg, "CCB_CARRIER_RETRY_MAX")
 	cc.maxSessions = configInt(cfg, "CCB_CARRIER_MAX_SESSIONS", 0)
 	cc.maxPerSource = configInt(cfg, "CCB_CARRIER_MAX_PER_SOURCE", 0)
-	// An explicit 0 turns probation off; leaving the knob unset keeps the
-	// default. The two have to be told apart, so read presence as well as value.
-	if v, ok := cfg.Get("CCB_CARRIER_PIPE_PROBATION"); ok && strings.TrimSpace(v) != "" {
-		secs := configInt(cfg, "CCB_CARRIER_PIPE_PROBATION", -1)
-		if secs <= 0 {
-			cc.probationOff = true
-		} else {
-			cc.probation = time.Duration(secs) * time.Second
-		}
-	}
-	// Likewise: an explicit 0 turns the first-bytes deadline off.
-	if v, ok := cfg.Get("CCB_CARRIER_PIPE_FIRST_BYTES"); ok && strings.TrimSpace(v) != "" {
-		secs := configInt(cfg, "CCB_CARRIER_PIPE_FIRST_BYTES", -1)
-		if secs <= 0 {
-			cc.firstBytesOff = true
-		} else {
-			cc.firstBytes = time.Duration(secs) * time.Second
-		}
-	}
-	cc.maxUnauthPerSource = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE", 0)
+	readCarrierPipeLimits(cfg, &cc)
 
 	// CCB_CARRIER_AUTH selects the carrier's upgrade credential. "none" sends
 	// and expects none: a token in the upgrade header is plaintext to any

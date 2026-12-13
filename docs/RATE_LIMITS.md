@@ -108,6 +108,22 @@ token is verified. Pending pipes share the per-source pending count with the
 source's TCP connections. A locked-out source's HTTPS carrier SYN is refused
 too, before a session is offered.
 
+Until a pipe is authorized it also holds fewer resources:
+
+- at most `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4) open at
+  once. A stream past the cap is closed as it arrives; it is not queued. The
+  cap lifts when the pipe is authorized. Each stream may buffer up to 256
+  KiB, the window yamux gives every stream.
+- without a token, small kernel socket buffers:
+  `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER` (default 32 KiB) for each TCP
+  connection to the carrier port as it is accepted, raised to
+  `CCB_CARRIER_SOCKET_BUFFER` (default 4 MiB) once a pipe on it is
+  authorized. An HTTPS carrier session may use several connections; each is
+  raised when a request of an authorized session arrives on it.
+
+With `CCB_CARRIER_PIPE_PROBATION = 0`, where pipes that are never authorized
+are expected, neither applies unless its knob is set.
+
 While a pipe is not yet authorized, what its streams do is scored against the
 address it came from, exactly as for a TCP connection from that address (see
 [What is scored](#what-is-scored)), and a new stream over it is refused, and
@@ -115,7 +131,7 @@ the pipe closed, once that address is locked out. Once the pipe is
 authorized, its streams count against their class only.
 
 A refusal for capacity -- a rate, the pending cap, the unauthorized caps, the
-carrier's session limit -- never scores. After a broker restart every inside
+carrier's session limit, a stream over the stream cap -- never scores. After a broker restart every inside
 broker reconnects at once, and many are refused until the others are
 authorized.
 
@@ -233,6 +249,7 @@ does any of these, so the lockouts are long.
 | Closed before sending a byte | `CCB_LIMIT_PROBE_WEIGHT_EMPTY`, default 0 |
 | Opened a carrier pipe that was not authorized and sent no command over it within `CCB_CARRIER_PIPE_FIRST_BYTES` | 2 |
 | Sent a request on the carrier path that is not a carrier request: a malformed HTTPS carrier SYN, or, where a token is required, neither a token nor a WebSocket upgrade | 1 |
+| On a carrier pipe not yet authorized, kept more than 16 streams open after the broker closed them for being over `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`, or sent more than 64 KiB on one; the pipe is closed (`stream_flood`) | 5 |
 
 **Auth track**: CEDAR peers that failed security. In an HTCondor pool this is
 nearly always a misconfiguration (an expired token, a rotated signing key, a

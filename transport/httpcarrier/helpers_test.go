@@ -43,6 +43,7 @@ type serverOpts struct {
 	admit    func(string) (wscarrier.Ticket, error)
 	screen   func(string) error
 	rejected func(string, wscarrier.Rejection)
+	raise    func(context.Context)
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -70,10 +71,11 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 					return net.ErrClosed
 				}
 			},
-			Done:     ts.done,
-			Admit:    o.admit,
-			Screen:   o.screen,
-			Rejected: o.rejected,
+			Done:         ts.done,
+			Admit:        o.admit,
+			Screen:       o.screen,
+			Rejected:     o.rejected,
+			RaiseBuffers: o.raise,
 		},
 		Window: o.window,
 	})

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,4 +229,27 @@ func TestSynRejections(t *testing.T) {
 			t.Error("a refused SYN was admitted")
 		}
 	})
+}
+
+// Once a session's peer is authorized, each of its requests asks for the
+// connection it came on to get an authorized pipe's socket buffers; before,
+// none does.
+func TestAuthorizedSessionRaisesBuffers(t *testing.T) {
+	var raised atomic.Int64
+	ts := startServer(t, serverOpts{raise: func(ctx context.Context) {
+		if ctx == nil {
+			t.Error("RaiseBuffers was given no request context")
+		}
+		raised.Add(1)
+	}})
+	c := dial(t, ts, DialConfig{Hold: time.Second})
+	s := ts.accept(t)
+	go echo(s)
+	roundTrip(t, c, []byte("before"), 10*time.Second)
+	if n := raised.Load(); n != 0 {
+		t.Fatalf("buffers raised %d times before authorization", n)
+	}
+	s.(interface{ Authorize() }).Authorize()
+	roundTrip(t, c, []byte("after"), 10*time.Second)
+	eventually(t, 10*time.Second, "a request to raise its connection's buffers", func() bool { return raised.Load() > 0 })
 }

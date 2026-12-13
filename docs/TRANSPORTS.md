@@ -166,7 +166,8 @@ not a requirement.
   of CARRIER_AUTH.md: the endpoint is open, so the accept path carries explicit
   limits (`CCB_CARRIER_MAX_SESSIONS`, `CCB_CARRIER_MAX_PER_SOURCE`,
   `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, `CCB_CARRIER_PIPE_PROBATION`,
-  `CCB_CARRIER_PIPE_FIRST_BYTES`, the broker's per-source rate limits and
+  `CCB_CARRIER_PIPE_FIRST_BYTES`, `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`,
+  `CCB_CARRIER_UNAUTHORIZED_SOCKET_BUFFER`, the broker's per-source rate limits and
   lockouts as RATE_LIMITS.md "Carrier pipes" describes, plus HTTP read
   timeouts that apply in both modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
   than at the dial, so the symptom of a misconfiguration moves from a 401 to a

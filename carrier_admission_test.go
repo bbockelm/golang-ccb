@@ -254,6 +254,21 @@ func TestPipeRejectionsAndSilenceScore(t *testing.T) {
 	if lv := repLevel(lm, "198.51.100.10", trackProbe); lv != 0 {
 		t.Fatalf("an authorized pipe's silence scored %v", lv)
 	}
+
+	tk3 := mustAdmit(t, a, "198.51.100.11:1")
+	a.flooded(&ticketedPipe{ticket: tk3})
+	if got := repReasons(lm, "198.51.100.11", trackProbe); got[reasonStreamFlood] != 1 {
+		t.Fatalf("a flooding pipe scored %v", got)
+	}
+	if lv := repLevel(lm, "198.51.100.11", trackProbe); lv < 4.9 || lv > 5 {
+		t.Fatalf("a flooding pipe scored %v, want 5", lv)
+	}
+	tk4 := mustAdmit(t, a, "198.51.100.12:1")
+	tk4.Authorized()
+	a.flooded(&ticketedPipe{ticket: tk4})
+	if lv := repLevel(lm, "198.51.100.12", trackProbe); lv != 0 {
+		t.Fatalf("an authorized pipe's flood scored %v", lv)
+	}
 }
 
 // ticketedPipe is a carrier pipe admitted with ticket, whose peer must be
@@ -369,5 +384,31 @@ func TestStreamsScoreAgainstThePipeUntilAuthorized(t *testing.T) {
 	lockOut(t, lm, src)
 	if _, err := lm.admitConn(st); err != nil {
 		t.Fatalf("a stream on an authorized pipe was refused for its address's lockout: %v", err)
+	}
+}
+
+// The stream cap and the small socket buffers apply by default, and step
+// aside by default when the probation is off -- pipes that are never
+// authorized are then expected -- unless set explicitly.
+func TestUnauthorizedLimitsFollowProbation(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		cfg                Config
+		streams, bufferSet int
+	}{
+		{"defaults", Config{}, carrier.DefaultUnauthorizedStreams, 0},
+		{"probation off", Config{CarrierPipeProbationOff: true}, 0, -1},
+		{"probation off, set", Config{CarrierPipeProbationOff: true, CarrierMaxUnauthorizedStreams: 3, CarrierUnauthorizedSocketBuffer: 8192}, 3, 8192},
+		{"turned off", Config{CarrierMaxUnauthorizedStreamsOff: true, CarrierSocketBuffersOff: true}, 0, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{cfg: tc.cfg}
+			if got := s.unauthorizedStreams(); got != tc.streams {
+				t.Errorf("stream cap %d, want %d", got, tc.streams)
+			}
+			if got := s.unauthorizedSocketBuffer(); got != tc.bufferSet {
+				t.Errorf("unauthorized socket buffer %d, want %d", got, tc.bufferSet)
+			}
+		})
 	}
 }

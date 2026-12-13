@@ -668,6 +668,7 @@ func (s *Server) startCarrierListener(ctx context.Context) {
 	ml := carrier.NewMuxListener(inner,
 		carrier.WithFirstStreamTimeout(s.pipeProbation()),
 		carrier.WithFirstBytesTimeout(s.pipeFirstBytes()),
+		carrier.WithUnauthorizedStreams(s.unauthorizedStreams()),
 		carrier.WithPipeHooks(s.CarrierHooks()),
 	)
 	go func() {
@@ -730,6 +731,9 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.pipes != nil {
 			lc.Admit, lc.Screen, lc.Rejected = s.pipes.admit, s.pipes.screen, s.pipes.rejected
 		}
+		lc.UnauthorizedSocketBuffer = s.unauthorizedSocketBuffer()
+		lc.AuthorizedSocketBuffer = s.cfg.CarrierSocketBuffer
+		lc.SetSocketBuffer = s.cfg.carrierSetSocketBuffer
 		return wscarrier.Listen(lc)
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", ref.scheme)
@@ -799,4 +803,35 @@ func (s *Server) pipeFirstBytes() time.Duration {
 		return s.cfg.CarrierPipeFirstBytes
 	}
 	return carrier.DefaultFirstBytesTimeout
+}
+
+// unauthorizedStreams resolves the cap on the streams of a carrier pipe not
+// yet authorized; 0 is no cap. With the probation off, pipes that are never
+// authorized are expected (a pool whose CEDAR does not authenticate), so
+// there is no cap unless one is set.
+func (s *Server) unauthorizedStreams() int {
+	switch {
+	case s.cfg.CarrierMaxUnauthorizedStreamsOff:
+		return 0
+	case s.cfg.CarrierMaxUnauthorizedStreams > 0:
+		return s.cfg.CarrierMaxUnauthorizedStreams
+	case s.pipeProbation() < 0:
+		return 0
+	}
+	return carrier.DefaultUnauthorizedStreams
+}
+
+// unauthorizedSocketBuffer resolves wscarrier.ListenConfig's
+// UnauthorizedSocketBuffer: negative leaves the kernel's buffers alone,
+// which, as for the stream cap, is the default with the probation off.
+func (s *Server) unauthorizedSocketBuffer() int {
+	switch {
+	case s.cfg.CarrierSocketBuffersOff:
+		return -1
+	case s.cfg.CarrierUnauthorizedSocketBuffer > 0:
+		return s.cfg.CarrierUnauthorizedSocketBuffer
+	case s.pipeProbation() < 0:
+		return -1
+	}
+	return 0 // the wscarrier default
 }
