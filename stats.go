@@ -512,6 +512,7 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttr("CCBLockoutsActive", int64(enforced))
 	ad.InsertAttr("CCBLockoutsActiveObserved", int64(observed))
 	ad.InsertAttrString("CCBLockoutMode", string(s.limits.rep.currentMode()))
+	s.publishASNTable(ad)
 
 	if s.cfg.OutboundNextHop != "" {
 		ad.InsertAttrString("CCBOutboundNextHop", PublishableAddress(s.cfg.OutboundNextHop))
@@ -537,6 +538,26 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttr("CCBUpstreamsConfigured", int64(len(snap.ups)))
 	ad.InsertAttr("CCBUpstreamsConnected", int64(connected))
 	classad.InsertAttrList(ad, "CCBUpstreams", list)
+}
+
+// publishASNTable describes the prefix-to-AS table in use, if there is one.
+func (s *Server) publishASNTable(ad *classad.ClassAd) {
+	p := s.limits.policy()
+	if p == nil || p.limits.ASNTable == nil {
+		return
+	}
+	t := p.limits.ASNTable
+	i := t.Info()
+	ad.InsertAttr("CCBASNTablePrefixesV4", int64(i.PrefixesV4))
+	ad.InsertAttr("CCBASNTablePrefixesV6", int64(i.PrefixesV6))
+	ad.InsertAttr("CCBASNTableSkippedLines", int64(i.Skipped))
+	if !i.LoadedAt.IsZero() {
+		ad.InsertAttr("CCBASNTableLoaded", i.LoadedAt.Unix())
+	}
+	if d := i.OldestData(); !d.IsZero() {
+		ad.InsertAttr("CCBASNTableDataTime", d.Unix())
+	}
+	ad.InsertAttr("CCBASNTableLoadFailures", s.asnFailures.Load())
 }
 
 // PublishableAddress renders a broker address for publication, keeping only

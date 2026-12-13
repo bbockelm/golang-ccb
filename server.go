@@ -435,6 +435,11 @@ type Server struct {
 	// limits derived from it always come from the same reconfig.
 	setLimits sync.Mutex
 
+	// asn loads Limits.ASNFiles, keeping the last table that loaded;
+	// asnFailures counts the loads that failed.
+	asn         *ASNLoader
+	asnFailures atomic.Int64
+
 	// Inbound tunneling (Config.Upstream). hops holds one registration per
 	// upstream (upstream.go). tunnelContacts are this inside CCB's own contacts
 	// via its upstreams ("<outside>#<id>"), the broker prefixes stamped into
@@ -541,6 +546,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	// A first load has no table to fall back on, so any failure fails New
+	// and leaves nothing to count.
+	asn := &ASNLoader{}
+	if err := loadASN(&cfg.Limits, asn, new(atomic.Int64), cfg.Logger); err != nil {
+		return nil, err
+	}
 	lim, err := newLimiter(cfg.Limits, cfg.Logger)
 	if err != nil {
 		return nil, err
@@ -551,6 +562,7 @@ func New(cfg Config) (*Server, error) {
 	st := newBrokerStats(cfg.StatsWindow, cfg.StatsQuantum, nil)
 	lim.setStats(st)
 	s := &Server{
+		asn:              asn,
 		limits:           lim,
 		stats:            st,
 		cfg:              cfg,
@@ -1197,13 +1209,21 @@ func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
 // reconfig does. Rate buckets restart full; what sources hold (registrations,
 // relayed connections) stays counted, so a lowered cap applies to new work at
 // once without disturbing what exists.
+//
+// With Limits.ASNFiles set and Limits.ASNTable nil, the files are reloaded if
+// they changed since they were last loaded. If they cannot be loaded, the
+// table loaded before stays in use and the failure is logged; if there is
+// none, SetLimits fails.
 func (s *Server) SetLimits(l Limits) error {
+	s.setLimits.Lock()
+	defer s.setLimits.Unlock()
+	if err := loadASN(&l, s.asn, &s.asnFailures, s.log); err != nil {
+		return err
+	}
 	p, err := compilePolicy(l)
 	if err != nil {
 		return err
 	}
-	s.setLimits.Lock()
-	defer s.setLimits.Unlock()
 	s.limits.setPolicy(p)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))
@@ -1214,6 +1234,37 @@ func (s *Server) SetLimits(l Limits) error {
 	for _, t := range targets {
 		t.lim.Store(s.limits.targetLimitsFor(t.ep))
 	}
+	return nil
+}
+
+// loadASN fills in l.ASNTable from l.ASNFiles through loader, unless l
+// already has a table or names no files. A failed load keeps the table the
+// loader last loaded, and is an error only if there is none.
+func loadASN(l *Limits, loader *ASNLoader, failures *atomic.Int64, log *slog.Logger) error {
+	if l.ASNTable != nil || len(l.ASNFiles) == 0 {
+		return nil
+	}
+	prev := loader.Table()
+	t, err := loader.Load(l.ASNFiles)
+	if err != nil {
+		failures.Add(1)
+		if t == nil {
+			return fmt.Errorf("ccbserver: loading prefix-to-AS data: %w", err)
+		}
+		log.Error("prefix-to-AS data not reloaded; keeping the table loaded before", "error", err,
+			"files", strings.Join(l.ASNFiles, ","), "loaded", t.Info().LoadedAt.UTC().Format(time.RFC3339))
+	} else if t != prev {
+		i := t.Info()
+		log.Info("prefix-to-AS data loaded", "files", strings.Join(l.ASNFiles, ","),
+			"prefixes_v4", i.PrefixesV4, "prefixes_v6", i.PrefixesV6, "ranges", i.Ranges,
+			"origin_sets", i.OriginSets, "skipped_lines", i.Skipped, "load_time", i.LoadTime.Round(time.Millisecond),
+			"data_time", i.OldestData().UTC().Format(time.RFC3339))
+		if i.Skipped > 0 {
+			log.Warn("prefix-to-AS lines skipped: they did not parse", "count", i.Skipped,
+				"examples", strings.Join(i.SkippedExamples, "; "))
+		}
+	}
+	l.ASNTable = t
 	return nil
 }
 

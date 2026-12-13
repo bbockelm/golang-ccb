@@ -768,6 +768,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
+	asns := r.pol.origins(addr)
 	return func() {
 		summary := scoreSummary(t, reasons, details)
 		if log != nil {
@@ -775,8 +776,8 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 			if observed {
 				msg = "source would be locked out (observe mode)"
 			}
-			log.Warn(msg, "source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
-				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary)
+			log.Warn(msg, withASN([]any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
+				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}, asns)...)
 		}
 		if j == nil {
 			return
@@ -798,7 +799,25 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 		if len(details) > 0 {
 			e.Details[detailName(t)] = countsAd(details)
 		}
+		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)
+	}
+}
+
+// withASN adds a source's origin ASNs to a log line's attributes, when the
+// prefix-to-AS table lists it.
+func withASN(attrs []any, asns []uint32) []any {
+	if len(asns) == 0 {
+		return attrs
+	}
+	return append(attrs, "asn", originText(asns))
+}
+
+// addASNDetail adds a source's origin ASNs to a journal record's Details,
+// when the prefix-to-AS table lists it.
+func addASNDetail(d map[string]any, asns []uint32) {
+	if len(asns) > 0 {
+		d["ASNs"] = originList(asns)
 	}
 }
 
@@ -806,10 +825,11 @@ func (r *reputation) endEffect(b *ban) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed, refused := b.start, b.until, b.strike, b.observed, b.refused
+	asns := r.pol.origins(addr)
 	return func() {
 		if log != nil {
-			log.Info("source lockout ended", "source", src, "class", class, "track", t.String(),
-				"mode", r.modeName(observed), "refused", refused)
+			log.Info("source lockout ended", withASN([]any{"source", src, "class", class, "track", t.String(),
+				"mode", r.modeName(observed), "refused", refused}, asns)...)
 		}
 		if j == nil {
 			return
@@ -827,6 +847,7 @@ func (r *reputation) endEffect(b *ban) func() {
 			"Mode":     r.modeName(observed),
 			"Refused":  refused,
 		}
+		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)
 	}
 }
@@ -838,10 +859,11 @@ func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	strike, observed, refused := b.strike, b.observed, b.refused
+	asns := r.pol.origins(addr)
 	return func() {
 		if log != nil {
-			log.Info("source lockout lifted by reconfig", "source", src, "class", class, "track", t.String(),
-				"cause", cause, "refused", refused)
+			log.Info("source lockout lifted by reconfig", withASN([]any{"source", src, "class", class, "track", t.String(),
+				"cause", cause, "refused", refused}, asns)...)
 		}
 		if j == nil {
 			return
@@ -859,6 +881,7 @@ func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 			"Mode":    r.modeName(observed),
 			"Refused": refused,
 		}
+		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)
 	}
 }
@@ -867,12 +890,13 @@ func (r *reputation) vouchedEffect(bk banKey, addr netip.Addr, regs int, lastVou
 	reasons, details map[string]int, now time.Time) func() {
 	j, log := r.journal, r.log
 	class := bk.src.class
+	asns := r.pol.origins(addr)
 	return func() {
 		summary := scoreSummary(bk.track, reasons, details)
 		if log != nil {
-			log.Warn("source would be locked out, but is vouched for", "source", bk.src.source, "class", class,
+			log.Warn("source would be locked out, but is vouched for", withASN([]any{"source", bk.src.source, "class", class,
 				"track", bk.track.String(), "registrations", regs, "last_vouch", lastVouch.UTC().Format(time.RFC3339),
-				"score", summary)
+				"score", summary}, asns)...)
 		}
 		if j == nil {
 			return
@@ -892,6 +916,7 @@ func (r *reputation) vouchedEffect(bk banKey, addr netip.Addr, regs int, lastVou
 		if len(details) > 0 {
 			e.Details[detailName(bk.track)] = countsAd(details)
 		}
+		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)
 	}
 }
