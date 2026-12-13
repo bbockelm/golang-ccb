@@ -610,6 +610,9 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	if s.pipes.holdPending {
+		s.pipes.churnWindow = s.pipeProbation() + churnSlack
+	}
 	s.reportASN(asnLoad)
 	s.SetAuditEvents(cfg.AuditEvents)
 	for _, a := range cfg.nextHops() {

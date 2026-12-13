@@ -453,3 +453,54 @@ func TestCarrierSessionLimitsReachTheListener(t *testing.T) {
 	}
 	openPipe(t, wsURL2) // a WebSocket pipe is not counted against the HTTPS limit
 }
+
+// Through a real broker: pipes the broker refuses after admitting them --
+// here at its session limit -- spend none of their source's pipe churn, so a
+// site refused for the broker's own capacity during a restart is admitted
+// once there is room.
+func TestCarrierCapacityRefusalsSpendNoChurn(t *testing.T) {
+	lim := DefaultLimits()
+	lim.Default.PipeChurn = Rate{PerSecond: 0.001, Burst: 5}
+	srv, wsURL := startAdmissionBroker(t, lim, func(c *Config) { c.CarrierMaxSessions = 1 })
+	// Held by a pipe not yet authorized, so the source is not vouched for.
+	holder := openPipe(t, wsURL)
+	for i := range 10 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+		cancel()
+		var de *wscarrier.DialError
+		if !errors.As(err, &de) || de.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("dial %d at the session limit: %v", i, err)
+		}
+	}
+	if tokens := churnTokens(srv.limits, "127.0.0.1"); tokens < 4.9 {
+		t.Fatalf("%.2f of 5 pipe-churn tokens left after 10 refusals at the session limit, want all", tokens)
+	}
+	_ = holder.Close()
+	waitUntil(t, "a pipe admitted once the session limit has room", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := wscarrier.Dial(ctx, wscarrier.DialConfig{URL: wsURL, Unauthenticated: true, Proxy: wscarrier.NoProxy})
+		if err != nil {
+			if strings.Contains(err.Error(), string(kindPipeChurn)) {
+				t.Fatalf("refused for pipe churn after capacity refusals: %v", err)
+			}
+			return false
+		}
+		_ = c.Close()
+		return true
+	})
+}
+
+// Pipe churn counts pipes closed within the probation (and a little after,
+// so the probation's own closes count), and none with the probation off.
+func TestCarrierChurnWindowFollowsProbation(t *testing.T) {
+	srv, _ := startAdmissionBroker(t, DefaultLimits(), func(c *Config) { c.CarrierPipeProbation = 5 * time.Second })
+	if w := srv.pipes.churnWindow; w != 5*time.Second+churnSlack {
+		t.Fatalf("churn window %v with a 5s probation, want %v", w, 5*time.Second+churnSlack)
+	}
+	srv, _ = startAdmissionBroker(t, DefaultLimits(), func(c *Config) { c.CarrierPipeProbationOff = true })
+	if w := srv.pipes.churnWindow; w != 0 {
+		t.Fatalf("churn window %v with the probation off, want none", w)
+	}
+}

@@ -177,6 +177,15 @@ type Ticket interface {
 	Done()
 }
 
+// EstablishedTicket is a Ticket told when its pipe is established: past
+// every refusal the listener or the carrier mounted on it makes after
+// admission, and handed on to be accepted. A Ticket whose Done comes without
+// Established was refused by the broker itself, not closed by its peer.
+type EstablishedTicket interface {
+	Ticket
+	Established()
+}
+
 // Ticketed is a pipe that carries the Ticket it was admitted with. Ticket is
 // nil when the listener has no Admit.
 type Ticketed interface {
@@ -255,10 +264,25 @@ func AdmitPipe(admit func(string) (Ticket, error), remote string) (*PipeTicket, 
 // Done each reach the Ticket Admit issued at most once, and Authorized not
 // after Done.
 type PipeTicket struct {
-	t          Ticket // nil when there was no Admit
-	mu         sync.Mutex
-	authorized bool
-	done       bool
+	t           Ticket // nil when there was no Admit
+	mu          sync.Mutex
+	authorized  bool
+	done        bool
+	established bool
+}
+
+// Established reports the pipe established (EstablishedTicket), at most
+// once and not after Done.
+func (p *PipeTicket) Established() {
+	p.mu.Lock()
+	call := !p.established && !p.done && p.t != nil
+	p.established = true
+	p.mu.Unlock()
+	if call {
+		if et, ok := p.t.(EstablishedTicket); ok {
+			et.Established()
+		}
+	}
 }
 
 func (p *PipeTicket) Authorized() {
@@ -511,6 +535,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	// NetConn lifts the read limit, so it is set after.
 	nc := websocket.NetConn(l.ctx, c, websocket.MessageBinary)
 	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), release: func() { l.release(source) }, ticket: ticket}
+	ticket.Established()
 	if l.verify != nil {
 		wc.authorized.Store(true)
 		c.SetReadLimit(l.authReadLimit)

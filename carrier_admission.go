@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
@@ -15,8 +16,11 @@ import (
 // source's pending pipes (MaxPendingPipes, in place of the pending cap) and
 // its pipe churn, and the class's and the broker's connect rates (not the
 // source's own: one address may front a whole site). The pipe is pending
-// until its peer is authorized or it closes, and one that closes first
-// spends a token of its source's pipe churn. While it is not authorized, CEDAR outcomes
+// until its peer is authorized or it closes. One that was established --
+// not refused by the broker after admission -- and closes before it is
+// authorized, within churnWindow of being established, spends a token of
+// its source's pipe churn, unless the source is excused
+// (reputation.churnExempt). While it is not authorized, CEDAR outcomes
 // on its streams are scored against that address; once it is, the address is
 // vouched for as by a live registration, and its streams count against their
 // class only, since one pipe then fronts a whole cluster.
@@ -69,12 +73,26 @@ type pipeAdmitter struct {
 	// expected (probation off): they would hold the place for life.
 	holdPending bool
 
+	// churnWindow is how soon after it is established a pipe that closes
+	// unauthorized spends its source's pipe churn: a pipe that lived longer
+	// is not churn. 0 spends none, as with the probation off, where pipes
+	// that are never authorized are expected.
+	churnWindow time.Duration
+
 	mu     sync.Mutex
 	unauth map[srcKey]int
 }
 
+// churnSlack is added to the probation for churnWindow, so that a pipe the
+// probation closes still counts.
+const churnSlack = 10 * time.Second
+
 func newPipeAdmitter(lim *limiter, maxUnauthPerSource int, holdPending bool) *pipeAdmitter {
-	return &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, holdPending: holdPending, unauth: map[srcKey]int{}}
+	a := &pipeAdmitter{lim: lim, maxUnauthPerSource: maxUnauthPerSource, holdPending: holdPending, unauth: map[srcKey]int{}}
+	if holdPending {
+		a.churnWindow = carrier.DefaultFirstStreamTimeout + churnSlack
+	}
+	return a
 }
 
 // admit is wscarrier.ListenConfig.Admit.
@@ -173,6 +191,7 @@ type pipeTicket struct {
 	mu             sync.Mutex
 	authorized     bool
 	done           bool
+	established    time.Time // when the pipe was established; zero if it never was
 	releasePending func()
 	holdsUnauth    bool
 	unauthKey      srcKey
@@ -201,8 +220,20 @@ func (t *pipeTicket) Authorized() {
 	t.mu.Unlock()
 }
 
-// Done returns whatever the pipe still holds. A pipe closed before it was
-// authorized spends a token of its source's pipe churn.
+// Established is wscarrier.EstablishedTicket's: the broker refused the
+// pipe nothing after admitting it.
+func (t *pipeTicket) Established() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.established.IsZero() && !t.done {
+		t.established = time.Now()
+	}
+}
+
+// Done returns whatever the pipe still holds. A pipe that was established
+// and closed within the admitter's churnWindow, before it was authorized,
+// spends a token of its source's pipe churn; one the broker refused after
+// admitting it does not.
 func (t *pipeTicket) Done() {
 	t.mu.Lock()
 	if t.done {
@@ -210,7 +241,8 @@ func (t *pipeTicket) Done() {
 		return
 	}
 	t.done = true
-	churned := !t.authorized
+	churned := !t.authorized && !t.established.IsZero() && t.a.churnWindow > 0 &&
+		time.Since(t.established) <= t.a.churnWindow
 	t.releaseHeldLocked()
 	reg := t.releaseReg
 	t.releaseReg = nil

@@ -298,6 +298,29 @@ func (r *reputation) levelOf(st *srcState, now time.Time) float64 {
 	return hi
 }
 
+// churnExempt reports whether a carrier pipe from ep that closed before it
+// was authorized is excused its pipe churn: while the broker is saturated
+// or the source was at its pending cap within the minute, as a saturable
+// penalty is (the broker, not the peer, may be the slow one), or while the
+// source is vouched for (a real identity was authorized from it lately).
+func (r *reputation) churnExempt(ep endpoint) bool {
+	if r.saturated != nil && r.saturated() {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return true
+	}
+	now := time.Now()
+	if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
+		return true
+	}
+	st := r.sources[key]
+	return st != nil && r.vouchedLocked(st, now)
+}
+
 // vouchedLocked reports whether a source is immune to lockout: it holds a
 // registration, or held one or ran a command as a real identity within its
 // class's VouchTime.
