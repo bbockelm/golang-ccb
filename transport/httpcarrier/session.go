@@ -51,9 +51,11 @@ const DefaultMaxSessions = 512
 type Server struct {
 	cfg         ServerConfig
 	maxSessions int
-	path        string
-	maxBody     int64
-	window      uint64
+	// sched spreads the Retry-After of refusals at maxSessions.
+	sched   *wscarrier.Schedule
+	path    string
+	maxBody int64
+	window  uint64
 	// authMaxBody and authWindow are a session's once its peer is authorized;
 	// maxBody and window are where a session without a token starts.
 	authMaxBody int64
@@ -92,6 +94,7 @@ func Handler(cfg ServerConfig) *Server {
 		s.maxSessions = DefaultMaxSessions
 	}
 	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
+	s.sched = wscarrier.NewReleaseSchedule(cfg.Admission.Now, s.maxSessions)
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -307,7 +310,7 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Sessions() >= s.maxSessions {
-		wscarrier.SetRetryAfter(w.Header(), wscarrier.DefaultRetryAfter)
+		wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
 		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
 		return
 	}
@@ -382,6 +385,7 @@ func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
 // limit.
 var (
 	errBusy       = errors.New("httpcarrier: no carrier session slot is free")
+	errBusyHTTPS  = errors.New("httpcarrier: too many HTTPS carrier sessions")
 	errBusyUnauth = errors.New("httpcarrier: too many carrier sessions not yet authorized")
 )
 
@@ -463,7 +467,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	if len(s.sessions) >= s.maxSessions {
 		s.mu.Unlock()
 		ticket.Done()
-		return nil, errBusy
+		return nil, errBusyHTTPS
 	}
 	if !s.cfg.Admission.Acquire(source) {
 		s.mu.Unlock()
@@ -588,6 +592,9 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			case errors.Is(err, errBusyUnauth):
 				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet authorized")
+			case errors.Is(err, errBusyHTTPS):
+				wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
+				refuse(w, http.StatusServiceUnavailable, err.Error())
 			case errors.Is(err, errBusy):
 				wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
@@ -960,6 +967,7 @@ func (s *Server) remove(sess *session, err error) {
 	if held := s.cfg.Admission.SessionHeld; held != nil {
 		held(sess.source, s.now().Sub(sess.created))
 	}
+	s.sched.Held(s.now().Sub(sess.created))
 	sess.ticket.Done()
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }
