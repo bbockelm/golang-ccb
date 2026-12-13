@@ -390,3 +390,62 @@ func TestReconnectBurstWithoutTokensGetsIn(t *testing.T) {
 	}
 	t.Logf("%d nodes in %s", nodes, took.Round(100*time.Millisecond))
 }
+
+// takeWholeTransport reads each response whole, as a buffering proxy does,
+// then hands it on at about rate bytes/second, as a slow link does: the broker
+// is done with the response long before the client has it.
+type takeWholeTransport struct {
+	base http.RoundTripper
+	rate int
+}
+
+func (s takeWholeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := s.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &slowBody{ReadCloser: io.NopCloser(bytes.NewReader(b)), rate: s.rate}
+	return resp, nil
+}
+
+// A response that takes longer than a session's idle lifetime to reach the
+// client, after the broker has finished sending it, does not end the session:
+// the client, still receiving, sends an ACK. (Lifetimes are shortened to keep
+// the test short.)
+func TestSlowDeliveryOfATakenResponseKeepsTheSession(t *testing.T) {
+	ts := startServer(t, serverOpts{window: 32 << 20, expirySlack: 2 * time.Second})
+	c := dial(t, ts, DialConfig{
+		Transport:        takeWholeTransport{base: &http.Transport{}, rate: 128 << 10},
+		Hold:             time.Second,
+		Grace:            10 * time.Second,
+		Window:           32 << 20,
+		receiveKeepalive: time.Second,
+	})
+	sc := ts.accept(t)
+	payload := randomBytes(43, 1<<20) // 8 s at the link's rate; the idle lifetime is 4 s
+	go func() { _, _ = sc.Write(payload) }()
+	got := make([]byte, len(payload))
+	_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
+	start := time.Now()
+	n, err := io.ReadFull(c, got)
+	if err != nil {
+		t.Fatalf("after %s and %d of %d bytes: %v", time.Since(start).Round(time.Second), n, len(payload), err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("the bytes downloaded differ from those sent")
+	}
+	// The session is still there: an exchange after the delivery works.
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatalf("write after the delivery: %v", err)
+	}
+	ping := make([]byte, 4)
+	_ = sc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(sc, ping); err != nil || string(ping) != "ping" {
+		t.Fatalf("the broker side read %q, %v after the delivery", ping, err)
+	}
+}

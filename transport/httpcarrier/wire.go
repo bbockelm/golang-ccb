@@ -74,6 +74,11 @@ const (
 	// expirySlack is added to twice the hold time to get a session's idle
 	// lifetime.
 	expirySlack = 30 * time.Second
+	// receiveKeepalive is how long a client receiving data goes without
+	// making a request before it sends an ACK anyway. A response a path has
+	// taken whole can take longer than a session's idle lifetime to reach a
+	// slow client, and the broker counts only requests.
+	receiveKeepalive = expirySlack / 3
 
 	// bufferedRetry is how long a client that found its path buffering stays in
 	// buffered mode before trying to stream again.
