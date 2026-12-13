@@ -44,6 +44,8 @@ type serverOpts struct {
 	screen   func(string) error
 	rejected func(string, wscarrier.Rejection)
 	raise    func(context.Context)
+	// tight is ServerConfig.Tight.
+	tight func() bool
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -78,6 +80,7 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 			RaiseBuffers: o.raise,
 		},
 		Window: o.window,
+		Tight:  o.tight,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)

@@ -83,6 +83,7 @@ const (
 	gaugeStreamingHandshakesActive
 	gaugeOutboundActive
 	gaugeCarriersConnected
+	gaugePendingBytes
 	numGauges
 )
 
@@ -93,6 +94,7 @@ var gaugeNames = [numGauges]string{
 	gaugeStreamingHandshakesActive: "CCBStreamingHandshakesActive",
 	gaugeOutboundActive:            "CCBOutboundActive",
 	gaugeCarriersConnected:         "CCBCarriersConnected",
+	gaugePendingBytes:              "CCBPendingBytes",
 }
 
 // The recent window's defaults, HTCondor's STATISTICS_WINDOW_SECONDS and

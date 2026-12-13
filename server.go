@@ -659,7 +659,21 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
-	lim.rep.setSaturated(pendingSaturated(s.srv))
+	pending := pendingSaturated(s.srv)
+	lim.rep.setSaturated(func() bool { return pending() || lim.pendingBytesTight() })
+	// The one place cedar's frame buffers join the pending-bytes accounting
+	// (pending_bytes.go), once the cedar this module requires has
+	// server.Server.ReceiveBudget (htcondor/cedar#141):
+	//
+	//	s.srv.ReceiveBudget = func(c net.Conn) stream.ReceiveBudget {
+	//		if b := s.limits.receiveBudget(c); b != nil {
+	//			return b
+	//		}
+	//		return nil
+	//	}
+	//
+	// and in penaltyFor, cedar's audit.ReasonMessageTooLarge and
+	// audit.ReasonBufferRefused replace the local reason constants.
 	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}

@@ -113,7 +113,8 @@ type ListenConfig struct {
 	// as Admit would, without admitting anything.
 	Screen func(remote string) error
 	// Rejected, if set, is told of each carrier request refused for its
-	// credential or its form.
+	// credential, its form or its size, and of each WebSocket message over
+	// the read limit from a peer not yet authorized.
 	Rejected func(remote string, why Rejection)
 	// UnauthorizedSocketBuffer is, when serving without a token, the size in
 	// bytes each accepted connection's kernel receive and send buffers
@@ -223,6 +224,10 @@ const (
 	// request: a malformed SYN, or neither a token nor an upgrade where a
 	// token is required.
 	RejectNotCarrier
+	// RejectTooLarge: from a peer not yet authorized, a WebSocket message
+	// over the read limit or an HTTPS carrier request body over the body
+	// limit. The pipe or request is refused.
+	RejectTooLarge
 )
 
 func (r Rejection) String() string {
@@ -233,6 +238,8 @@ func (r Rejection) String() string {
 		return "no_token"
 	case RejectNotCarrier:
 		return "not_carrier"
+	case RejectTooLarge:
+		return "too_large"
 	}
 	return fmt.Sprintf("rejection(%d)", int(r))
 }
@@ -404,6 +411,31 @@ func (p *PipeTicket) Done() {
 
 // Ticket is the Ticket Admit issued, or nil when there was no Admit.
 func (p *PipeTicket) Ticket() Ticket { return p.t }
+
+// Budget is a Ticket that also counts the bytes its pipe's transport holds
+// for the pipe until its peer is authorized: Reserve before a buffer grows,
+// refused with an error to refuse the bytes, and Release once they are no
+// longer held. Release never needs to match a Reserve exactly: a Ticket
+// counts nothing once its pipe is authorized or done, and never below zero.
+type Budget interface {
+	Reserve(n int) error
+	Release(n int)
+}
+
+// Reserve reserves n bytes from the Ticket, when it is a Budget.
+func (p *PipeTicket) Reserve(n int) error {
+	if b, ok := p.t.(Budget); ok {
+		return b.Reserve(n)
+	}
+	return nil
+}
+
+// Release releases n bytes to the Ticket, when it is a Budget.
+func (p *PipeTicket) Release(n int) {
+	if b, ok := p.t.(Budget); ok {
+		b.Release(n)
+	}
+}
 
 // Accept-path limits. See docs/CARRIER_AUTH.md for why each default is what it
 // is; in short, they bound what a peer can consume before it has authenticated
@@ -650,7 +682,8 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	// NetConn lifts the read limit, so it is set after.
 	nc := websocket.NetConn(l.ctx, c, websocket.MessageBinary)
-	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), release: func() { l.release(source) }, ticket: ticket}
+	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), release: func() { l.release(source) }, ticket: ticket,
+		remote: r.RemoteAddr, rejected: l.rejected}
 	if l.verify != nil {
 		wc.authorized.Store(true)
 		c.SetReadLimit(l.authReadLimit)
@@ -909,6 +942,24 @@ type connWrap struct {
 	unauthMu         sync.Mutex
 	unauthFreed      bool
 	freeUnauthorized func() // nil when the listener counts none
+
+	// remote is the upgrade request's RemoteAddr; rejected is the
+	// listener's Rejected, told once of a message over the read limit
+	// while the pipe's peer is not yet authorized.
+	remote      string
+	rejected    func(remote string, why Rejection)
+	tooBigNoted atomic.Bool
+}
+
+// Read reports a message over the read limit from a peer not yet
+// authorized, which ends the pipe.
+func (c *connWrap) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil && errors.Is(err, websocket.ErrMessageTooBig) && !c.authorized.Load() &&
+		c.rejected != nil && c.tooBigNoted.CompareAndSwap(false, true) {
+		c.rejected(c.remote, RejectTooLarge)
+	}
+	return n, err
 }
 
 func (c *connWrap) Close() error {

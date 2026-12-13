@@ -40,6 +40,10 @@ func rejectionPenalty(why wscarrier.Rejection) (penalty, bool) {
 		return penalty{track: trackAuth, reason: reasonNoToken, weight: 1, detail: carrierDetail}, true
 	case wscarrier.RejectNotCarrier:
 		return penalty{track: trackProbe, reason: reasonNotCarrier, weight: 1, detail: carrierDetail}, true
+	case wscarrier.RejectTooLarge:
+		p := tooLargePenalty
+		p.detail = carrierDetail
+		return p, true
 	}
 	return penalty{}, false
 }
@@ -80,11 +84,13 @@ func (a *pipeAdmitter) admit(remote string) (wscarrier.Ticket, error) {
 		return nil, err
 	}
 	t.releasePending = release
+	t.acct = a.lim.newByteAccount(ep, carrierDetail)
 	key := keyIn(a.lim.policy().classify(ep.addr), ep.addr)
 	a.mu.Lock()
 	if a.maxUnauthPerSource > 0 && a.unauth[key] >= a.maxUnauthPerSource {
 		a.mu.Unlock()
 		release()
+		t.acct.close()
 		e := &LimitError{
 			What:   "unauthorized carrier pipes",
 			Scope:  scopeSource.String(),
@@ -159,6 +165,10 @@ type pipeTicket struct {
 	a  *pipeAdmitter
 	ep endpoint
 
+	// acct is what the pipe holds until it is authorized or closes; nil for
+	// a pipe counted against nothing.
+	acct *byteAccount
+
 	mu             sync.Mutex
 	authorized     bool
 	done           bool
@@ -167,6 +177,11 @@ type pipeTicket struct {
 	unauthKey      srcKey
 	releaseReg     func()
 }
+
+// Reserve and Release count the bytes the pipe's transport holds for it
+// until it is authorized (see byteAccount).
+func (t *pipeTicket) Reserve(n int) error { return t.acct.Reserve(n) }
+func (t *pipeTicket) Release(n int)       { t.acct.Release(n) }
 
 func (t *pipeTicket) isAuthorized() bool {
 	t.mu.Lock()
@@ -208,6 +223,7 @@ func (t *pipeTicket) Done() {
 }
 
 func (t *pipeTicket) releaseHeldLocked() {
+	t.acct.close()
 	if t.releasePending != nil {
 		t.releasePending()
 		t.releasePending = nil
@@ -216,6 +232,15 @@ func (t *pipeTicket) releaseHeldLocked() {
 		t.holdsUnauth = false
 		t.a.freeUnauth(t.unauthKey)
 	}
+}
+
+// pipeBudget is carrier.WithPreAuthBudget's budget: the account of the
+// pipe's admission, which counts nothing once the pipe is authorized.
+func pipeBudget(pipe net.Conn) carrier.Budget {
+	if t := ticketOfPipe(pipe); t != nil && t.acct != nil {
+		return t.acct
+	}
+	return nil
 }
 
 // ticketOfPipe is the admission a carrier pipe carries, if this broker's

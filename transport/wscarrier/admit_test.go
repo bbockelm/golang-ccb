@@ -324,3 +324,33 @@ func TestDialReportsBrokerRetryAfter(t *testing.T) {
 		t.Fatalf("Dial = %v (%+v), want a Retry-After of 30s that is not the broker's", err, de)
 	}
 }
+
+// A message over the read limit from a peer not yet authorized is reported
+// as too large, once; from an authorized peer it is not.
+func TestTooLargeMessageRejected(t *testing.T) {
+	ra := newRecordingAdmit()
+	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, ReadLimit: 1024, Admit: ra.admit, Rejected: ra.reject})
+	for _, authorize := range []bool{false, true} {
+		c, err := dialUnauth(t, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { go c.Close() }()
+		s := acceptOne(t, ln)
+		if authorize {
+			s.(authorizer).Authorize()
+		}
+		go func() { _, _ = c.Write(make([]byte, 4096)) }()
+		buf := make([]byte, 8192)
+		var rerr error
+		for rerr == nil {
+			_, rerr = s.Read(buf)
+		}
+		_, _ = s.Read(buf) // a second failed read reports nothing more
+	}
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if len(ra.rejected) != 1 || ra.rejected[0] != RejectTooLarge {
+		t.Fatalf("rejections %v, want one too_large for the unauthorized pipe only", ra.rejected)
+	}
+}

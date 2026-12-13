@@ -33,8 +33,35 @@ type ServerConfig struct {
 	MaxBody int64
 	// Window is this side's receive window (default DefaultWindow).
 	Window int
+	// Tight, if set, reports that memory for peers not yet authorized is
+	// short. A session without a token offered while it is starts with
+	// ConstrainedWindow and ConstrainedMaxBody (or the configured window and
+	// body limit, if smaller), raised as usual once its peer is authorized.
+	Tight func() bool
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
+}
+
+// The window and request-body limit of a session offered while
+// ServerConfig.Tight reports memory short. A cedar handshake is a few KiB to a
+// few tens of KiB in each direction, so it proceeds in a round trip or two.
+const (
+	ConstrainedWindow  = 64 << 10
+	ConstrainedMaxBody = 64 << 10
+)
+
+// constrainedBit, set in the last random byte of a session ID, marks a
+// session offered with the constrained window and body limit. The session's
+// key covers the ID, so a client cannot change it.
+const constrainedBit = 0x01
+
+// constrainedID marks or clears the constrained bit in id.
+func constrainedID(id *[sessionIDLen]byte, constrained bool) {
+	if constrained {
+		id[15] |= constrainedBit
+	} else {
+		id[15] &^= constrainedBit
+	}
 }
 
 // Server serves the HTTPS carrier: SYN requests on the carrier path, and the
@@ -45,10 +72,13 @@ type Server struct {
 	maxBody int64
 	window  uint64
 	// authMaxBody and authWindow are a session's once its peer is authorized;
-	// maxBody and window are where a session without a token starts.
-	authMaxBody int64
-	authWindow  uint64
-	log         *slog.Logger
+	// maxBody and window are where a session without a token starts, and
+	// smallMaxBody and smallWindow where it starts while memory is short.
+	authMaxBody  int64
+	authWindow   uint64
+	smallMaxBody int64
+	smallWindow  uint64
+	log          *slog.Logger
 
 	// secret derives each session's key from its ID. It is per process: a
 	// broker that restarts no longer recognises the IDs it handed out, and
@@ -99,6 +129,8 @@ func Handler(cfg ServerConfig) *Server {
 			s.window = uint64(rl)
 		}
 	}
+	s.smallWindow = min(s.window, ConstrainedWindow)
+	s.smallMaxBody = min(s.maxBody, ConstrainedMaxBody)
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
@@ -222,6 +254,7 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) (
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
+			s.reject(r, wscarrier.RejectTooLarge)
 			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
 		} else {
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
@@ -230,6 +263,20 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) (
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	return body, true
+}
+
+// constrain reports whether a session offered now starts with the
+// constrained window and body limit.
+func (s *Server) constrain() bool {
+	return s.cfg.Admission.Verify == nil && s.cfg.Tight != nil && s.cfg.Tight()
+}
+
+// startLimits are the window and request-body limit a session starts with.
+func (s *Server) startLimits(constrained bool) (uint64, int64) {
+	if constrained {
+		return s.smallWindow, s.smallMaxBody
+	}
+	return s.window, s.maxBody
 }
 
 func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +333,10 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
-	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: s.sessionKey(id[:])}
+	constrained := s.constrain()
+	constrainedID(&id, constrained)
+	window, maxBody := s.startLimits(constrained)
+	answer := synParams{version: protocolVersion, window: window, maxBody: uint32(maxBody), session: id, key: s.sessionKey(id[:])}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -301,7 +351,8 @@ func (s *Server) reject(r *http.Request, why wscarrier.Rejection) {
 }
 
 // newSessionID returns a session ID that expires at expiry: 16 random bytes,
-// then the expiry in Unix seconds.
+// then the expiry in Unix seconds. The last random byte's low bit is
+// constrainedBit.
 func newSessionID(expiry time.Time) [sessionIDLen]byte {
 	var id [sessionIDLen]byte
 	_, _ = rand.Read(id[:16])
@@ -422,8 +473,9 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	}
 	// The client's receive limit arrives with every request it makes, this one
 	// included; until it is applied nothing is sent.
-	sess.p = newPipe(s.window, 0, local, remoteAddr(r))
-	sess.p.bodyLimit = uint32(s.maxBody)
+	window, maxBody := s.startLimits(s.cfg.Admission.Verify == nil && raw[15]&constrainedBit != 0)
+	sess.p = newPipe(window, 0, local, remoteAddr(r))
+	sess.p.bodyLimit = uint32(maxBody)
 	sess.p.onClose = sess.closedLocally
 	sess.p.ticket = ticket
 	if s.cfg.Admission.Verify != nil {
@@ -433,6 +485,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		ticket.Authorized()
 	} else {
 		sess.holdsUnauth = true
+		sess.p.budget = ticket
 		sess.p.onAuthorize = func() {
 			sess.p.lift(s.authWindow, uint32(s.authMaxBody))
 			sess.freeUnauthorized()
@@ -536,12 +589,27 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		raise(r.Context())
 	}
 	limit := sess.p.requestLimit()
-	rest, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0)))
+	var body io.Reader = http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0))
+	unauthorized := !sess.p.Authorized()
+	var held *heldReader
+	if unauthorized {
+		// The body counts against the session's budget while it is held.
+		held = &heldReader{r: body, b: sess.ticket}
+		body = held
+		defer held.release()
+	}
+	rest, err := io.ReadAll(body)
 	if err != nil {
 		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+		switch {
+		case errors.As(err, &mbe):
+			if unauthorized {
+				s.reject(r, wscarrier.RejectTooLarge)
+			}
 			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
-		} else {
+		case held != nil && held.refused != nil:
+			s.refuseHeld(w, sess, held.refused)
+		default:
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
 		}
 		return
@@ -560,7 +628,10 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 	for _, f := range frames {
 		switch f.Type {
 		case frame.DATA:
-			sess.p.onData(f.DataOff, f.Payload)
+			if err := sess.p.onData(f.DataOff, f.Payload); err != nil {
+				s.refuseHeld(w, sess, err)
+				return
+			}
 		case frame.ACK, frame.POLL:
 			var a ackParams
 			if f.Type == frame.ACK {
@@ -592,6 +663,8 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 	}
+	// The body is applied: a held poll below does not hold it.
+	held.release()
 	if sess.p.finished() && sess.p.isClosed() {
 		// Both ends are done; nothing more will be sent either way.
 		s.remove(sess, net.ErrClosed)
@@ -617,6 +690,49 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	s.servePoll(w, r, sess, *poll, buffered)
+}
+
+// refuseHeld answers a request whose bytes the session's budget refused.
+// Refused for capacity (wscarrier.Busy), the client is told to retry after
+// the listener's Retry-After; the session stays. Refused because the
+// session's source holds all it may, the session ends.
+func (s *Server) refuseHeld(w http.ResponseWriter, sess *session, err error) {
+	if wscarrier.Busy(err) {
+		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.Pressure.Refuse())
+		refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
+		return
+	}
+	s.remove(sess, fmt.Errorf("httpcarrier: carrier session ended: %w", err))
+	wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+	refuse(w, http.StatusServiceUnavailable, "carrier session ended: "+err.Error())
+}
+
+// heldReader reserves what it reads from a budget, until release.
+type heldReader struct {
+	r       io.Reader
+	b       wscarrier.Budget
+	n       int
+	refused error // the budget's refusal, which ended the read
+}
+
+func (h *heldReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if n > 0 {
+		if rerr := h.b.Reserve(n); rerr != nil {
+			h.refused = rerr
+			return 0, rerr
+		}
+		h.n += n
+	}
+	return n, err
+}
+
+// release returns what the reader reserved, once.
+func (h *heldReader) release() {
+	if h != nil {
+		h.b.Release(h.n)
+		h.n = 0
+	}
 }
 
 // servePoll answers a poll from the client's received offset (go-back-N: a

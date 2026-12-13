@@ -125,6 +125,7 @@ type PipeHooks struct {
 type pipeConn struct {
 	net.Conn
 	pipeID uint64
+	id     uint32 // the yamux stream's ID
 	state  *pipeState
 	// readTried is set once something has read from the stream.
 	readTried atomic.Bool
@@ -140,6 +141,9 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.state.started()
+		if m := c.state.meter; m != nil {
+			m.consumed(c.id, n)
+		}
 	}
 	return n, err
 }
@@ -152,7 +156,11 @@ func (c *pipeConn) Close() error {
 		c.state.started()
 	}
 	c.closeOnce.Do(func() { c.state.open.Add(-1) })
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	if m := c.state.meter; m != nil {
+		m.closedLocally(c.id)
+	}
+	return err
 }
 
 // Authorizer is a carrier pipe whose peer is not trusted until something over
@@ -182,6 +190,10 @@ type pipeState struct {
 	// counts the streams handed out and not yet closed by the broker.
 	authorized atomic.Bool
 	open       atomic.Int32
+
+	// meter counts what yamux holds for the pipe until it is authorized;
+	// nil when nothing is counted (WithPreAuthBudget).
+	meter *meter
 }
 
 const (
@@ -203,6 +215,9 @@ func (p *pipeState) authorize() {
 	p.started()
 	p.authorized.Store(true)
 	p.once.Do(func() {
+		if p.meter != nil {
+			p.meter.stop()
+		}
 		if p.onAuth != nil {
 			p.onAuth()
 		}
@@ -305,7 +320,9 @@ type MuxListener struct {
 	// afterFunc starts the first-bytes timer: time.AfterFunc, except in tests.
 	afterFunc func(d time.Duration, f func()) (stop func() bool)
 	hooks     PipeHooks
-	nextPipe  atomic.Uint64
+	// budget counts what yamux holds for a pipe not yet authorized.
+	budget   func(pipe net.Conn) Budget
+	nextPipe atomic.Uint64
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -341,17 +358,27 @@ func (l *MuxListener) acceptPipes() {
 		if err != nil {
 			return // inner closed or fatal
 		}
-		sess, err := yamux.Server(pipe, l.serverConfig(pipe))
+		// yamux reads through the meter while the pipe's peer must still
+		// be authorized.
+		var m *meter
+		conn := pipe
+		if l.budget != nil && mustAuthorize(pipe) {
+			if b := l.budget(pipe); b != nil {
+				m = newMeter(pipe, b)
+				conn = m
+			}
+		}
+		sess, err := yamux.Server(conn, l.serverConfig(pipe))
 		if err != nil {
 			_ = pipe.Close()
 			continue
 		}
 		l.wg.Add(1)
-		go l.acceptStreams(sess, pipe, l.nextPipe.Add(1))
+		go l.acceptStreams(sess, pipe, l.nextPipe.Add(1), m)
 	}
 }
 
-func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID uint64) {
+func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID uint64, m *meter) {
 	defer l.wg.Done()
 	defer sess.Close()
 	if l.hooks.Open != nil {
@@ -363,7 +390,7 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 	// Probation: a pipe that never opens a stream is dropped, and so is one
 	// whose peer must be authorized and is not, in time. Stopping the timer
 	// leaves an established carrier untouched.
-	state := &pipeState{pipe: pipe}
+	state := &pipeState{pipe: pipe, meter: m}
 	mustAuthorize := mustAuthorize(pipe)
 	limited := mustAuthorize && l.unauthStreams > 0
 	var lingering atomic.Int32
@@ -378,6 +405,11 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 	}
 	refuse := func(raw *yamux.Stream) {
 		_ = raw.Close()
+		var drained io.Reader = raw
+		if m != nil {
+			m.closedLocally(raw.StreamID())
+			drained = &meteredReader{r: raw, m: m, id: raw.StreamID()}
+		}
 		if lingering.Add(1) > floodLingering {
 			flood()
 		}
@@ -385,7 +417,7 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 		go func() {
 			defer l.wg.Done()
 			defer lingering.Add(-1)
-			if n, _ := io.Copy(io.Discard, io.LimitReader(raw, floodDrain+1)); n > floodDrain {
+			if n, _ := io.Copy(io.Discard, io.LimitReader(drained, floodDrain+1)); n > floodDrain {
 				flood()
 			}
 		}()
@@ -421,7 +453,7 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 			continue
 		}
 		state.open.Add(1)
-		st := net.Conn(&pipeConn{Conn: withHalfClose(raw), pipeID: pipeID, state: state})
+		st := net.Conn(&pipeConn{Conn: withHalfClose(raw), pipeID: pipeID, id: raw.StreamID(), state: state})
 		if probation != nil && !mustAuthorize {
 			probation.Stop()
 		}
@@ -439,6 +471,19 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 			return
 		}
 	}
+}
+
+// meteredReader releases what is read from a stream to its pipe's meter.
+type meteredReader struct {
+	r  io.Reader
+	m  *meter
+	id uint32
+}
+
+func (r *meteredReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.m.consumed(r.id, n)
+	return n, err
 }
 
 // serverConfig is the yamux config for pipe: a short accept backlog while

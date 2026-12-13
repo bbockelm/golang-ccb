@@ -730,12 +730,16 @@ func (s *Server) startCarrierListener(ctx context.Context) {
 	// <outside>#P#T and the broker collapses the hop locally. Without the
 	// hooks the set stays empty, every registrant looks directly attached,
 	// and the nesting the splice model depends on never happens.
-	ml := carrier.NewMuxListener(inner,
+	opts := []carrier.MuxOption{
 		carrier.WithFirstStreamTimeout(s.pipeProbation()),
 		carrier.WithFirstBytesTimeout(s.pipeFirstBytes()),
 		carrier.WithUnauthorizedStreams(s.unauthorizedStreams()),
 		carrier.WithPipeHooks(s.CarrierHooks()),
-	)
+	}
+	if s.pipes != nil {
+		opts = append(opts, carrier.WithPreAuthBudget(pipeBudget))
+	}
+	ml := carrier.NewMuxListener(inner, opts...)
 	go func() {
 		<-ctx.Done()
 		_ = ml.Close()
@@ -790,7 +794,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			MaxSessions:          s.cfg.CarrierMaxSessions,
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
 			Mount: func(a wscarrier.Admission) http.Handler {
-				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log})
+				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log, Tight: s.limits.pendingBytesTight})
 			},
 		}
 		if s.pipes != nil {

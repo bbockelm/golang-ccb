@@ -1,0 +1,257 @@
+package carrier
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// fakeBudget is a Budget with an optional limit that records what it holds.
+type fakeBudget struct {
+	t     *testing.T
+	limit int64
+
+	mu       sync.Mutex
+	held     int64
+	reserved int64
+	refused  int
+}
+
+var errBudget = errors.New("budget refused")
+
+func (b *fakeBudget) Reserve(n int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit > 0 && b.held+int64(n) > b.limit {
+		b.refused++
+		return errBudget
+	}
+	b.held += int64(n)
+	b.reserved += int64(n)
+	return nil
+}
+
+func (b *fakeBudget) Release(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held -= int64(n)
+	if b.held < 0 {
+		b.t.Errorf("released %d bytes more than were reserved", -b.held)
+	}
+}
+
+func (b *fakeBudget) state() (held, reserved int64, refused int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.held, b.reserved, b.refused
+}
+
+func (b *fakeBudget) heldIs(n int64) func() bool {
+	return func() bool { h, _, _ := b.state(); return h == n }
+}
+
+// meteredBroker is a broker whose pipes not yet authorized are counted
+// against one fakeBudget.
+func meteredBroker(t *testing.T, fb *fakeBudget, opts ...MuxOption) (*firstBytesBroker, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	opts = append(opts, WithPreAuthBudget(func(net.Conn) Budget { calls.Add(1); return fb }))
+	return newFirstBytesBroker(t, false, false, opts...), &calls
+}
+
+// What a peer sends on a stream of a pipe not yet authorized counts until
+// the broker reads it, and what is left when both ends have closed the
+// stream stops counting.
+func TestMeterCountsUnreadStreamData(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	b, _ := meteredBroker(t, fb)
+	d, _ := b.dial(t)
+	b.timers.await(t)
+	client, srv := b.stream(t, d)
+	if _, err := client.Write(make([]byte, 100<<10)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "100 KiB unread to count", fb.heldIs(100<<10))
+	if _, err := io.ReadFull(srv, make([]byte, 40<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := fb.state(); h != 60<<10 {
+		t.Fatalf("after reading 40 KiB, %d bytes count, want %d", h, 60<<10)
+	}
+	_ = srv.Close()
+	if h, _, _ := fb.state(); h != 60<<10 {
+		t.Fatalf("closed by the broker only, %d bytes count, want the %d yamux still holds", h, 60<<10)
+	}
+	_ = client.Close()
+	waitFor(t, "a stream closed at both ends to stop counting", fb.heldIs(0))
+}
+
+// A stream refused over the cap counts what its peer sends until it is
+// drained.
+func TestMeterCountsRefusedStreamUntilDrained(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	b, _ := meteredBroker(t, fb, WithUnauthorizedStreams(1))
+	d, _ := b.dial(t)
+	b.timers.await(t)
+	b.stream(t, d)
+	st, err := d.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.Write(make([]byte, 32<<10)); err != nil {
+		t.Fatal(err)
+	}
+	// Still open at its peer's end, so only the drain can release it.
+	waitFor(t, "the refused stream's data to be counted and drained", func() bool {
+		held, reserved, _ := fb.state()
+		return held == 0 && reserved >= 32<<10
+	})
+	if n := b.flooded.Load(); n != 0 {
+		t.Fatalf("Flooded ran %d times", n)
+	}
+}
+
+// A refusal from the budget closes the pipe.
+func TestMeterRefusalClosesPipe(t *testing.T) {
+	fb := &fakeBudget{t: t, limit: 64 << 10}
+	b, _ := meteredBroker(t, fb)
+	d, pipe := b.dial(t)
+	b.timers.await(t)
+	client, _ := b.stream(t, d)
+	go func() { _, _ = client.Write(make([]byte, 200<<10)) }()
+	waitFor(t, "the pipe over its budget to close", pipe.(*trackedPipe).closed.Load)
+	if _, _, refused := fb.state(); refused == 0 {
+		t.Fatal("the pipe closed without its budget refusing anything")
+	}
+}
+
+// Authorizing the pipe ends the counting: what arrives after is not
+// reserved, and reading what arrived before releases nothing more.
+func TestMeterStopsAtAuthorization(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	b, _ := meteredBroker(t, fb)
+	d, _ := b.dial(t)
+	b.timers.await(t)
+	client, srv := b.stream(t, d)
+	if _, err := client.Write(make([]byte, 10<<10)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "10 KiB to count", fb.heldIs(10<<10))
+	AuthorizePipe(srv)
+	if _, err := client.Write(make([]byte, 50<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(srv, make([]byte, 60<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if held, reserved, _ := fb.state(); held != 10<<10 || reserved != 10<<10 {
+		t.Fatalf("after authorization: %d held, %d reserved; want both %d (counting stopped)", held, reserved, 10<<10)
+	}
+	if m := srv.(*pipeConn).state.meter; m.held() != 0 {
+		t.Fatalf("the stopped meter still tracks %d bytes", m.held())
+	}
+}
+
+// Only a pipe whose peer must still be authorized is counted.
+func TestMeterScope(t *testing.T) {
+	fb := &fakeBudget{t: t}
+	var calls atomic.Int32
+	b := newFirstBytesBroker(t, true, false, WithPreAuthBudget(func(net.Conn) Budget { calls.Add(1); return fb }))
+	d, _ := b.dial(t)
+	client, srv := b.stream(t, d)
+	if _, err := client.Write(make([]byte, 8<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(srv, make([]byte, 8<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the budget was asked for %d pipes authorized on arrival", n)
+	}
+	if srv.(*pipeConn).state.meter != nil {
+		t.Fatal("a pipe authorized on arrival is metered")
+	}
+}
+
+// chunkConn is a net.Conn whose reads return at most chunk bytes of r.
+type chunkConn struct {
+	net.Conn
+	r     io.Reader
+	chunk int
+}
+
+func (c *chunkConn) Read(p []byte) (int, error) {
+	if len(p) > c.chunk {
+		p = p[:c.chunk]
+	}
+	return c.r.Read(p)
+}
+
+func yamuxFrame(typ byte, flags uint16, id, length uint32, payload []byte) []byte {
+	h := make([]byte, yamuxHeaderLen)
+	h[1] = typ
+	binary.BigEndian.PutUint16(h[2:4], flags)
+	binary.BigEndian.PutUint32(h[4:8], id)
+	binary.BigEndian.PutUint32(h[8:12], length)
+	return append(h, payload...)
+}
+
+// The meter follows yamux's framing however reads split it: a data frame's
+// payload counts against a stream opened with SYN, a window update or ping
+// carries no payload, data for a stream never opened is not counted, a
+// reset releases the stream, and a FIN releases it once the broker has
+// closed it too.
+func TestMeterParsesFraming(t *testing.T) {
+	const typeWindowUpdate, typePing = 1, 2
+	var wire bytes.Buffer
+	wire.Write(yamuxFrame(typeWindowUpdate, yamuxFlagSYN, 1, 256<<10, nil))
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 1, 1000, make([]byte, 1000)))
+	wire.Write(yamuxFrame(typePing, 0, 0, 7, nil)) // a ping's length is its value
+	wire.Write(yamuxFrame(yamuxTypeData, 0, 9, 500, make([]byte, 500)))
+	wire.Write(yamuxFrame(yamuxTypeData, yamuxFlagSYN, 3, 300, make([]byte, 300)))
+	for _, chunk := range []int{1, 5, 13, 4096} {
+		fb := &fakeBudget{t: t}
+		m := newMeter(&chunkConn{r: bytes.NewReader(wire.Bytes()), chunk: chunk}, fb)
+		if _, err := io.Copy(io.Discard, m); err != nil {
+			t.Fatalf("chunk %d: %v", chunk, err)
+		}
+		if h, _, _ := fb.state(); h != 1300 {
+			t.Fatalf("chunk %d: %d bytes held, want 1300 (streams 1 and 3, not 9)", chunk, h)
+		}
+		m.consumed(1, 400)
+		if h, _, _ := fb.state(); h != 900 {
+			t.Fatalf("chunk %d: %d held after reading 400, want 900", chunk, h)
+		}
+		m.closedLocally(1)
+		if h, _, _ := fb.state(); h != 900 {
+			t.Fatalf("chunk %d: %d held after a close at one end, want 900", chunk, h)
+		}
+		m.Conn = &chunkConn{r: bytes.NewReader(append(
+			yamuxFrame(typeWindowUpdate, yamuxFlagFIN, 1, 0, nil),
+			yamuxFrame(typeWindowUpdate, yamuxFlagRST, 3, 0, nil)...)), chunk: chunk}
+		if _, err := io.Copy(io.Discard, m); err != nil {
+			t.Fatal(err)
+		}
+		if h, _, _ := fb.state(); h != 0 {
+			t.Fatalf("chunk %d: %d held after FIN on a closed stream and RST, want 0", chunk, h)
+		}
+	}
+}
+
+// A peer that opens more streams than the meter tracks has its pipe closed.
+func TestMeterBoundsStreams(t *testing.T) {
+	var wire bytes.Buffer
+	for id := range uint32(maxMeteredStreams + 1) {
+		wire.Write(yamuxFrame(1, yamuxFlagSYN, 2*id+1, 0, nil))
+	}
+	m := newMeter(&chunkConn{r: &wire, chunk: 4096}, &fakeBudget{t: t})
+	if _, err := io.Copy(io.Discard, m); !errors.Is(err, errTooManyStreams) {
+		t.Fatalf("reading %d stream openings: %v, want errTooManyStreams", maxMeteredStreams+1, err)
+	}
+}

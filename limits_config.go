@@ -50,6 +50,7 @@ type intKnob struct {
 
 var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_MAX_PENDING", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPending }},
+	{"CCB_LIMIT_MAX_PENDING_CLASS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPendingClass }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrations }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS_CLASS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrationsClass }},
 	{"CCB_LIMIT_MAX_SPLICES", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxSplices }},
@@ -60,6 +61,17 @@ var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_PROBE_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.ProbeLockout.PenaltyBurst }},
 	{"CCB_LIMIT_AUTH_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.AuthLockout.PenaltyBurst }},
 	{"CCB_LIMIT_PROBE_WEIGHT_EMPTY", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.EmptyConnectionWeight }},
+}
+
+// sizeKnob is a byte count, with an optional K, M or G suffix.
+type sizeKnob struct {
+	name  string
+	field func(*ClassLimits) *int64
+}
+
+var classSizeKnobs = []sizeKnob{
+	{"CCB_LIMIT_MAX_PENDING_BYTES", func(c *ClassLimits) *int64 { return &c.MaxPendingBytes }},
+	{"CCB_LIMIT_MAX_PENDING_BYTES_CLASS", func(c *ClassLimits) *int64 { return &c.MaxPendingBytesClass }},
 }
 
 // durationKnob is a number of seconds. positive refuses 0.
@@ -110,6 +122,7 @@ const (
 	knobMaxTracked        = "CCB_LIMIT_MAX_TRACKED_SOURCES"
 	knobMaxRegistrations  = "CCB_LIMIT_MAX_REGISTRATIONS_TOTAL"
 	knobMaxSplicesTotal   = "CCB_LIMIT_MAX_SPLICES_TOTAL"
+	knobMaxPendingBytesT  = "CCB_LIMIT_MAX_PENDING_BYTES_TOTAL"
 	knobConnectTotal      = "CCB_LIMIT_CONNECT_TOTAL_RATE"
 	knobConnectTotalB     = "CCB_LIMIT_CONNECT_TOTAL_BURST"
 	knobRegisterTotal     = "CCB_LIMIT_REGISTER_TOTAL_RATE"
@@ -204,6 +217,13 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 			*k.dst = n
 		}
 	}
+	if v, ok := lookup(knobMaxPendingBytesT); ok {
+		n, err := parseByteCount(v)
+		if err != nil {
+			return Limits{}, fmt.Errorf("%s: %w", knobMaxPendingBytesT, err)
+		}
+		l.Total.MaxPendingBytes = n
+	}
 	for _, k := range []struct {
 		rate, burst string
 		bytes       bool
@@ -272,6 +292,15 @@ func applyClassKnobs(lookup func(string) (string, bool), dst *ClassLimits, class
 			*k.field(dst) = n
 		}
 	}
+	for _, k := range classSizeKnobs {
+		if v, ok := lookup(name(k.name)); ok {
+			n, err := parseByteCount(v)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name(k.name), err)
+			}
+			*k.field(dst) = n
+		}
+	}
 	for _, k := range classDurationKnobs {
 		if v, ok := lookup(name(k.name)); ok {
 			d, err := parseSeconds(v, k.positive)
@@ -330,7 +359,7 @@ func checkClassNames(names []string) error {
 		return nil
 	}
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
-		knobMaxSplicesTotal, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
+		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
 		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned}
 	classable := classKnobNames()
@@ -367,6 +396,9 @@ func classKnobNames() []string {
 		out = append(out, k.rate, k.burst)
 	}
 	for _, k := range classIntKnobs {
+		out = append(out, k.name)
+	}
+	for _, k := range classSizeKnobs {
 		out = append(out, k.name)
 	}
 	for _, k := range classDurationKnobs {
@@ -463,6 +495,19 @@ func parseSize(v string) (float64, error) {
 		return 0, fmt.Errorf("want a byte count such as 500K or 10M, not %q", v)
 	}
 	return n * mult, nil
+}
+
+// parseByteCount reads a whole number of bytes, with an optional K, M or G
+// suffix as parseSize takes.
+func parseByteCount(v string) (int64, error) {
+	n, err := parseSize(v)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxInt64/2 {
+		return 0, fmt.Errorf("%q is too large", v)
+	}
+	return int64(n), nil
 }
 
 // parseSeconds reads a non-negative number of seconds; positive also refuses 0.

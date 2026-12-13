@@ -144,6 +144,8 @@ type reputation struct {
 	sources     map[srcKey]*srcState
 	bans        map[banKey]*ban
 	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
+	// classHits is when each class last hit its class-wide pending cap.
+	classHits map[string]time.Time
 
 	// Since the last sweep, for its summary.
 	untracked   int
@@ -159,6 +161,7 @@ func newReputation(p *policy, log *slog.Logger, refusals *refusalLog) *reputatio
 		sources:     map[srcKey]*srcState{},
 		bans:        map[banKey]*ban{},
 		pendingHits: map[srcKey]time.Time{},
+		classHits:   map[string]time.Time{},
 		classScores: map[string]*[numTracks]int{},
 	}
 }
@@ -369,10 +372,8 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		// an enforced one would have refused it: neither extends the lockout.
 		return nil
 	}
-	if p.saturable {
-		if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
-			return nil
-		}
+	if p.saturable && r.crowdedLocked(key, now) {
+		return nil
 	}
 	cs[p.track] += weight
 	st := r.entry(key, ep.addr, true)
@@ -440,6 +441,16 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		r.stats.inc(statLockouts)
 	}
 	return append(fx, r.startEffect(b, reasons, details))
+}
+
+// crowdedLocked reports whether key's source, or its class, hit its pending
+// cap within the last minute.
+func (r *reputation) crowdedLocked(key srcKey, now time.Time) bool {
+	if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
+		return true
+	}
+	t, hit := r.classHits[key.class]
+	return hit && now.Sub(t) < time.Minute
 }
 
 // banDuration is the strike'th lockout's length: BanTime doubled for every
@@ -575,6 +586,15 @@ func (r *reputation) pendingCapHit(ep endpoint) {
 	r.pendingHits[key] = time.Now()
 }
 
+// classPendingCapHit notes that class hit its class-wide pending cap: for
+// the next minute, handshakes from its sources that time out or are cut off
+// are the class's crowding, as for pendingCapHit.
+func (r *reputation) classPendingCapHit(class string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.classHits[class] = time.Now()
+}
+
 // setPolicy installs a reconfigured policy. Scores, strikes and lockouts
 // carry over: clearing lockouts on reconfig would let every scanner back in.
 // Sources and lockouts move to the keys the new classes and prefixes give
@@ -704,6 +724,11 @@ func (r *reputation) sweep(now time.Time) {
 	for key, t := range r.pendingHits {
 		if now.Sub(t) >= time.Minute {
 			delete(r.pendingHits, key)
+		}
+	}
+	for class, t := range r.classHits {
+		if now.Sub(t) >= time.Minute {
+			delete(r.classHits, class)
 		}
 	}
 	untracked, unenforced, scores := r.untracked, r.unenforced, r.classScores

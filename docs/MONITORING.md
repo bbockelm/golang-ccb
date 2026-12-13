@@ -72,6 +72,7 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBOutboundSessions` | counter | Relays of `CCB_PROXY_CONNECT`s. Also counted in `CCBStreamingSessions`. |
 | `CCBOutboundActive` | gauge | Relays of `CCB_PROXY_CONNECT`s running now. |
 | `CCBCarriersConnected` | gauge | Inside brokers attached over a carrier (`CCB_CARRIER_LISTEN`). |
+| `CCBPendingBytes` | gauge | Bytes held for carrier pipes not yet authorized, against `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` ([RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization)). |
 | `CCBLimitRefusals` | counter | Connections and commands refused by a rate limit or cap ([RATE_LIMITS.md](RATE_LIMITS.md)). |
 | `CCBLockoutMode` | | `CCB_LIMIT_BAN_MODE` in force: `off`, `observe` or `enforce`. |
 | `CCBLockouts` | counter | Source lockouts started in enforce mode. |

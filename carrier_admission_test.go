@@ -233,14 +233,18 @@ func TestPipeRejectionsAndSilenceScore(t *testing.T) {
 	a.rejected(src+":1", wscarrier.RejectBadToken)
 	a.rejected(src+":1", wscarrier.RejectNoToken)
 	a.rejected(src+":1", wscarrier.RejectNotCarrier)
+	a.rejected(src+":1", wscarrier.RejectTooLarge)
 	if got := repReasons(lm, src, trackAuth); got[reasonBadToken] != 1 || got[reasonNoToken] != 1 {
 		t.Fatalf("auth reasons %v", got)
 	}
 	if lv := repLevel(lm, src, trackAuth); lv < 2.9 || lv > 3 { // drained a hair since
 		t.Fatalf("auth level %v, want 3 (bad token 2, no token 1)", lv)
 	}
-	if got := repReasons(lm, src, trackProbe); got[reasonNotCarrier] != 1 {
+	if got := repReasons(lm, src, trackProbe); got[reasonNotCarrier] != 1 || got[reasonMessageTooLarge] != 1 {
 		t.Fatalf("probe reasons %v", got)
+	}
+	if lv := repLevel(lm, src, trackProbe); lv < 5.9 || lv > 6 {
+		t.Fatalf("probe level %v, want 6 (not a carrier request 1, too large 5)", lv)
 	}
 
 	tk := mustAdmit(t, a, "198.51.100.9:1")

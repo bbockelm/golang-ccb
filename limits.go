@@ -62,7 +62,16 @@ type ClassLimits struct {
 	// MaxPending caps the connections one source may have open that have not
 	// finished their security handshake. Without it one source can fill the
 	// broker's whole pending-connection allowance and lock everyone else out.
-	MaxPending int
+	// MaxPendingClass caps them for the whole class, so many sources in one
+	// class cannot together do the same. A carrier pipe counts as pending
+	// until it is authorized.
+	MaxPending, MaxPendingClass int
+
+	// MaxPendingBytes and MaxPendingBytesClass cap the bytes the broker holds
+	// for one source's (and the whole class's) pending connections and
+	// carrier pipes not yet authorized. See pending_bytes.go for what is
+	// counted.
+	MaxPendingBytes, MaxPendingBytesClass int64
 
 	// MaxRegistrations caps the daemons one source (and the whole class) may
 	// hold registered at once.
@@ -170,6 +179,10 @@ type TotalLimits struct {
 	Connect, Register, Request, ProxyConnect Rate
 	MaxRegistrations, MaxSplices             int
 	Bandwidth                                Rate
+	// MaxPendingBytes caps the bytes held for pending connections and carrier
+	// pipes not yet authorized, broker-wide. Near it, new ones are refused
+	// (see pendingBytesRefuseAt).
+	MaxPendingBytes int64
 }
 
 // Limits is the broker's rate-limit policy. The zero value limits nothing;
@@ -216,6 +229,28 @@ type Limits struct {
 // DefaultMaxTrackedSources is Limits.MaxTrackedSources's default.
 const DefaultMaxTrackedSources = 100000
 
+// Defaults for the limits on what is pending.
+//
+// The cedar server takes at most 4096 connections pending at once
+// (server.DefaultMaxPendingConnections). The default class may hold three
+// quarters of them, which leaves room for classes an administrator
+// configures for sources it trusts.
+//
+// An inside broker's carrier pipe holds about a KiB of the broker's own
+// buffers while it registers (TestInsideBrokerPipeHoldsLittleBeforeAuthorization);
+// CEDAR's handshake messages, a few KiB to a few tens of KiB, add to that
+// once cedar's buffers are counted too (see pending_bytes.go). A source may
+// hold 32 MiB: 256 pending pipes (MaxPending) of 128 KiB each, so every inside
+// broker behind one site proxy reconnecting at once stays under it. The
+// broker-wide budget of 256 MiB is 4096 pending connections of 64 KiB; the
+// default class may hold three quarters of it.
+const (
+	DefaultMaxPendingClass            = 3072
+	DefaultMaxPendingBytes      int64 = 32 << 20
+	DefaultMaxPendingBytesClass int64 = 192 << 20
+	DefaultMaxPendingBytesTotal int64 = 256 << 20
+)
+
 // DefaultLimits returns the broker's default policy.
 //
 // The per-source rates are set well above what one well-behaved host does --
@@ -234,6 +269,9 @@ func DefaultLimits() Limits {
 			Request:                  Rate{PerSecond: 50, Burst: 500},
 			ProxyConnect:             Rate{PerSecond: 20, Burst: 200},
 			MaxPending:               256,
+			MaxPendingClass:          DefaultMaxPendingClass,
+			MaxPendingBytes:          DefaultMaxPendingBytes,
+			MaxPendingBytesClass:     DefaultMaxPendingBytesClass,
 			TargetRequest:            Rate{PerSecond: 20, Burst: 200},
 			TargetMaxPendingRequests: 100,
 			TargetMessage:            Rate{PerSecond: 50, Burst: 500},
@@ -241,6 +279,7 @@ func DefaultLimits() Limits {
 			AuthLockout:              DefaultAuthLockout,
 			VouchTime:                DefaultVouchTime,
 		},
+		Total:   TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal},
 		MaxWait: 5 * time.Second,
 		BanMode: BanEnforce,
 	}
@@ -281,7 +320,8 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
-	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
+	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxPendingBytes < 0 ||
+		l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
 		l.BanMemory < 0 || l.MaxBannedSources < 0 {
 		return fmt.Errorf("ccbserver: limits must not be negative")
 	}
@@ -299,11 +339,14 @@ func (c *ClassLimits) validate(class string) error {
 			return err
 		}
 	}
-	for _, n := range []int{c.MaxPending, c.MaxRegistrations, c.MaxRegistrationsClass,
+	for _, n := range []int{c.MaxPending, c.MaxPendingClass, c.MaxRegistrations, c.MaxRegistrationsClass,
 		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests} {
 		if n < 0 {
 			return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
 		}
+	}
+	if c.MaxPendingBytes < 0 || c.MaxPendingBytesClass < 0 {
+		return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
 	}
 	if c.SourcePrefixV4 < 0 || c.SourcePrefixV4 > 32 {
 		return fmt.Errorf("ccbserver: class %s: IPv4 source prefix %d is not 0-32", class, c.SourcePrefixV4)
@@ -378,7 +421,7 @@ func (l *Limits) Describe() []string {
 		rateText("connect", t.Connect, false), rateText("register", t.Register, false),
 		rateText("request", t.Request, false), rateText("proxy_connect", t.ProxyConnect, false),
 		capText("registrations", t.MaxRegistrations), capText("splices", t.MaxSplices),
-		rateText("bandwidth", t.Bandwidth, true)))
+		rateText("bandwidth", t.Bandwidth, true), byteCapText("pending_bytes", t.MaxPendingBytes)))
 	mode := l.BanMode
 	if mode == "" {
 		mode = BanOff
@@ -409,7 +452,8 @@ func (c *ClassLimits) describe() string {
 		rateText("register", c.Register, false), rateText("register/class", c.RegisterClass, false),
 		rateText("request", c.Request, false), rateText("request/class", c.RequestClass, false),
 		rateText("proxy_connect", c.ProxyConnect, false), rateText("proxy_connect/class", c.ProxyConnectClass, false),
-		capText("pending", c.MaxPending),
+		capText("pending", c.MaxPending), capText("pending/class", c.MaxPendingClass),
+		byteCapText("pending_bytes", c.MaxPendingBytes), byteCapText("pending_bytes/class", c.MaxPendingBytesClass),
 		capText("registrations", c.MaxRegistrations), capText("registrations/class", c.MaxRegistrationsClass),
 		capText("splices", c.MaxSplices), capText("splices/class", c.MaxSplicesClass),
 		rateText("bandwidth", c.Bandwidth, true), rateText("bandwidth/class", c.BandwidthClass, true),
@@ -457,6 +501,13 @@ func capText(name string, n int) string {
 		return ""
 	}
 	return fmt.Sprintf("%s<=%d", name, n)
+}
+
+func byteCapText(name string, n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s<=%s", name, byteText(float64(n)))
 }
 
 func byteText(b float64) string {

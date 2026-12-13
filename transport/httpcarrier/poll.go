@@ -672,7 +672,7 @@ func (c *client) poll() (time.Time, error) {
 func (c *client) apply(f frame.Frame) error {
 	switch f.Type {
 	case frame.DATA:
-		c.onData(f.DataOff, f.Payload)
+		return c.onData(f.DataOff, f.Payload)
 	case frame.ACK:
 		a, err := decodeAck(f.Payload)
 		if err != nil {

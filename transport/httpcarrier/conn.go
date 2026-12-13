@@ -57,6 +57,25 @@ type pipe struct {
 	onAuthorize func()
 	// ticket is the broker-side session's admission; nil on the client's side.
 	ticket *wscarrier.PipeTicket
+	// budget, on the broker's side of a session whose peer is not yet
+	// authorized, counts the bytes in sbuf and rbuf (see wscarrier.Budget);
+	// nil otherwise. It is called with mu held.
+	budget wscarrier.Budget
+}
+
+// hold reserves n bytes from the budget. The caller holds p.mu.
+func (p *pipe) hold(n int) error {
+	if p.budget == nil || n <= 0 {
+		return nil
+	}
+	return p.budget.Reserve(n)
+}
+
+// unhold releases n bytes to the budget. The caller holds p.mu.
+func (p *pipe) unhold(n int) {
+	if p.budget != nil && n > 0 {
+		p.budget.Release(n)
+	}
 }
 
 // Ticket is the session's admission; see wscarrier.Ticketed.
@@ -130,6 +149,7 @@ func (p *pipe) Read(b []byte) (int, error) {
 		}
 		if len(p.rbuf) > 0 {
 			n := copy(b, p.rbuf)
+			p.unhold(n)
 			p.rbuf = p.rbuf[n:]
 			if len(p.rbuf) == 0 {
 				p.rbuf = nil
@@ -170,6 +190,10 @@ func (p *pipe) Write(b []byte) (int, error) {
 		}
 		if room := int(p.window) - len(p.sbuf); room > 0 {
 			n := min(room, len(b))
+			if err := p.hold(n); err != nil {
+				p.mu.Unlock()
+				return total, err
+			}
 			p.sbuf = append(p.sbuf, b[:n]...)
 			b = b[n:]
 			total += n
@@ -195,6 +219,7 @@ func (p *pipe) Close() error {
 		p.mu.Lock()
 		p.closed = true
 		p.closing = true
+		p.unhold(len(p.rbuf))
 		p.rbuf = nil
 		p.notifyLocked()
 		p.mu.Unlock()
@@ -276,6 +301,7 @@ func (p *pipe) onAck(a ackParams) error {
 	}
 	changed := false
 	if a.recvd > p.sbase {
+		p.unhold(int(a.recvd - p.sbase))
 		p.sbuf = p.sbuf[a.recvd-p.sbase:]
 		if len(p.sbuf) == 0 {
 			p.sbuf = nil
@@ -296,15 +322,16 @@ func (p *pipe) onAck(a ackParams) error {
 // onData stores data that starts at offset off. Bytes already received are
 // dropped, as are bytes past the local limit; data that starts past what has
 // been received leaves a gap, and is dropped whole for the peer to send again.
-func (p *pipe) onData(off uint64, b []byte) {
+// It fails, storing nothing, when the budget refuses the bytes.
+func (p *pipe) onData(off uint64, b []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.err != nil || off > p.rrecvd {
-		return
+		return nil
 	}
 	skip := p.rrecvd - off
 	if skip >= uint64(len(b)) {
-		return
+		return nil
 	}
 	b = b[skip:]
 	room := p.limitLocked() - p.rrecvd
@@ -312,13 +339,17 @@ func (p *pipe) onData(off uint64, b []byte) {
 		b = b[:room]
 	}
 	if len(b) == 0 {
-		return
+		return nil
 	}
 	if !p.closed {
+		if err := p.hold(len(b)); err != nil {
+			return err
+		}
 		p.rbuf = append(p.rbuf, b...)
 	}
 	p.rrecvd += uint64(len(b))
 	p.notifyLocked()
+	return nil
 }
 
 // onFin records the peer's FIN: Read reports EOF once every byte before off

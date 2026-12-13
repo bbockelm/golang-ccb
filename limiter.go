@@ -216,6 +216,7 @@ type limiter struct {
 	buckets map[bucketKey]*bucket
 	tracked map[limitKind]int // source-scope buckets per kind
 	counts  map[countKey]int
+	bytes   map[countKey]int64 // kindPendingBytes: see pending_bytes.go
 
 	// trusted holds connections the broker opened itself and then serves as
 	// commands (reverse connects through its own upstream registration). They
@@ -239,6 +240,7 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		buckets: map[bucketKey]*bucket{},
 		tracked: map[limitKind]int{},
 		counts:  map[countKey]int{},
+		bytes:   map[countKey]int64{},
 	}
 	lm.refusals.log = log
 	lm.rep = newReputation(p, log, &lm.refusals)
@@ -504,6 +506,7 @@ func capFor(lim *ClassLimits, kind limitKind, scope limitScope) int {
 		if scope == scopeSource {
 			return lim.MaxPending
 		}
+		return lim.MaxPendingClass
 	case kindRegistrations:
 		if scope == scopeSource {
 			return lim.MaxRegistrations
@@ -559,9 +562,7 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)},
 				capFor(&c.lim, kind, scopeSource))
 		}
-		if kind != kindPending {
-			add(countKey{kind: kind, scope: scopeClass, class: c.name}, capFor(&c.lim, kind, scopeClass))
-		}
+		add(countKey{kind: kind, scope: scopeClass, class: c.name}, capFor(&c.lim, kind, scopeClass))
 	}
 	if anyCounted && kind != kindPending {
 		add(countKey{kind: kind, scope: scopeTotal}, totalCap(&p.limits.Total, kind))
@@ -628,9 +629,10 @@ func (l *limiter) admitConn(conn net.Conn) (func(), error) {
 }
 
 // admitEndpoint admits one connection, or carrier pipe, from ep: it refuses a
-// locked-out source, takes a place among the source's pending connections,
-// and draws a connect token. The returned release gives back the pending
-// place.
+// locked-out source, refuses while the source, its class or the broker holds
+// too many bytes for what is pending, takes a place among the source's and
+// the class's pending connections, and draws a connect token. The returned
+// release gives back the pending place.
 func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 	if ep.exempt {
 		return func() {}, nil
@@ -638,11 +640,20 @@ func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
 	}
+	if le := l.pendingBytesRefusal(ep); le != nil {
+		l.refusals.note(le)
+		return nil, le
+	}
 	release, err := l.acquire(kindPending, ep)
 	if err != nil {
 		var le *LimitError
-		if errors.As(err, &le) && le.Scope == scopeSource.String() {
-			l.rep.pendingCapHit(ep)
+		if errors.As(err, &le) {
+			switch le.Scope {
+			case scopeSource.String():
+				l.rep.pendingCapHit(ep)
+			case scopeClass.String():
+				l.rep.classPendingCapHit(le.Class)
+			}
 		}
 		return nil, err
 	}
