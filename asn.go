@@ -84,12 +84,15 @@ func (i ASNTableInfo) OldestData() time.Time {
 	return t
 }
 
-// Info describes the table.
+// Info describes the table. The slices in it are copies.
 func (t *ASNTable) Info() ASNTableInfo {
 	if t == nil {
 		return ASNTableInfo{}
 	}
-	return t.info
+	i := t.info
+	i.Files = slices.Clone(i.Files)
+	i.SkippedExamples = slices.Clone(i.SkippedExamples)
+	return i
 }
 
 // Origins returns the AS numbers that originate the most specific prefix
@@ -198,8 +201,8 @@ func v6keyOf(a netip.Addr) v6key {
 // origin set.
 type span[K rangeKey[K]] struct {
 	start, end K
-	bits       int
 	set        uint32
+	bits       uint8
 }
 
 type rangeTable[K rangeKey[K]] struct {
@@ -242,7 +245,8 @@ func (t *rangeTable[K]) lookup(k K) uint32 {
 // with no two alike, into a range table.
 func buildRanges[K rangeKey[K]](spans []span[K]) rangeTable[K] {
 	var t rangeTable[K]
-	t.starts = make([]K, 0, len(spans)+len(spans)/2)
+	// Each prefix starts at most one range and ends at most one.
+	t.starts = make([]K, 0, 2*len(spans))
 	t.vals = make([]uint32, 0, cap(t.starts))
 	emit := func(pos K, v uint32) {
 		n := len(t.starts)
@@ -312,7 +316,7 @@ func sortSpans[K rangeKey[K]](spans []span[K], sets *setInterner) []span[K] {
 		case b.start.less(a.start):
 			return 1
 		}
-		return a.bits - b.bits
+		return int(a.bits) - int(b.bits)
 	})
 	out := spans[:0]
 	for _, s := range spans {
@@ -366,8 +370,8 @@ const maxSkippedExamples = 5
 // asnBuilder accumulates prefixes from one or more files.
 type asnBuilder struct {
 	sets    *setInterner
-	v4      []span[v4key]
-	v6      []span[v6key]
+	v4      chunked[span[v4key]]
+	v6      chunked[span[v6key]]
 	origins []uint32 // scratch
 	skipped int
 	samples []string
@@ -414,19 +418,43 @@ func (b *asnBuilder) read(name string, r io.Reader) (int, error) {
 	return added, nil
 }
 
-// addLine parses one "<address> <length> <origin>" line.
+// addLine parses one "<address> <length> <origin>" line. It allocates
+// nothing for an IPv4 line with an origin set already seen.
 func (b *asnBuilder) addLine(line []byte) error {
-	f := bytes.Fields(line)
-	if len(f) != 3 {
-		return fmt.Errorf("want 3 fields (address, prefix length, origin), found %d", len(f))
+	var f [3][]byte
+	n := 0
+	for rest := line; len(rest) > 0; {
+		i := bytes.IndexAny(rest, " \t")
+		if i != 0 {
+			if n == len(f) {
+				return fmt.Errorf("want 3 fields (address, prefix length, origin), found more")
+			}
+			if i < 0 {
+				f[n], rest = rest, nil
+			} else {
+				f[n], rest = rest[:i], rest[i+1:]
+			}
+			n++
+			continue
+		}
+		rest = rest[1:]
 	}
-	addr, err := netip.ParseAddr(string(f[0]))
-	if err != nil || addr.Zone() != "" {
+	if n != len(f) {
+		return fmt.Errorf("want 3 fields (address, prefix length, origin), found %d", n)
+	}
+	addr, ok := parseAddrBytes(f[0])
+	if !ok {
 		return fmt.Errorf("%q is not an IP address", f[0])
 	}
-	bits, err := strconv.Atoi(string(f[1]))
-	if err != nil || bits < 0 || bits > addr.BitLen() {
+	bits64, ok := parseDecimal(f[1])
+	bits := int(bits64)
+	if !ok || bits > addr.BitLen() {
 		return fmt.Errorf("%q is not a prefix length for %s", f[1], addr)
+	}
+	// An IPv4-mapped IPv6 prefix is the IPv4 prefix it maps: an address is
+	// looked up as IPv4 whichever way it is written.
+	if addr.Is4In6() && bits >= 96 {
+		addr, bits = addr.Unmap(), bits-96
 	}
 	b.origins = b.origins[:0]
 	rest := f[2]
@@ -436,8 +464,8 @@ func (b *asnBuilder) addLine(line []byte) error {
 		if i >= 0 {
 			part = rest[:i]
 		}
-		n, err := strconv.ParseUint(string(part), 10, 32)
-		if err != nil {
+		n, ok := parseDecimal(part)
+		if !ok || n > math.MaxUint32 {
 			return fmt.Errorf("origin %q is not a list of AS numbers", f[2])
 		}
 		b.origins = append(b.origins, uint32(n))
@@ -447,17 +475,94 @@ func (b *asnBuilder) addLine(line []byte) error {
 		rest = rest[i+1:]
 	}
 	set := b.sets.intern(b.origins)
-	p := netip.PrefixFrom(addr, bits).Masked()
 	if addr.Is4() {
-		start := v4keyOf(p.Addr())
+		start := v4keyOf(addr) &^ v4key(hostMask32(bits))
 		end := start | v4key(hostMask32(bits))
-		b.v4 = append(b.v4, span[v4key]{start: start, end: end, bits: bits, set: set})
+		b.v4.add(span[v4key]{start: start, end: end, bits: uint8(bits), set: set})
 		return nil
 	}
-	start := v6keyOf(p.Addr())
+	k := v6keyOf(addr)
 	mhi, mlo := hostMask128(bits)
-	b.v6 = append(b.v6, span[v6key]{start: start, end: v6key{start.hi | mhi, start.lo | mlo}, bits: bits, set: set})
+	start := v6key{k.hi &^ mhi, k.lo &^ mlo}
+	b.v6.add(span[v6key]{start: start, end: v6key{start.hi | mhi, start.lo | mlo}, bits: uint8(bits), set: set})
 	return nil
+}
+
+// parseDecimal reads an unsigned decimal number of up to ten digits: no
+// sign, no spaces, nothing else.
+func parseDecimal(b []byte) (uint64, bool) {
+	if len(b) == 0 || len(b) > 10 {
+		return 0, false
+	}
+	var n uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	return n, true
+}
+
+// parseAddrBytes reads an IP address without a zone. Dotted-quad IPv4, the
+// bulk of the files, is parsed in place; anything else goes to
+// netip.ParseAddr.
+func parseAddrBytes(b []byte) (netip.Addr, bool) {
+	if bytes.IndexByte(b, ':') < 0 {
+		var a [4]byte
+		part := 0
+		for i := 0; i < 4; i++ {
+			j := bytes.IndexByte(b[part:], '.')
+			if (j < 0) != (i == 3) {
+				return netip.Addr{}, false
+			}
+			field := b[part:]
+			if j >= 0 {
+				field = b[part : part+j]
+			}
+			n, ok := parseDecimal(field)
+			if !ok || n > 255 || len(field) > 3 || (len(field) > 1 && field[0] == '0') {
+				return netip.Addr{}, false
+			}
+			a[i] = byte(n)
+			part += j + 1
+		}
+		return netip.AddrFrom4(a), true
+	}
+	if bytes.IndexByte(b, '%') >= 0 {
+		return netip.Addr{}, false
+	}
+	a, err := netip.ParseAddr(string(b))
+	return a, err == nil
+}
+
+// chunked collects values in fixed-size chunks, so that a million of them
+// are copied once, into a slice of the right size, rather than every time
+// a growing slice outgrows its array.
+type chunked[T any] struct {
+	chunks [][]T
+	n      int
+}
+
+const chunkSize = 1 << 16
+
+func (c *chunked[T]) add(v T) {
+	if k := len(c.chunks); k == 0 || len(c.chunks[k-1]) == chunkSize {
+		c.chunks = append(c.chunks, make([]T, 0, chunkSize))
+	}
+	k := len(c.chunks) - 1
+	c.chunks[k] = append(c.chunks[k], v)
+	c.n++
+}
+
+// all returns every value added, in order, and empties c.
+func (c *chunked[T]) all() []T {
+	out := make([]T, 0, c.n)
+	for _, ch := range c.chunks {
+		out = append(out, ch...)
+	}
+	c.chunks, c.n = nil, 0
+	return out
 }
 
 func hostMask32(bits int) uint32 {
@@ -481,8 +586,8 @@ func hostMask128(bits int) (hi, lo uint64) {
 
 // build makes the table.
 func (b *asnBuilder) build() *ASNTable {
-	v4 := sortSpans(b.v4, b.sets)
-	v6 := sortSpans(b.v6, b.sets)
+	v4 := sortSpans(b.v4.all(), b.sets)
+	v6 := sortSpans(b.v6.all(), b.sets)
 	t := &ASNTable{
 		v4:     buildRanges(v4),
 		v6:     buildRanges(v6),
@@ -622,6 +727,14 @@ func (l *ASNLoader) Load(paths []string) (*ASNTable, error) {
 
 func sameStats(a, b []fileStat) bool {
 	return slices.EqualFunc(a, b, func(x, y fileStat) bool { return x.size == y.size && x.mtime.Equal(y.mtime) })
+}
+
+// Reset forgets the last table loaded, so the next Load reads its files
+// afresh and has nothing to fall back on if it fails.
+func (l *ASNLoader) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.table, l.paths, l.stats, l.sum = nil, nil, nil, [sha256.Size]byte{}
 }
 
 // Table returns the last table loaded, or nil.

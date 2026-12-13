@@ -195,9 +195,12 @@ the field counts as an origin of the prefix.
 
 An address takes the origins of the most specific prefix containing it. A
 file may be gzip-compressed, as CAIDA's are; htc-ccb recognises that from the
-file's first bytes, whatever its name. A line that does not parse is skipped,
-counted, and logged with up to five examples. A file that cannot be read in
-full, or that has no line that parses, fails the load.
+file's first bytes, whatever its name. The prefix length and AS numbers are
+plain decimal, with no sign. An IPv4-mapped prefix such as
+`::ffff:192.0.2.0/120` is read as the IPv4 prefix it maps. A line that does
+not parse is skipped, counted, and logged with up to five examples. A file
+that cannot be read in full, that has a line longer than 1 MiB, or that has
+no line that parses, fails the load.
 
 A full IPv4 and IPv6 table takes about 20 MB of memory and under a second to
 load. A lookup takes well under a microsecond.
@@ -214,16 +217,25 @@ into place, so the broker never reads a half-written file:
 set -e
 base=https://publicdata.caida.org/datasets/routing
 dir=/var/lib/condor/pfx2as
+trap 'rm -f "$dir"/*.tmp' EXIT
 for set in routeviews-prefix2as:v4 routeviews6-prefix2as:v6; do
     name=${set%%:*}
     out=$dir/${set##*:}.pfx2as.gz
-    path=$(curl -fsS "$base/$name/pfx2as-creation.log" | awk '!/^#/ { p = $3 } END { print p }')
-    curl -fsS -o "$out.tmp" "$base/$name/$path"
+    path=$(curl -fsS "$base/$name/pfx2as-creation.log" |
+        awk '!/^#/ && NF >= 3 { p = $3 } END { print p }')
+    [ -n "$path" ] || exit 1
+    curl -fsSR -o "$out.tmp" "$base/$name/$path"
     gzip -t "$out.tmp"
     mv "$out.tmp" "$out"
 done
 condor_reconfig
 ```
+
+`curl -R` gives each file CAIDA's modification time, so
+`CCBASNTableDataTime` says how old the data is, and a file downloaded again
+unchanged is not reread. `condor_reconfig` needs `ADMINISTRATOR`
+authorization, and reconfigures the `condor_master` and every daemon it runs
+on the host.
 
 ### Configuration
 
@@ -256,8 +268,9 @@ AS numbers may be written `AS64496` or `64496`. Lookups follow these rules:
 
 - A CIDR network wins over an ASN. A source in any class's
   `CCB_LIMIT_<CLASS>_NETWORKS` is in that class, by longest prefix as
-  usual, whatever its ASN. A catch-all class such as `0.0.0.0/0` therefore
-  leaves nothing to match by ASN.
+  usual, whatever its ASN. A catch-all class leaves nothing to match by ASN
+  in its family: `0.0.0.0/0` covers every IPv4 source, `::/0` every IPv6
+  one.
 - A source is in an ASN class if any origin of its prefix is listed in it.
   If its origins are listed in more than one class, it is in the one that
   comes first in `CCB_LIMIT_CLASSES`.
@@ -271,15 +284,27 @@ records then name each source's ASNs.
 
 ### Loading and reloading
 
-htc-ccb loads the files at startup and does not start if it cannot. On
-reconfig it rereads them if a file's size or modification time has changed,
-and rebuilds the table only if their contents have. If the new files cannot
-be loaded, the broker keeps the table it has, applies the rest of the
-reconfigured limits, logs `prefix-to-AS data not reloaded`, and counts the
-failure in `CCBASNTableLoadFailures`. A source whose class changes with the
-new table is treated as a reconfig that changes networks treats it: its
-scores and lockouts move to its new class, and a lockout lifts if the new
-class has that track off.
+htc-ccb loads the files at startup. On reconfig it rereads them if a file's
+size or modification time has changed, and rebuilds the table only if their
+contents have. Removing `CCB_LIMIT_ASN_FILES` drops the table.
+
+If the files cannot be loaded:
+
+- With a table in force, the broker keeps it, applies the rest of the
+  reconfigured limits, and logs `prefix-to-AS data not reloaded; keeping the
+  table in force` with the files that table came from.
+- With no table in force and a class that lists ASNs, the broker does not
+  start, or the reconfig is refused and the previous policy stays.
+- With no table in force and no class that lists ASNs, the broker logs
+  `prefix-to-AS data not loaded`, and starts or applies the reconfig without
+  a table.
+
+Each failure is counted in `CCBASNTableLoadFailures`, unless the reconfig
+was refused for another reason.
+
+A source whose class changes with a new table is treated as a reconfig that
+changes networks treats it: its scores and lockouts move to its new class,
+and a lockout lifts if the new class has that track off.
 
 The collector ad describes the table in use ([MONITORING.md](MONITORING.md)).
 `CCBASNTableDataTime` is the modification time of the oldest file; alert when
@@ -437,7 +462,7 @@ and not enforced.
 
 | Message | Level | When |
 |---|---|---|
-| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. With `CCB_LIMIT_ASN_FILES` set, `asn` gives the source's origin ASNs, e.g. `AS64496,AS64497`, here and in the lockout lines below. |
+| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. With `CCB_LIMIT_ASN_FILES` set, `asn` gives the source's origin ASNs when the lockout started, e.g. `AS64496,AS64497`, here and in the lockout lines below. |
 | `source would be locked out (observe mode)` | Warn | The same, in observe mode. |
 | `source lockout ended` | Info | A lockout ends, with how many connections it refused. |
 | `source lockout lifted by reconfig` | Info | A reconfig lifted it. |
@@ -463,7 +488,9 @@ chain.
 | `app.ccb.lockout.vouched` | A vouched source reached its threshold. At most hourly per source. | `Details`: `Class`, `Registrations` (held now), `LastVouch`, `Reasons`. |
 
 With `CCB_LIMIT_ASN_FILES` set, each of these records also has
-`Details.ASNs`, the origin AS numbers of `Peer`, when the table lists it.
+`Details.ASNs`, the origin AS numbers of `Peer` when the lockout started (for
+`vouched`, when the record was made), if the table listed it. A reload of the
+table does not change them.
 
 A site that wants the kernel to drop locked-out sources can point fail2ban
 at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using

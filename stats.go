@@ -540,24 +540,28 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	classad.InsertAttrList(ad, "CCBUpstreams", list)
 }
 
-// publishASNTable describes the prefix-to-AS table in use, if there is one.
+// publishASNTable describes the prefix-to-AS table in use, and counts the
+// loads that failed, when CCB_LIMIT_ASN_FILES is set or a table is in use.
 func (s *Server) publishASNTable(ad *classad.ClassAd) {
 	p := s.limits.policy()
-	if p == nil || p.limits.ASNTable == nil {
+	if p == nil || (p.limits.ASNTable == nil && len(p.limits.ASNFiles) == 0) {
 		return
 	}
+	ad.InsertAttr("CCBASNTableLoadFailures", s.asnFailures.Load())
 	t := p.limits.ASNTable
+	if t == nil {
+		return
+	}
 	i := t.Info()
 	ad.InsertAttr("CCBASNTablePrefixesV4", int64(i.PrefixesV4))
 	ad.InsertAttr("CCBASNTablePrefixesV6", int64(i.PrefixesV6))
 	ad.InsertAttr("CCBASNTableSkippedLines", int64(i.Skipped))
 	if !i.LoadedAt.IsZero() {
-		ad.InsertAttr("CCBASNTableLoaded", i.LoadedAt.Unix())
+		ad.InsertAttr("CCBASNTableLoadTime", i.LoadedAt.Unix())
 	}
 	if d := i.OldestData(); !d.IsZero() {
 		ad.InsertAttr("CCBASNTableDataTime", d.Unix())
 	}
-	ad.InsertAttr("CCBASNTableLoadFailures", s.asnFailures.Load())
 }
 
 // PublishableAddress renders a broker address for publication, keeping only

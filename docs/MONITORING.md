@@ -87,15 +87,16 @@ reconfig that changes the mode moves the lockouts in force between
 
 With `CCB_LIMIT_ASN_FILES` set
 ([RATE_LIMITS.md](RATE_LIMITS.md#classes-by-asn)), the ad describes the
-prefix-to-AS table in use:
+prefix-to-AS table in use. Only `CCBASNTableLoadFailures` is published
+while there is no table.
 
 | Attribute | Meaning |
 |---|---|
 | `CCBASNTablePrefixesV4`, `CCBASNTablePrefixesV6` | Distinct prefixes in the table. |
 | `CCBASNTableSkippedLines` | Lines of the files that did not parse and were left out. |
 | `CCBASNTableDataTime` | Unix time the oldest of the files was last modified. |
-| `CCBASNTableLoaded` | Unix time the table was loaded. |
-| `CCBASNTableLoadFailures` | Reconfigs whose files could not be loaded, so the table already loaded was kept. |
+| `CCBASNTableLoadTime` | Unix time the table was loaded. |
+| `CCBASNTableLoadFailures` | Loads of the files that failed since the broker started, at startup or reconfig: each kept the table in force, or ran without one. A reconfig refused for another reason is not counted. |
 
 ### Inside broker
 

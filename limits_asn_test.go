@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -267,7 +268,7 @@ func TestASNTableStatsAndSkippedLines(t *testing.T) {
 			t.Errorf("%s = %d, want %d", name, got, want)
 		}
 	}
-	if adInt(t, ad, "CCBASNTableLoaded") <= 0 {
+	if adInt(t, ad, "CCBASNTableLoadTime") <= 0 {
 		t.Error("no load time")
 	}
 	if w := lc.linesWith("prefix-to-AS lines skipped"); len(w) != 1 || !strings.Contains(w[0], file+":2:") {
@@ -369,16 +370,19 @@ func TestASNReloadMovesLockouts(t *testing.T) {
 		if !admitted(lm, "198.51.100.1") {
 			t.Error("a lockout in a class with the track now off was kept")
 		}
+		// The records name the ASNs from the table each lockout started
+		// under, not the one in force when it ended.
 		lifted := j.of(recordLockoutLifted)
 		if len(lifted) != 1 || lifted[0].Peer != "198.51.100.1" || lifted[0].Details["Cause"] != "track_off" ||
-			lifted[0].Details["Class"] != defaultClassName {
+			lifted[0].Details["Class"] != defaultClassName ||
+			!reflect.DeepEqual(lifted[0].Details["ASNs"], []any{int64(64999)}) {
 			t.Errorf("lifted records %+v", lifted)
 		}
 		time.Sleep(time.Hour)
 		lm.rep.sweep(time.Now())
 		ends := j.of(recordLockoutEnd)
 		if len(ends) != 1 || ends[0].Details["Class"] != "POOL" ||
-			!reflect.DeepEqual(ends[0].Details["ASNs"], []any{int64(64500)}) {
+			!reflect.DeepEqual(ends[0].Details["ASNs"], []any{int64(64999)}) {
 			t.Errorf("end records %+v", ends)
 		}
 		// From now on TRUSTED's settings apply to it.
@@ -453,5 +457,211 @@ func TestASNFilesKnobIsDocumented(t *testing.T) {
 		if !strings.Contains(string(body), k) {
 			t.Errorf("RATE_LIMITS.md does not mention %s", k)
 		}
+	}
+}
+
+// TestASNFallbackIgnoresRemovedFiles: a reconfig that drops the ASN files
+// drops the table with them. A later reconfig whose files cannot be loaded
+// has no table in force to keep, so it fails, rather than bringing back the
+// table of files no longer configured.
+func TestASNFallbackIgnoresRemovedFiles(t *testing.T) {
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "old.pfx2as")
+	writeDataFile(t, oldFile, []byte("198.51.100.0\t24\t64500\n"), time.Unix(1_700_000_000, 0))
+	l := DefaultLimits()
+	l.ASNFiles = []string{oldFile}
+	l.Classes = []NetworkClass{{Name: "POOL", ASNs: []uint32{64500}}}
+	srv, _, err := asnServer(t, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := srv.SetLimits(DefaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	if srv.Limits().ASNTable != nil || srv.asn.Table() != nil {
+		t.Fatal("the table outlived the files")
+	}
+
+	next := DefaultLimits()
+	next.ASNFiles = []string{filepath.Join(dir, "new.pfx2as")}
+	next.Classes = []NetworkClass{{Name: "POOL", ASNs: []uint32{64500}}}
+	next.Default.Connect = Rate{PerSecond: 7}
+	err = srv.SetLimits(next)
+	if err == nil {
+		t.Fatalf("installed the table from %v, no longer configured", srv.Limits().ASNTable.Info().Files)
+	}
+	if !strings.Contains(err.Error(), "new.pfx2as") {
+		t.Errorf("the error does not say which file failed: %v", err)
+	}
+	if got := srv.Limits(); got.ASNTable != nil || len(got.Classes) != 0 || got.Default.Connect.PerSecond == 7 {
+		t.Error("a refused reconfig changed the policy in force")
+	}
+}
+
+// TestASNFilesWithoutClassNeverBlock: with no class listing ASNs, files
+// that cannot be loaded are logged and counted, and the broker starts, or
+// the reconfig applies, without a table.
+func TestASNFilesWithoutClassNeverBlock(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.pfx2as")
+	l := DefaultLimits()
+	l.ASNFiles = []string{missing}
+	srv, lc, err := asnServer(t, l)
+	if err != nil {
+		t.Fatalf("a broker with no ASN class did not start without its file: %v", err)
+	}
+	if srv.Limits().ASNTable != nil || len(lc.linesWith("prefix-to-AS data not loaded; running without it")) != 1 {
+		t.Errorf("startup: table %v, log %q", srv.Limits().ASNTable, lc.lines)
+	}
+	ad := statsAd(srv)
+	if adInt(t, ad, "CCBASNTableLoadFailures") != 1 {
+		t.Errorf("the failure was not counted: %s", ad)
+	}
+	if _, ok := ad.Lookup("CCBASNTablePrefixesV4"); ok {
+		t.Error("table attributes published with no table")
+	}
+
+	plain, _, err := asnServer(t, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Default.Connect = Rate{PerSecond: 7}
+	if err := plain.SetLimits(l); err != nil {
+		t.Fatalf("a reconfig adding a missing file no class uses was refused: %v", err)
+	}
+	if plain.Limits().Default.Connect.PerSecond != 7 {
+		t.Error("the rest of the reconfig was not applied")
+	}
+
+	// An ASN class still needs its table.
+	l.Classes = []NetworkClass{{Name: "POOL", ASNs: []uint32{64500}}}
+	if _, _, err := asnServer(t, l); err == nil {
+		t.Error("a broker with an ASN class started without its table")
+	}
+}
+
+// TestASNReportFollowsThePolicy: a load is logged and a failure counted only
+// when the policy that uses it is installed.
+func TestASNReportFollowsThePolicy(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "f")
+	writeDataFile(t, file, []byte("198.51.100.0\t24\t64500\n"), time.Unix(1, 0))
+	l := DefaultLimits()
+	l.ASNFiles = []string{file}
+	srv, lc, err := asnServer(t, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := l
+	bad.Default.Connect = Rate{PerSecond: -1}
+
+	writeDataFile(t, file, []byte("198.51.100.0\t24\t64501\n"), time.Unix(2, 0))
+	if err := srv.SetLimits(bad); err == nil {
+		t.Fatal("an invalid policy was accepted")
+	}
+	if n := len(lc.linesWith("prefix-to-AS data loaded")); n != 1 {
+		t.Errorf("%d load lines after a refused reconfig, want only the startup one", n)
+	}
+	// The next good reconfig installs the new table, and says so.
+	if err := srv.SetLimits(l); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(srv.Limits().ASNTable.Origins(netip.MustParseAddr("198.51.100.1")), []uint32{64501}) ||
+		len(lc.linesWith("prefix-to-AS data loaded")) != 2 {
+		t.Error("the table loaded for a refused reconfig was not installed and logged by the next one")
+	}
+
+	writeDataFile(t, file, nil, time.Unix(3, 0))
+	if err := srv.SetLimits(bad); err == nil {
+		t.Fatal("an invalid policy was accepted")
+	}
+	if got := adInt(t, statsAd(srv), "CCBASNTableLoadFailures"); got != 0 {
+		t.Errorf("a failed load in a refused reconfig was counted (%d)", got)
+	}
+	if len(lc.linesWith("prefix-to-AS data not reloaded")) != 0 {
+		t.Error("a failed load in a refused reconfig was logged as keeping the table")
+	}
+}
+
+// TestDocumentedASNExample: the example configuration in RATE_LIMITS.md
+// loads, and leaves POOL without the class-wide limits it sets for DEFAULT.
+func TestDocumentedASNExample(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("docs", "RATE_LIMITS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(body)
+	sec := doc[strings.Index(doc, "## Classes by ASN"):]
+	sec = sec[strings.Index(sec, "### Configuration"):]
+	block := sec[strings.Index(sec, "```\n")+4:]
+	block = block[:strings.Index(block, "```")]
+	file := filepath.Join(t.TempDir(), "v4")
+	writeDataFile(t, file, []byte("192.0.2.0\t24\t64496\n"), time.Unix(1_700_000_000, 0))
+	cfg := map[string]string{}
+	for _, line := range strings.Split(block, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		cfg[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	if cfg[knobASNFiles] == "" {
+		t.Fatalf("no %s in the example:\n%s", knobASNFiles, block)
+	}
+	cfg[knobASNFiles] = file
+	l, err := LimitsFromConfig(mapConfig(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _, err := asnServer(t, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := srv.limits.policy()
+	pool := p.classify(netip.MustParseAddr("192.0.2.1"))
+	if pool.name != "POOL" || p.classify(netip.MustParseAddr("198.51.100.1")).name != defaultClassName {
+		t.Fatal("the example does not classify by ASN")
+	}
+	def := p.def.lim
+	if !def.ConnectClass.Limited() || !def.RegisterClass.Limited() || def.MaxRegistrationsClass == 0 || def.MaxSplicesClass == 0 {
+		t.Errorf("the example sets no class-wide limits for DEFAULT: %+v", def)
+	}
+	if pool.lim.ConnectClass.Limited() || pool.lim.RegisterClass.Limited() || pool.lim.MaxRegistrationsClass != 0 ||
+		pool.lim.MaxSplicesClass != 0 {
+		t.Errorf("the example leaves POOL with DEFAULT's class-wide limits: %+v", pool.lim)
+	}
+}
+
+// TestASNFailedLoadKeepsTheTableInForce: a failed load keeps the table of
+// the policy in force, not a newer one loaded for a reconfig that was then
+// refused.
+func TestASNFailedLoadKeepsTheTableInForce(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	writeDataFile(t, file, []byte("198.51.100.0\t24\t64500\n"), time.Unix(1, 0))
+	l := DefaultLimits()
+	l.ASNFiles = []string{file}
+	l.Classes = []NetworkClass{{Name: "POOL", ASNs: []uint32{64500}}}
+	srv, lc, err := asnServer(t, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inForce := srv.Limits().ASNTable
+
+	writeDataFile(t, file, []byte("198.51.100.0\t24\t64501\n"), time.Unix(2, 0))
+	bad := l
+	bad.Default.Connect = Rate{PerSecond: -1}
+	if err := srv.SetLimits(bad); err == nil {
+		t.Fatal("an invalid policy was accepted")
+	}
+	writeDataFile(t, file, []byte("garbage\n"), time.Unix(3, 0))
+	if err := srv.SetLimits(l); err != nil {
+		t.Fatal(err)
+	}
+	if srv.Limits().ASNTable != inForce {
+		t.Error("a failed load installed a table that was never in force")
+	}
+	if w := lc.linesWith("prefix-to-AS data not reloaded"); len(w) != 1 || !strings.Contains(w[0], "kept_files="+file) {
+		t.Errorf("the kept table's files were not logged: %q", w)
 	}
 }

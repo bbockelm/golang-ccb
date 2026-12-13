@@ -546,10 +546,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	// A first load has no table to fall back on, so any failure fails New
-	// and leaves nothing to count.
 	asn := &ASNLoader{}
-	if err := loadASN(&cfg.Limits, asn, new(atomic.Int64), cfg.Logger); err != nil {
+	asnLoad, err := prepareASN(&cfg.Limits, asn, nil)
+	if err != nil {
 		return nil, err
 	}
 	lim, err := newLimiter(cfg.Limits, cfg.Logger)
@@ -575,6 +574,7 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	s.reportASN(asnLoad)
 	s.SetAuditEvents(cfg.AuditEvents)
 	for _, a := range cfg.nextHops() {
 		if err := checkBrokerAddr(a); err != nil {
@@ -1212,12 +1212,14 @@ func (s *Server) AuditHook(next cedaraudit.Hook) cedaraudit.Hook {
 //
 // With Limits.ASNFiles set and Limits.ASNTable nil, the files are reloaded if
 // they changed since they were last loaded. If they cannot be loaded, the
-// table loaded before stays in use and the failure is logged; if there is
-// none, SetLimits fails.
+// table in force stays in use; if there is none, SetLimits fails when a class
+// lists ASNs and otherwise goes on without a table. A failure SetLimits goes
+// on from is logged and counted once the policy is installed.
 func (s *Server) SetLimits(l Limits) error {
 	s.setLimits.Lock()
 	defer s.setLimits.Unlock()
-	if err := loadASN(&l, s.asn, &s.asnFailures, s.log); err != nil {
+	load, err := prepareASN(&l, s.asn, s.limits.policy().limits.ASNTable)
+	if err != nil {
 		return err
 	}
 	p, err := compilePolicy(l)
@@ -1225,6 +1227,7 @@ func (s *Server) SetLimits(l Limits) error {
 		return err
 	}
 	s.limits.setPolicy(p)
+	s.reportASN(load)
 	s.mu.Lock()
 	targets := make([]*target, 0, len(s.targets))
 	for _, t := range s.targets {
@@ -1237,35 +1240,80 @@ func (s *Server) SetLimits(l Limits) error {
 	return nil
 }
 
-// loadASN fills in l.ASNTable from l.ASNFiles through loader, unless l
-// already has a table or names no files. A failed load keeps the table the
-// loader last loaded, and is an error only if there is none.
-func loadASN(l *Limits, loader *ASNLoader, failures *atomic.Int64, log *slog.Logger) error {
-	if l.ASNTable != nil || len(l.ASNFiles) == 0 {
-		return nil
+// asnLoad is what loading Limits.ASNFiles came to, reported once the
+// policy that uses it is installed.
+type asnLoad struct {
+	files []string
+	table *ASNTable // the table now in the policy
+	fresh bool      // table was just loaded and was not in force before
+	err   error     // the files could not be loaded; table is the one kept
+}
+
+// prepareASN fills in l.ASNTable from l.ASNFiles through loader, unless l
+// already has a table. inForce is the table of the policy in force. With no
+// files it resets loader, so that a later failure cannot bring back a table
+// no longer in force. A failed load keeps inForce; with none, it is an error
+// only if a class lists ASNs.
+func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error) {
+	if l.ASNTable != nil {
+		return asnLoad{}, nil
 	}
-	prev := loader.Table()
+	if len(l.ASNFiles) == 0 {
+		loader.Reset()
+		return asnLoad{}, nil
+	}
+	load := asnLoad{files: l.ASNFiles}
 	t, err := loader.Load(l.ASNFiles)
 	if err != nil {
-		failures.Add(1)
-		if t == nil {
-			return fmt.Errorf("ccbserver: loading prefix-to-AS data: %w", err)
+		if inForce == nil && classesListASNs(l.Classes) {
+			return load, fmt.Errorf("ccbserver: loading prefix-to-AS data: %w", err)
 		}
-		log.Error("prefix-to-AS data not reloaded; keeping the table loaded before", "error", err,
-			"files", strings.Join(l.ASNFiles, ","), "loaded", t.Info().LoadedAt.UTC().Format(time.RFC3339))
-	} else if t != prev {
-		i := t.Info()
-		log.Info("prefix-to-AS data loaded", "files", strings.Join(l.ASNFiles, ","),
+		load.err = err
+		t = inForce
+	}
+	load.table = t
+	load.fresh = err == nil && t != inForce
+	l.ASNTable = t
+	return load, nil
+}
+
+func classesListASNs(classes []NetworkClass) bool {
+	for _, c := range classes {
+		if len(c.ASNs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// reportASN logs and counts what loading the prefix-to-AS files came to.
+func (s *Server) reportASN(load asnLoad) {
+	files := strings.Join(load.files, ",")
+	switch {
+	case load.err != nil && load.table != nil:
+		s.asnFailures.Add(1)
+		i := load.table.Info()
+		kept := make([]string, len(i.Files))
+		for n, f := range i.Files {
+			kept[n] = f.Path
+		}
+		s.log.Error("prefix-to-AS data not reloaded; keeping the table in force", "error", load.err,
+			"files", files, "kept_files", strings.Join(kept, ","), "kept_loaded", i.LoadedAt.UTC().Format(time.RFC3339))
+	case load.err != nil:
+		s.asnFailures.Add(1)
+		s.log.Error("prefix-to-AS data not loaded; running without it, as no network class lists ASNs",
+			"error", load.err, "files", files)
+	case load.fresh:
+		i := load.table.Info()
+		s.log.Info("prefix-to-AS data loaded", "files", files,
 			"prefixes_v4", i.PrefixesV4, "prefixes_v6", i.PrefixesV6, "ranges", i.Ranges,
 			"origin_sets", i.OriginSets, "skipped_lines", i.Skipped, "load_time", i.LoadTime.Round(time.Millisecond),
 			"data_time", i.OldestData().UTC().Format(time.RFC3339))
 		if i.Skipped > 0 {
-			log.Warn("prefix-to-AS lines skipped: they did not parse", "count", i.Skipped,
+			s.log.Warn("prefix-to-AS lines skipped: they did not parse", "count", i.Skipped,
 				"examples", strings.Join(i.SkippedExamples, "; "))
 		}
 	}
-	l.ASNTable = t
-	return nil
 }
 
 // Limits returns the rate-limit policy in force.

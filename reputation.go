@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -109,6 +110,10 @@ type ban struct {
 	strike   int
 	observed bool
 	refused  int
+	// asns are the origin ASNs of addr when the lockout started, for its
+	// log lines and records; a reload of the prefix-to-AS table does not
+	// change them.
+	asns []uint32
 }
 
 // Journal record types for lockouts.
@@ -425,6 +430,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		until:    now.Add(d),
 		strike:   ts.strikes,
 		observed: r.mode() != BanEnforce,
+		asns:     slices.Clone(r.pol.origins(ep.addr)),
 	}
 	var fx effects
 	if old, ok := r.bans[bk]; ok {
@@ -768,7 +774,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
-	asns := r.pol.origins(addr)
+	asns := b.asns
 	return func() {
 		summary := scoreSummary(t, reasons, details)
 		if log != nil {
@@ -825,7 +831,7 @@ func (r *reputation) endEffect(b *ban) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	start, until, strike, observed, refused := b.start, b.until, b.strike, b.observed, b.refused
-	asns := r.pol.origins(addr)
+	asns := b.asns
 	return func() {
 		if log != nil {
 			log.Info("source lockout ended", withASN([]any{"source", src, "class", class, "track", t.String(),
@@ -859,7 +865,7 @@ func (r *reputation) liftedEffect(b *ban, cause string, now time.Time) func() {
 	j, log := r.journal, r.log
 	src, class, addr, t := b.key.src.source, b.key.src.class, b.addr, b.key.track
 	strike, observed, refused := b.strike, b.observed, b.refused
-	asns := r.pol.origins(addr)
+	asns := b.asns
 	return func() {
 		if log != nil {
 			log.Info("source lockout lifted by reconfig", withASN([]any{"source", src, "class", class, "track", t.String(),

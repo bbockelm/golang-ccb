@@ -164,12 +164,12 @@ const (
 type NetworkClass struct {
 	Name     string
 	Networks []netip.Prefix
+	Limits   ClassLimits
 	// ASNs are origin AS numbers: a source in no class's Networks is in this
 	// class if Limits.ASNTable lists one of these among the origins of the
 	// most specific prefix containing it. An AS number may be in one class
 	// only.
-	ASNs   []uint32
-	Limits ClassLimits
+	ASNs []uint32
 }
 
 // TotalLimits apply to the broker as a whole, whatever the source.
@@ -196,7 +196,8 @@ type Limits struct {
 	// ASNFiles are the prefix-to-AS files that classes with ASNs are matched
 	// against. The Server loads them into ASNTable when ASNTable is nil, and
 	// on SetLimits reloads them if they changed (see ASNLoader). If a reload
-	// fails, the table already loaded stays in use.
+	// fails, the table in force stays in use. A first load that fails is an
+	// error if a class lists ASNs; otherwise the Server runs without a table.
 	ASNFiles []string
 	// ASNTable is the prefix-to-AS table classes with ASNs are matched
 	// against. Leave it nil to have the Server load ASNFiles.

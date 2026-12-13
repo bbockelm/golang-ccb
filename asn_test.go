@@ -429,3 +429,109 @@ func TestLoadASNTableNoFiles(t *testing.T) {
 		t.Errorf("LoadASNTable() = %v, %v", tbl, err)
 	}
 }
+
+// TestParseASNTableEdges: CRLF, extra spaces, combined origin syntax, the
+// largest AS number, concatenated gzip members, IPv4-mapped prefixes, and
+// what is refused: signs, asdot, and a line longer than 1 MiB, which fails
+// the whole file.
+func TestParseASNTableEdges(t *testing.T) {
+	tbl := parseTable(t, "10.0.0.0\t8\t10_20_30_32,54\r\n"+
+		"11.0.0.0\t8\t4294967295\r\n"+
+		"12.0.0.0\t8\t1.2\n"+ // asdot
+		"13.0.0.0\t8\t+5\n"+ // a signed origin
+		"14.0.0.0\t+8\t5\n"+ // a signed length
+		"16.0.0.0\t08x\t5\n"+ // not a number
+		"010.0.0.0\t8\t5\n"+ // a leading zero
+		"1.2.3\t8\t5\n"+ // three parts
+		"1.2.3.4.\t8\t5\n"+ // a trailing dot
+		"   15.0.0.0   8   6   \n"+
+		"::ffff:192.0.2.0\t120\t64496\n"+ // IPv4-mapped: 192.0.2.0/24
+		"::\t80\t64497\n") // covers the mapped block, but is IPv6
+	for addr, want := range map[string][]uint32{
+		"10.1.1.1":         {10, 20, 30, 32, 54},
+		"11.1.1.1":         {4294967295},
+		"15.1.1.1":         {6},
+		"192.0.2.1":        {64496},
+		"::ffff:192.0.2.1": {64496},
+		"::1":              {64497},
+		"14.0.0.1":         nil,
+		"12.0.0.1":         nil,
+		"8.0.0.1":          nil,
+	} {
+		if got := origins(tbl, addr); !slices.Equal(got, want) {
+			t.Errorf("Origins(%s) = %v, want %v", addr, got, want)
+		}
+	}
+	if i := tbl.Info(); i.Skipped != 7 {
+		t.Errorf("skipped %d lines, want 7: %q", i.Skipped, i.SkippedExamples)
+	}
+
+	data := append(gz(t, "10.0.0.0\t8\t1\n"), gz(t, "11.0.0.0\t8\t2\n")...)
+	both, err := ParseASNTable([]string{"f"}, []io.Reader{bytes.NewReader(data)})
+	if err != nil || both.Info().PrefixesV4 != 2 {
+		t.Errorf("concatenated gzip members: %v", err)
+	}
+
+	huge := "10.0.0.0\t8\t1\n" + strings.Repeat("x", 2<<20) + "\n11.0.0.0\t8\t2\n"
+	if _, err := ParseASNTable([]string{"f"}, []io.Reader{strings.NewReader(huge)}); err == nil {
+		t.Error("a line over 1 MiB was skipped rather than failing the file")
+	}
+}
+
+// TestInfoIsACopy: changing what Info returns does not change the table.
+func TestInfoIsACopy(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	writeDataFile(t, file, []byte("192.0.2.0\t24\t1\nbad\n"), time.Unix(1, 0))
+	tbl, err := LoadASNTable(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := tbl.Info()
+	i.Files[0].Path = "changed"
+	i.SkippedExamples[0] = "changed"
+	if j := tbl.Info(); j.Files[0].Path != file || j.SkippedExamples[0] == "changed" {
+		t.Error("Info returned the table's own slices")
+	}
+}
+
+// TestASNLoaderReset: after Reset a failing load has nothing to fall back on.
+func TestASNLoaderReset(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	writeDataFile(t, file, []byte("192.0.2.0\t24\t1\n"), time.Unix(1, 0))
+	var l ASNLoader
+	if _, err := l.Load([]string{file}); err != nil {
+		t.Fatal(err)
+	}
+	l.Reset()
+	if l.Table() != nil {
+		t.Error("Reset kept the table")
+	}
+	if got, err := l.Load([]string{file + ".missing"}); err == nil || got != nil {
+		t.Errorf("after Reset a failing Load returned %p, %v", got, err)
+	}
+	if got, err := l.Load([]string{file}); err != nil || got == nil {
+		t.Errorf("after Reset the same files did not load: %v", err)
+	}
+}
+
+// TestChunkedKeepsEveryValue: values added across many chunks come back in
+// order, and all empties the collection.
+func TestChunkedKeepsEveryValue(t *testing.T) {
+	var c chunked[int]
+	n := 3*chunkSize + 7
+	for i := range n {
+		c.add(i)
+	}
+	got := c.all()
+	if len(got) != n {
+		t.Fatalf("got %d values, want %d", len(got), n)
+	}
+	for i, v := range got {
+		if v != i {
+			t.Fatalf("value %d is %d", i, v)
+		}
+	}
+	if len(c.all()) != 0 {
+		t.Error("all did not empty the collection")
+	}
+}
