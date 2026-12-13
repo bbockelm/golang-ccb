@@ -69,7 +69,7 @@ const (
 
 	// sessionIDLifetime is how long a session ID from a SYN can start a
 	// session: long enough for a first request that has to wait for a slot.
-	sessionIDLifetime = 60 * time.Second
+	sessionIDLifetime = 30 * time.Second
 	// expirySlack is added to twice the hold time to get a session's idle
 	// lifetime.
 	expirySlack = 30 * time.Second

@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -591,4 +593,125 @@ func TestSessionIDsMustBeLowercaseHex(t *testing.T) {
 		}
 		<-b.conns
 	})
+}
+
+// The broker remembers used session IDs up to a limit. At the limit a new
+// session waits (503, Retry-After) until IDs expire; none is forgotten early,
+// so a used ID is still refused.
+func TestUsedIDsHaveALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		b.srv.mu.Lock()
+		b.srv.used.max = 3
+		b.srv.mu.Unlock()
+		first := ackParams{limit: DefaultWindow}.frame()
+		bye := &frame.Frame{Type: frame.Error, Payload: []byte("done")}
+		var gone []bubbleSession
+		for range 3 {
+			s := b.open(t)
+			if rec := b.post(t, s, first, bye); rec.Code != http.StatusOK {
+				t.Fatalf("a short session answered %d", rec.Code)
+			}
+			gone = append(gone, s)
+		}
+		synctest.Wait()
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatalf("%d sessions, %d slots after three short sessions", b.srv.Sessions(), b.held.Load())
+		}
+		waiting := b.open(t)
+		rec := b.post(t, waiting, first)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a first request with the used-ID set full answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		if b.held.Load() != 0 || b.srv.Sessions() != 0 {
+			t.Fatal("a first request at the limit took a slot or made a session")
+		}
+		if rec := b.post(t, gone[0], first); rec.Code != http.StatusNotFound {
+			t.Fatalf("a used ID at the limit answered %d, want 404", rec.Code)
+		}
+
+		time.Sleep(sessionIDLifetime + 2*time.Second)
+		synctest.Wait()
+		b.srv.mu.Lock()
+		n := b.srv.used.len()
+		b.srv.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%d used IDs remembered after they all expired", n)
+		}
+		s := b.open(t)
+		if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+			t.Fatalf("a first request once used IDs expired answered %d", rec.Code)
+		}
+		<-b.conns
+	})
+}
+
+// Pruning visits only the IDs that have expired, however many are held.
+func TestPruningVisitsOnlyExpiredIDs(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	u := newUsedIDs(1_000_000, t0)
+	for i := range 100_000 {
+		u.add(fmt.Sprintf("later-%d", i), t0.Add(time.Hour))
+	}
+	for i := range 10 {
+		u.add(fmt.Sprintf("soon-%d", i), t0.Add(time.Second))
+	}
+	if visited := u.prune(t0.Add(5 * time.Second)); visited != 10 {
+		t.Fatalf("pruning visited %d IDs, want only the 10 that expired", visited)
+	}
+	if u.len() != 100_000 || u.has("soon-3") || !u.has("later-3") {
+		t.Fatalf("after pruning: %d IDs, soon-3 %v, later-3 %v", u.len(), u.has("soon-3"), u.has("later-3"))
+	}
+	if visited := u.prune(t0.Add(10 * time.Second)); visited != 0 {
+		t.Fatalf("a prune with nothing expired visited %d IDs", visited)
+	}
+}
+
+func TestUsedIDLimitScalesWithTheSessionLimit(t *testing.T) {
+	for _, tc := range []struct{ maxSessions, want int }{{0, 100_000}, {wscarrier.DefaultMaxSessions, 100_000}, {10_000, 640_000}} {
+		if got := usedIDLimit(tc.maxSessions); got != tc.want {
+			t.Errorf("usedIDLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
+		}
+	}
+}
+
+// Concurrent first requests for one ID make one session and take one slot; a
+// first request refused a slot leaves nothing behind, and the same ID works
+// once a slot is free.
+func TestConcurrentFirstRequestsMakeOneSession(t *testing.T) {
+	b := newBubbleServer()
+	defer close(b.done)
+	go func() {
+		for range b.conns {
+		}
+	}()
+	first := ackParams{limit: DefaultWindow}.frame()
+	for range 200 {
+		s := b.open(t)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() { defer wg.Done(); b.post(t, s, first) }()
+		}
+		wg.Wait()
+	}
+	if b.srv.Sessions() != 200 || b.held.Load() != 200 {
+		t.Fatalf("200 IDs, 8 concurrent first requests each: %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
+	}
+	b.refuse.Store(true)
+	s := b.open(t)
+	if rec := b.post(t, s, first); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a first request with no slot free answered %d", rec.Code)
+	}
+	b.srv.mu.Lock()
+	used := b.srv.used.has(s.path[len(wscarrier.DefaultPath)+1:])
+	b.srv.mu.Unlock()
+	if used || b.held.Load() != 200 {
+		t.Fatalf("a first request refused a slot left used=%v, %d slots", used, b.held.Load())
+	}
+	b.refuse.Store(false)
+	if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+		t.Fatalf("the same ID once a slot is free answered %d", rec.Code)
+	}
 }

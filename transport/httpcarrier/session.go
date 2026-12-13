@@ -55,7 +55,7 @@ type Server struct {
 	sessions map[string]*session
 	// used holds the IDs of sessions created, until each ID's expiry, so an ID
 	// starts a session once.
-	used map[string]time.Time
+	used *usedIDs
 }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
@@ -68,7 +68,7 @@ func Handler(cfg ServerConfig) *Server {
 		window:   uint64(cfg.Window),
 		log:      cfg.Logger,
 		sessions: make(map[string]*session),
-		used:     make(map[string]time.Time),
+		used:     newUsedIDs(usedIDLimit(cfg.Admission.MaxSessions), time.Now()),
 	}
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
@@ -298,9 +298,13 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		return sess, nil
 	}
-	if _, used := s.used[id]; used {
+	if s.used.has(id) {
 		s.mu.Unlock()
 		return nil, errSessionUnknown
+	}
+	if s.used.full() {
+		s.mu.Unlock()
+		return nil, errBusy // until some used IDs expire
 	}
 	if !s.cfg.Admission.Acquire(source) {
 		s.mu.Unlock()
@@ -324,7 +328,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	sess.p = newPipe(s.window, 0, local, remoteAddr(r))
 	sess.p.onClose = sess.closedLocally
 	s.sessions[id] = sess
-	s.used[id] = expiry
+	s.used.add(id, expiry)
 	s.mu.Unlock()
 	go func() {
 		if err := s.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
@@ -779,11 +783,7 @@ func (s *Server) janitor() {
 					stale = append(stale, sess)
 				}
 			}
-			for id, expiry := range s.used {
-				if now.After(expiry) {
-					delete(s.used, id)
-				}
-			}
+			s.used.prune(now)
 			s.mu.Unlock()
 			for _, sess := range stale {
 				s.remove(sess, errSessionExpired)
