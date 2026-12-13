@@ -131,7 +131,7 @@ cleanly as its scheme alone.
 
 | Attribute | Meaning |
 |---|---|
-| `CCBOutboundNextHop` | `CCB_OUTBOUND_NEXT_HOP`. |
+| `CCBOutboundNextHop` | `CCB_OUTBOUND_NEXT_HOP`, each next hop, comma-separated. |
 | `CCBUpstreamsConfigured` | Upstream brokers this broker registers with. |
 | `CCBUpstreamsConnected` | Those it is registered with now. |
 | `CCBUpstreamReconnects` | Registrations made after one was lost, all upstreams together (a counter). |
