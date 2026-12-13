@@ -307,7 +307,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		return sess, nil
 	}
-	if s.used.has(id) {
+	if s.used.has(id) || s.used.pruned(expiry) {
 		s.mu.Unlock()
 		return nil, errSessionUnknown
 	}

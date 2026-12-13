@@ -103,3 +103,18 @@ func TestRetryAfterDoesNotOutlastGrace(t *testing.T) {
 		t.Errorf("Read returned %v after %s, want the grace failure", err, time.Since(start).Round(100*time.Millisecond))
 	}
 }
+
+// An ID whose expiry second prune has already passed -- the clock was ahead
+// when the janitor ran, then stepped back -- does not start a session, since
+// the set may have forgotten it.
+func TestSessionIDWhoseExpiryWasPruned(t *testing.T) {
+	s := startServer(t, serverOpts{}).srv
+	id := newSessionID(time.Now().Add(sessionIDLifetime))
+	s.mu.Lock()
+	s.used.prune(time.Now().Add(sessionIDLifetime + 5*time.Second)) // the clock was ahead
+	s.mu.Unlock()
+	_, err := s.create(fmt.Sprintf("%x", id), id[:], s.sessionKey(id[:]), httptest.NewRequest(http.MethodPost, "/", nil))
+	if !errors.Is(err, errSessionUnknown) {
+		t.Errorf("an ID whose expiry second was already pruned: %v, want errSessionUnknown", err)
+	}
+}

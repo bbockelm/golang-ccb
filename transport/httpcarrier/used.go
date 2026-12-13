@@ -31,6 +31,11 @@ func (u *usedIDs) has(id string) bool {
 	return ok
 }
 
+// pruned reports whether IDs expiring at expiry may already have been
+// forgotten: prune has passed that second. After the clock steps back, such an
+// ID can look unexpired yet be missing from the set, so it is refused.
+func (u *usedIDs) pruned(expiry time.Time) bool { return expiry.Unix() < u.next }
+
 func (u *usedIDs) full() bool { return len(u.ids) >= u.max }
 
 func (u *usedIDs) len() int { return len(u.ids) }
