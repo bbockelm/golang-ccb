@@ -862,14 +862,7 @@ func (d *asnDownloader) finish(j *asnJob, err error) {
 // one that is not safe to write in.
 func (d *asnDownloader) prepareDir() error {
 	dir := d.store.dir
-	err := os.Mkdir(dir, 0o755)
-	switch {
-	case err == nil:
-		// A umask could have left it writable by the group.
-		if err := os.Chmod(dir, 0o755); err != nil {
-			return &asnDirError{err}
-		}
-	case !errors.Is(err, os.ErrExist):
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("creating the download directory: %w", err)
 	}
 	if err := checkASNDir(dir); err != nil {

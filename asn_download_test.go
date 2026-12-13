@@ -250,7 +250,8 @@ func TestNewestLogEntry(t *testing.T) {
 		"10\t1797100000\t2026/12/new.gz\n"+
 			"11\t1700000000\t2023/11/backfill.gz\n"+
 			"12\t9999999999\t2286/11/typo.gz\n"+
-			"13\t1797300000\t2026/12/tomorrow.gz\n"), now)
+			"13\t1797300000\t2026/12/tomorrow.gz\n"+
+			"14\t1700000001\t2023/11/backfill-later.gz\n"), now)
 	if err != nil || e.path != "2026/12/tomorrow.gz" {
 		t.Errorf("newest = %+v, %v; want the entry a day ahead, within the skew", e, err)
 	}
