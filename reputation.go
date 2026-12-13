@@ -84,8 +84,12 @@ type srcState struct {
 	tracks [numTracks]trackState
 	// liveRegs counts the registrations the source holds; lastVouch is when
 	// one last ended or the source last ran a command as a real identity.
-	liveRegs   int
-	lastVouch  time.Time
+	liveRegs  int
+	lastVouch time.Time
+	// lastReal is when the source last ran a command as a real identity
+	// (vouches), which a registration alone does not show: its identity is
+	// whatever the pool's policy accepts, CLAIMTOBE included.
+	lastReal   time.Time
 	vouchNoted time.Time // the last "would lock out, vouched" record
 }
 
@@ -303,12 +307,11 @@ func (r *reputation) levelOf(st *srcState, now time.Time) float64 {
 	return hi
 }
 
-// churnExempt reports whether a carrier pipe from ep that closed before it
-// was authorized is excused its pipe churn: while the broker is saturated
-// or the source was at its pending cap within the minute, as a saturable
-// penalty is (the broker, not the peer, may be the slow one), or while the
-// source is vouched for (a real identity was authorized from it lately).
-func (r *reputation) churnExempt(ep endpoint) bool {
+// brokerCrowded reports whether the broker, rather than the peer at ep, may
+// be why ep's handshakes are slow: the broker's own pending connections are
+// high, or the source was at its pending cap within the minute -- the test
+// a saturable penalty uses.
+func (r *reputation) brokerCrowded(ep endpoint) bool {
 	if r.saturated != nil && r.saturated() {
 		return true
 	}
@@ -316,14 +319,28 @@ func (r *reputation) churnExempt(ep endpoint) bool {
 	defer r.mu.Unlock()
 	_, key, ok := r.source(ep)
 	if !ok {
-		return true
+		return false
 	}
-	now := time.Now()
-	if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
-		return true
+	t, hit := r.pendingHits[key]
+	return hit && time.Since(t) < time.Minute
+}
+
+// realVouched reports whether ep's source ran a command as a real identity
+// (not CLAIMTOBE, anonymous or unmapped; see vouches) within its class's
+// VouchTime.
+func (r *reputation) realVouched(ep endpoint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return false
 	}
 	st := r.sources[key]
-	return st != nil && r.vouchedLocked(st, now)
+	if st == nil || st.lastReal.IsZero() {
+		return false
+	}
+	vt := r.pol.classify(st.addr).lim.VouchTime
+	return vt > 0 && time.Since(st.lastReal) <= vt
 }
 
 // vouchedLocked reports whether a source is immune to lockout: it holds a
@@ -562,7 +579,9 @@ func (r *reputation) vouch(ep endpoint) {
 		return
 	}
 	if _, key, ok := r.source(ep); ok {
-		r.entry(key, ep.addr, false).lastVouch = time.Now()
+		st := r.entry(key, ep.addr, false)
+		st.lastVouch = time.Now()
+		st.lastReal = st.lastVouch
 	}
 }
 
@@ -683,6 +702,7 @@ func (r *reputation) setPolicy(p *policy) {
 func (st *srcState) merge(o *srcState) {
 	st.liveRegs += o.liveRegs
 	st.lastVouch = later(st.lastVouch, o.lastVouch)
+	st.lastReal = later(st.lastReal, o.lastReal)
 	st.vouchNoted = later(st.vouchNoted, o.vouchNoted)
 	for t := range numTracks {
 		a, b := &st.tracks[t], &o.tracks[t]

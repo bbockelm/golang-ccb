@@ -271,45 +271,54 @@ func TestPipeChurnOnlyForShortLivedPipes(t *testing.T) {
 	})
 }
 
-// A source is excused its pipe churn while the broker is saturated, while
-// it was at its pending cap within the minute, and while it is vouched for:
-// the broker may be the slow one, and a source with a real identity
-// authorized lately is not opening pipes that lead nowhere.
-func TestPipeChurnExemptions(t *testing.T) {
+// expire admits a pipe from remote, establishes it and closes it as the
+// broker's own deadline (probation or first bytes) does.
+func expire(t *testing.T, a *pipeAdmitter, remote string) {
+	t.Helper()
+	tk := mustAdmit(t, a, remote)
+	tk.Established()
+	a.expired(&ticketedPipe{ticket: tk})
+	tk.Done()
+}
+
+// A pipe the broker's own deadline closed spends no pipe churn while the
+// broker may be the slow one -- its pending connections are high, or the
+// source was at its pending cap within the minute -- but a pipe its peer
+// closed always spends: reaching its own pending cap must not excuse a
+// source's churn.
+func TestPipeChurnCrowdedBrokerExcusesOnlyItsOwnCloses(t *testing.T) {
 	const src = "198.51.100.7"
-	t.Run("broker saturated", func(t *testing.T) {
-		a, lm, _ := newAdmitter(t, churnLimits(), 0)
-		lm.rep.setSaturated(func() bool { return true })
-		for i := range 10 {
-			churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
-		}
-	})
-	t.Run("at its pending cap", func(t *testing.T) {
-		a, lm, _ := newAdmitter(t, churnLimits(), 0)
-		lm.rep.pendingCapHit(ep(src))
-		for i := range 10 {
-			churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
-		}
-	})
-	t.Run("vouched", func(t *testing.T) {
-		a, lm, _ := newAdmitter(t, churnLimits(), 0)
-		good := mustAdmit(t, a, src+":1")
-		good.Established()
-		good.Authorized()
-		for i := range 10 {
-			churn(t, a, fmt.Sprintf("%s:%d", src, i+2))
-		}
-		if tokens := churnTokens(lm, src); tokens < 2.9 {
-			t.Fatalf("%.2f tokens left while the source is vouched for, want all 3", tokens)
-		}
-	})
-	t.Run("not exempt", func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		crowd func(lm *limiter)
+	}{
+		{"broker saturated", func(lm *limiter) { lm.rep.setSaturated(func() bool { return true }) }},
+		{"at its pending cap", func(lm *limiter) { lm.rep.pendingCapHit(ep(src)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, lm, _ := newAdmitter(t, churnLimits(), 0)
+			tc.crowd(lm)
+			for i := range 10 {
+				expire(t, a, fmt.Sprintf("%s:%d", src, i+1))
+			}
+			if tokens := churnTokens(lm, src); tokens < 2.9 {
+				t.Fatalf("%.2f tokens left after pipes the broker's deadlines closed, want all 3", tokens)
+			}
+			for i := range 3 {
+				churn(t, a, fmt.Sprintf("%s:%d", src, i+20))
+			}
+			if _, err := a.admit(src + ":99"); !isLimit(err, kindPipeChurn) {
+				t.Fatalf("after three pipes the peer closed: %v, want a pipe-churn refusal", err)
+			}
+		})
+	}
+	t.Run("not crowded", func(t *testing.T) {
 		a, _, _ := newAdmitter(t, churnLimits(), 0)
 		for i := range 3 {
-			churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
+			expire(t, a, fmt.Sprintf("%s:%d", src, i+1))
 		}
-		if _, err := a.admit(src + ":9"); !isLimit(err, kindPipeChurn) {
-			t.Fatalf("with no exemption: %v, want a pipe-churn refusal", err)
+		if _, err := a.admit(src + ":99"); !isLimit(err, kindPipeChurn) {
+			t.Fatalf("after three pipes closed by deadline with the broker not crowded: %v, want a refusal", err)
 		}
 	})
 }
@@ -359,4 +368,91 @@ func longestChurnRetryAfter(t *testing.T) {
 			t.Fatalf("%v: the longest Retry-After was %v, want %v", tc.rate, longest, tc.want)
 		}
 	}
+}
+
+// A source that holds its whole pending-pipes cap and opens one more -- so
+// it was at its pending cap -- and then opens and drops pipes itself is
+// refused once its burst is spent, as any other.
+func TestPipeChurnNotExcusedBySourcesOwnCap(t *testing.T) {
+	l := churnLimits()
+	l.Default.MaxPendingPipes = 8
+	a, _, _ := newAdmitter(t, l, 0)
+	const src = "198.51.100.10"
+	var held []*pipeTicket
+	for i := range 8 {
+		held = append(held, mustAdmit(t, a, fmt.Sprintf("%s:%d", src, i+1)))
+	}
+	if _, err := a.admit(src + ":100"); !isLimit(err, kindPendingPipes) {
+		t.Fatalf("past the pending-pipes cap: %v, want a pending-pipes refusal", err)
+	}
+	held[0].Done() // never established: spends nothing, makes room
+	for i := range 3 {
+		churn(t, a, fmt.Sprintf("%s:%d", src, i+200))
+	}
+	if _, err := a.admit(src + ":300"); !isLimit(err, kindPipeChurn) {
+		t.Fatalf("after its burst of peer-closed pipes: %v, want a pipe-churn refusal", err)
+	}
+}
+
+// A source a real identity vouches for gets vouchedChurnFactor times the
+// budget; a registration alone -- whose identity may be CLAIMTOBE -- does
+// not earn it, and the larger budget lapses with the class's VouchTime.
+func TestPipeChurnVouchedBudget(t *testing.T) {
+	const src = "198.51.100.7"
+	t.Run("registration only", func(t *testing.T) {
+		a, lm, _ := newAdmitter(t, churnLimits(), 0)
+		defer lm.rep.registered(ep(src))()
+		for i := range 3 {
+			churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
+		}
+		if _, err := a.admit(src + ":99"); !isLimit(err, kindPipeChurn) {
+			t.Fatalf("a source vouched for only by a registration: %v, want the ordinary budget's refusal", err)
+		}
+	})
+	t.Run("real identity", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a, lm, _ := newAdmitter(t, churnLimits(), 0)
+			lm.rep.vouch(ep(src))
+			const n = 12 // four times the ordinary burst of 3
+			for i := range n {
+				churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
+			}
+			if _, err := a.admit(src + ":99"); !isLimit(err, kindPipeChurnVouched) {
+				t.Fatalf("after %d pipes from a source a real identity vouches for: %v, want the vouched budget's refusal", n, err)
+			}
+			// Past VouchTime the ordinary budget applies again, still full.
+			time.Sleep(lm.policy().limits.Default.VouchTime + time.Second)
+			for i := range 3 {
+				churn(t, a, fmt.Sprintf("%s:%d", src, i+100))
+			}
+			if _, err := a.admit(src + ":199"); !isLimit(err, kindPipeChurn) {
+				t.Fatalf("past VouchTime: %v, want the ordinary budget's refusal", err)
+			}
+		})
+	})
+}
+
+// A source a real identity vouches for draws on the larger budget, whose
+// refusals are spread on its own bucket's tail as the ordinary one's are.
+func TestPipeChurnVouchedRefusalsAreSpread(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := lockoutLimits(BanEnforce)
+		l.Default.PipeChurn = Rate{PerSecond: 0.5, Burst: 1} // vouched: 2/s, burst 4
+		a, lm, _ := newAdmitter(t, l, 0)
+		const src = "198.51.100.7"
+		lm.rep.vouch(ep(src))
+		for i := range 4 {
+			churn(t, a, fmt.Sprintf("%s:%d", src, i+1))
+		}
+		for i := range 5 {
+			_, err := a.admit(src + ":9")
+			var le *LimitError
+			if !errors.As(err, &le) || le.What != string(kindPipeChurnVouched) {
+				t.Fatalf("refusal %d: %v, want the vouched budget's refusal", i, err)
+			}
+			if want := time.Duration(i+1) * 500 * time.Millisecond; le.RetryAfter() != want {
+				t.Fatalf("refusal %d told %v, want %v", i, le.RetryAfter(), want)
+			}
+		}
+	})
 }

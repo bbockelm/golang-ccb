@@ -104,6 +104,7 @@ type firstBytesBroker struct {
 	pipes   chan net.Conn
 	silent  atomic.Int32
 	overrun atomic.Int32
+	expired atomic.Int32
 	refused atomic.Int32 // streams refused over the cap
 	last    atomic.Value // net.Conn: the last pipe Silent or Overrun was told of
 }
@@ -118,6 +119,7 @@ func newFirstBytesBroker(t *testing.T, pre, bare bool, opts ...MuxOption) *first
 		WithPipeHooks(PipeHooks{
 			Silent:  func(p net.Conn) { b.silent.Add(1); b.last.Store(p) },
 			Overrun: func(p net.Conn) { b.overrun.Add(1); b.last.Store(p) },
+			Expired: func(net.Conn) { b.expired.Add(1) },
 		}),
 		func(l *MuxListener) {
 			l.afterFunc = b.timers.afterFunc
@@ -180,6 +182,9 @@ func TestFirstBytesDeadlineClosesSilentPipe(t *testing.T) {
 		}
 		if b.last.Load() != pipe {
 			t.Fatalf("Silent was handed %v, not the accepted pipe", b.last.Load())
+		}
+		if n := b.expired.Load(); n != 1 {
+			t.Fatalf("Expired ran %d times, want 1: the broker's deadline closed the pipe", n)
 		}
 	})
 	t.Run("stream sends nothing", func(t *testing.T) {
