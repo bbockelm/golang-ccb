@@ -31,9 +31,12 @@ one host or site usually holds a whole /64 and could otherwise get a new
 bucket with every address. `CCB_LIMIT_SOURCE_PREFIX_V4` and `_V6` change the
 masks, for example to treat a whole NAT pool as one source.
 
-A **network class** is a named set of networks with its own limits. A source
-belongs to the class with the most specific network containing it. A source
-in no class is in the default class, `DEFAULT`.
+A **network class** is a named set of networks with its own limits, listed as
+CIDR networks, as autonomous system numbers ([Classes by
+ASN](#classes-by-asn)), or both. A source belongs to the class with the most
+specific network containing it; a source in no class's networks belongs to
+the class listing its ASN. A source in no class is in the default class,
+`DEFAULT`.
 
 Most rates and caps exist in three scopes:
 
@@ -160,6 +163,157 @@ CCB_LIMIT_ENABLE = false
 ```
 
 This turns source lockouts off too.
+
+## Classes by ASN
+
+A class can list origin AS numbers instead of, or as well as, networks. A
+`POOL` class can list the ASNs of the pool's sites and their providers;
+everything else falls into `DEFAULT`, whose class-wide limits then bound all
+unknown networks together.
+
+htc-ccb maps addresses to ASNs with the RouteViews prefix-to-AS files that
+CAIDA publishes, one for IPv4 (`routeviews-prefix2as`) and one for IPv6
+(`routeviews6-prefix2as`), at
+<https://publicdata.caida.org/datasets/routing/>. New files are published
+daily. htc-ccb never downloads anything: fetch the files yourself and keep
+them current.
+
+### The files
+
+Each line of a file is one prefix and its origin, tab-separated:
+
+```
+192.0.2.0	24	64496
+198.51.100.0	24	64497_64498
+203.0.113.0	24	64499,64500
+```
+
+The third field is one AS number; or a multi-origin set, joined by `_`, for a
+prefix announced by more than one AS; or an AS set, joined by `,`, for the
+origin of an aggregated route. The two can be combined. Every AS number in
+the field counts as an origin of the prefix.
+
+An address takes the origins of the most specific prefix containing it. A
+file may be gzip-compressed, as CAIDA's are; htc-ccb recognises that from the
+file's first bytes, whatever its name. The prefix length and AS numbers are
+plain decimal, with no sign. An IPv4-mapped prefix such as
+`::ffff:192.0.2.0/120` is read as the IPv4 prefix it maps; one wider than
+`/104` (an IPv4 `/8`) is skipped. A line that does
+not parse is skipped, counted, and logged with up to five examples. A file
+that cannot be read in full, that has a line longer than 1 MiB, or that has
+no line that parses, fails the load.
+
+A full IPv4 and IPv6 table takes about 20 MB of memory and under a second to
+load. A lookup takes well under a microsecond.
+
+### Keeping the files current
+
+The files' directory lists them in `pfx2as-creation.log`, one per line:
+a sequence number, a Unix time, and the file's path relative to the
+directory. A daily cron job can fetch the newest, check it, and rename it
+into place, so the broker never reads a half-written file:
+
+```sh
+#!/bin/sh
+set -e
+base=https://publicdata.caida.org/datasets/routing
+dir=/var/lib/condor/pfx2as
+trap 'rm -f "$dir"/*.tmp' EXIT
+for set in routeviews-prefix2as:v4 routeviews6-prefix2as:v6; do
+    name=${set%%:*}
+    out=$dir/${set##*:}.pfx2as.gz
+    path=$(curl -fsS "$base/$name/pfx2as-creation.log" |
+        awk '!/^#/ && NF >= 3 { p = $3 } END { print p }')
+    [ -n "$path" ] || exit 1
+    curl -fsSR -o "$out.tmp" "$base/$name/$path"
+    gzip -t "$out.tmp"
+    mv "$out.tmp" "$out"
+done
+condor_reconfig
+```
+
+`curl -R` gives each file CAIDA's modification time, so
+`CCBASNTableDataTime` says how old the data is, and a file downloaded again
+unchanged is not reread. `condor_reconfig` needs `ADMINISTRATOR`
+authorization, and reconfigures the `condor_master` and every daemon it runs
+on the host.
+
+### Configuration
+
+```
+CCB_LIMIT_ASN_FILES = /var/lib/condor/pfx2as/v4.pfx2as.gz, /var/lib/condor/pfx2as/v6.pfx2as.gz
+CCB_LIMIT_CLASSES = POOL
+
+# The pool's sites and their providers.
+CCB_LIMIT_POOL_ASNS = AS64496, AS64497, AS64498, 64499
+CCB_LIMIT_POOL_REGISTER_RATE = 10
+CCB_LIMIT_POOL_REGISTER_BURST = 1000
+
+# Every other network, together.
+CCB_LIMIT_CONNECT_CLASS_RATE = 100
+CCB_LIMIT_CONNECT_CLASS_BURST = 1000
+CCB_LIMIT_REGISTER_CLASS_RATE = 5
+CCB_LIMIT_REGISTER_CLASS_BURST = 100
+CCB_LIMIT_MAX_REGISTRATIONS_CLASS = 500
+CCB_LIMIT_MAX_SPLICES_CLASS = 200
+
+# A class takes the default class's values for what it does not set, so
+# lift the class-wide limits for POOL.
+CCB_LIMIT_POOL_CONNECT_CLASS_RATE = 0
+CCB_LIMIT_POOL_REGISTER_CLASS_RATE = 0
+CCB_LIMIT_POOL_MAX_REGISTRATIONS_CLASS = 0
+CCB_LIMIT_POOL_MAX_SPLICES_CLASS = 0
+```
+
+AS numbers may be written `AS64496` or `64496`. Lookups follow these rules:
+
+- A CIDR network wins over an ASN. A source in any class's
+  `CCB_LIMIT_<CLASS>_NETWORKS` is in that class, by longest prefix as
+  usual, whatever its ASN. A catch-all class leaves nothing to match by ASN
+  in its family: `0.0.0.0/0` covers every IPv4 source, `::/0` every IPv6
+  one.
+- A source is in an ASN class if any origin of its prefix is listed in it.
+  If its origins are listed in more than one class, it is in the one that
+  comes first in `CCB_LIMIT_CLASSES`.
+- An AS number may be listed in one class only. htc-ccb refuses a
+  configuration that lists one in two.
+- A class needs `CCB_LIMIT_<CLASS>_NETWORKS`, `CCB_LIMIT_<CLASS>_ASNS`, or
+  both. `CCB_LIMIT_<CLASS>_ASNS` without `CCB_LIMIT_ASN_FILES` is an error.
+
+`CCB_LIMIT_ASN_FILES` without any ASN class is allowed: the lockout logs and
+records then name each source's ASNs.
+
+### Loading and reloading
+
+htc-ccb loads the files at startup. On reconfig it rereads them if a file's
+size or modification time has changed, and rebuilds the table only if their
+contents have. Removing `CCB_LIMIT_ASN_FILES` drops the table.
+
+If the files cannot be loaded:
+
+- With a table in force, the broker keeps it, applies the rest of the
+  reconfigured limits, and logs `prefix-to-AS data not reloaded; keeping the
+  table in force` with the files that table came from.
+- With no table in force and a class that lists ASNs, the broker does not
+  start, or the reconfig is refused and the previous policy stays.
+- With no table in force and no class that lists ASNs, the broker logs
+  `prefix-to-AS data not loaded`, and starts or applies the reconfig without
+  a table.
+
+Each failure is counted in `CCBASNTableLoadFailures`, unless the reconfig
+was refused for another reason.
+
+A source whose class changes with a new table is treated as a reconfig that
+changes networks treats it: its scores and lockouts move to its new class,
+and a lockout lifts if the new class has that track off.
+
+The collector ad describes the table in use ([MONITORING.md](MONITORING.md)).
+`CCBASNTableDataTime` is the modification time of the oldest file; alert when
+it is more than a few days old:
+
+```sh
+condor_status -subsystem CCB -const 'time() - CCBASNTableDataTime > 3 * 86400'
+```
 
 ## What limits do not do
 
@@ -309,7 +463,7 @@ and not enforced.
 
 | Message | Level | When |
 |---|---|---|
-| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. |
+| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. With `CCB_LIMIT_ASN_FILES` set, `asn` gives the source's origin ASNs when the lockout started, e.g. `AS64496,AS64497`, here and in the lockout lines below. |
 | `source would be locked out (observe mode)` | Warn | The same, in observe mode. |
 | `source lockout ended` | Info | A lockout ends, with how many connections it refused. |
 | `source lockout lifted by reconfig` | Info | A reconfig lifted it. |
@@ -333,6 +487,11 @@ chain.
 | `app.ccb.lockout.end` | A lockout ends. | As above, with `Details.Refused`: the connections it refused, or would have refused in observe mode. `Outcome` and `Mode` are the mode in force when it ended. |
 | `app.ccb.lockout.lifted` | A reconfig lifted a lockout. | `Actor`: `daemon`. `Details.Cause`: `exempt`, `track_off`, `mode_off`, or `rekeyed` when a widened prefix merged two lockouts and the longer one stands; and `Refused`. |
 | `app.ccb.lockout.vouched` | A vouched source reached its threshold. At most hourly per source. | `Details`: `Class`, `Registrations` (held now), `LastVouch`, `Reasons`. |
+
+With `CCB_LIMIT_ASN_FILES` set, each of these records also has
+`Details.ASNs`, the origin AS numbers of `Peer` when the lockout started (for
+`vouched`, when the record was made), if the table listed it. A reload of the
+table does not change them.
 
 A site that wants the kernel to drop locked-out sources can point fail2ban
 at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
@@ -404,7 +563,9 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 |---|---|---|
 | `CCB_LIMIT_ENABLE` | | `false` turns every limit off. Default `true`. |
 | `CCB_LIMIT_CLASSES` | | Network class names, letters, digits and `_`. |
-| `CCB_LIMIT_<CLASS>_NETWORKS` | | The class's networks: CIDRs or single addresses. Required for each class. |
+| `CCB_LIMIT_<CLASS>_NETWORKS` | | The class's networks: CIDRs or single addresses. Each class needs this, `_ASNS`, or both. |
+| `CCB_LIMIT_<CLASS>_ASNS` | | The class's origin AS numbers, `AS64496` or `64496`. An AS may be in one class only. |
+| `CCB_LIMIT_ASN_FILES` | | RouteViews prefix-to-AS files, IPv4 and IPv6, gzip-compressed or not. Required for `_ASNS`. |
 | `CCB_LIMIT_CONNECT_RATE`, `_BURST` | class | New connections per source. |
 | `CCB_LIMIT_CONNECT_CLASS_RATE`, `_BURST` | class | New connections, whole class. |
 | `CCB_LIMIT_CONNECT_TOTAL_RATE`, `_BURST` | | New connections, broker-wide. |

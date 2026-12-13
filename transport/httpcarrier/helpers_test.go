@@ -39,6 +39,8 @@ type serverOpts struct {
 	wrap   func(http.Handler) http.Handler
 	// refuse, if set, makes Acquire refuse while it reports true.
 	refuse func() bool
+	// expirySlack, if set, shortens a session's idle lifetime.
+	expirySlack time.Duration
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -68,7 +70,8 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 			},
 			Done: ts.done,
 		},
-		Window: o.window,
+		Window:      o.window,
+		expirySlack: o.expirySlack,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)
