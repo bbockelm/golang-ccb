@@ -459,7 +459,7 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	cfg.Authorizer = az.Authorize
 	// Rate limits come from the configuration (CCB_LIMIT_*) and follow it on
 	// reconfig, as the authorization policy does.
-	limits, err := brokerLimits(d.Config())
+	limits, err := brokerLimits(d.Config(), cfg.Upstream != nil || len(cfg.OutboundNextHops) > 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("rate limits: %w", err)
 	}

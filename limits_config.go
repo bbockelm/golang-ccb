@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -128,6 +129,22 @@ const (
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
+
+	knobASNDownload            = "CCB_LIMIT_ASN_DOWNLOAD"
+	knobASNDownloadDir         = "CCB_LIMIT_ASN_DOWNLOAD_DIR"
+	knobASNDownloadURLV4       = "CCB_LIMIT_ASN_DOWNLOAD_URL_V4"
+	knobASNDownloadURLV6       = "CCB_LIMIT_ASN_DOWNLOAD_URL_V6"
+	knobASNDownloadInterval    = "CCB_LIMIT_ASN_DOWNLOAD_INTERVAL"
+	knobASNOrgDownload         = "CCB_LIMIT_ASN_ORG_DOWNLOAD"
+	knobASNOrgDownloadURL      = "CCB_LIMIT_ASN_ORG_DOWNLOAD_URL"
+	knobASNOrgDownloadInterval = "CCB_LIMIT_ASN_ORG_DOWNLOAD_INTERVAL"
+)
+
+// ASNDownloadKnob and ASNOrgDownloadKnob name the knobs that turn the ASN
+// downloads on and off, for a daemon that changes their defaults.
+const (
+	ASNDownloadKnob    = knobASNDownload
+	ASNOrgDownloadKnob = knobASNOrgDownload
 )
 
 // MaxSplicesTotalKnob names the knob for Total.MaxSplices, for a daemon that
@@ -228,6 +245,11 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 	if v, ok := lookup(knobASNFiles); ok {
 		l.ASNFiles = splitList(v)
 	}
+	dl, err := asnDownloadFromConfig(lookup, len(l.ASNFiles) > 0)
+	if err != nil {
+		return Limits{}, err
+	}
+	l.ASNDownload = dl
 	if v, ok := lookup(knobClasses); ok {
 		names := splitList(v)
 		if err := checkClassNames(names); err != nil {
@@ -238,9 +260,9 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 			if err != nil {
 				return Limits{}, err
 			}
-			if len(c.ASNs) > 0 && len(l.ASNFiles) == 0 {
-				return Limits{}, fmt.Errorf("%s is set, but %s is not: there is nothing to match the ASNs against",
-					classKnob(knobClassASNs, name), knobASNFiles)
+			if len(c.ASNs) > 0 && len(l.ASNFiles) == 0 && !l.ASNDownload.Prefixes {
+				return Limits{}, fmt.Errorf("%s is set, but %s is not and %s is off: there is nothing to match the ASNs against",
+					classKnob(knobClassASNs, name), knobASNFiles, knobASNDownload)
 			}
 			l.Classes = append(l.Classes, c)
 		}
@@ -249,6 +271,80 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		return Limits{}, err
 	}
 	return l, nil
+}
+
+// asnDownloadFromConfig reads the ASN download knobs. The prefix-to-AS
+// files are downloaded unless CCB_LIMIT_ASN_FILES names files of the
+// administrator's own (then only if CCB_LIMIT_ASN_DOWNLOAD says so); the
+// organizations file follows that choice unless CCB_LIMIT_ASN_ORG_DOWNLOAD
+// says otherwise. The files go in CCB_LIMIT_ASN_DOWNLOAD_DIR, by default
+// $(SPOOL)/htc-ccb-asn; with neither set, nothing is downloaded unless a
+// knob asks for it, which is then an error.
+func asnDownloadFromConfig(lookup func(string) (string, bool), haveFiles bool) (ASNDownload, error) {
+	var d ASNDownload
+	boolKnob := func(name string, def bool) (bool, bool, error) {
+		v, ok := lookup(name)
+		if !ok {
+			return def, false, nil
+		}
+		on, err := parseBool(v)
+		if err != nil {
+			return false, true, fmt.Errorf("%s: %w", name, err)
+		}
+		return on, true, nil
+	}
+	prefixes, setP, err := boolKnob(knobASNDownload, !haveFiles)
+	if err != nil {
+		return d, err
+	}
+	orgs, setO, err := boolKnob(knobASNOrgDownload, prefixes)
+	if err != nil {
+		return d, err
+	}
+	if !prefixes && !orgs {
+		return d, nil
+	}
+	dir, ok := lookup(knobASNDownloadDir)
+	if !ok {
+		if spool, ok := lookup("SPOOL"); ok {
+			dir = filepath.Join(spool, ASNDownloadDirName)
+		}
+	}
+	if dir == "" {
+		if (prefixes && setP) || (orgs && setO) {
+			return d, fmt.Errorf("%s: downloading needs a directory: set %s or SPOOL", knobASNDownload, knobASNDownloadDir)
+		}
+		return d, nil
+	}
+	d = ASNDownload{Prefixes: prefixes, Orgs: orgs, Dir: dir}
+	d.URLV4, _ = lookup(knobASNDownloadURLV4)
+	d.URLV6, _ = lookup(knobASNDownloadURLV6)
+	d.OrgURL, _ = lookup(knobASNOrgDownloadURL)
+	for _, k := range []struct {
+		name string
+		dst  *time.Duration
+	}{{knobASNDownloadInterval, &d.Interval}, {knobASNOrgDownloadInterval, &d.OrgInterval}} {
+		if v, ok := lookup(k.name); ok {
+			iv, err := parseSeconds(v, true)
+			if err != nil {
+				return ASNDownload{}, fmt.Errorf("%s: %w", k.name, err)
+			}
+			if iv < MinASNDownloadInterval {
+				return ASNDownload{}, fmt.Errorf("%s: at least %d seconds, not %s", k.name,
+					int(MinASNDownloadInterval/time.Second), v)
+			}
+			*k.dst = iv
+		}
+	}
+	for _, k := range []struct{ name, v string }{
+		{knobASNDownloadURLV4, d.URLV4}, {knobASNDownloadURLV6, d.URLV6}, {knobASNOrgDownloadURL, d.OrgURL}} {
+		if k.v != "" {
+			if err := checkDownloadURL(k.v); err != nil {
+				return ASNDownload{}, fmt.Errorf("%s: %w", k.name, err)
+			}
+		}
+	}
+	return d, nil
 }
 
 // classFromConfig reads one network class: its networks, its ASNs, and the
@@ -380,7 +476,9 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles}
+		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
+		knobASNDownload, knobASNDownloadDir, knobASNDownloadURLV4, knobASNDownloadURLV6, knobASNDownloadInterval,
+		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")

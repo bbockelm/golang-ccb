@@ -175,12 +175,140 @@ htc-ccb maps addresses to ASNs with the RouteViews prefix-to-AS files that
 CAIDA publishes, one for IPv4 (`routeviews-prefix2as`) and one for IPv6
 (`routeviews6-prefix2as`), at
 <https://publicdata.caida.org/datasets/routing/>. New files are published
-daily. htc-ccb never downloads anything: fetch the files yourself and keep
-them current.
+daily. It names the organizations that hold those ASNs, in log lines, with
+CAIDA's AS Organizations dataset, at
+<https://publicdata.caida.org/datasets/as-organizations/>, published monthly
+to quarterly.
+
+By default the broker downloads both itself and keeps them current
+([Downloading the data](#downloading-the-data)). A broker without outbound
+access can be given files instead
+([Keeping the files yourself](#keeping-the-files-yourself)).
+
+### Terms of use
+
+Both datasets are covered by the CAIDA Acceptable Use Agreement for
+Publicly Accessible Datasets,
+<https://www.caida.org/about/legal/aua/public_aua/>. It grants a limited,
+non-exclusive, non-transferable license to copy, modify and use the data. A
+publication that uses the data, including a web page or a public
+presentation, must cite it, and must be reported to CAIDA:
+
+- The CAIDA UCSD Routeviews Prefix to AS mappings Dataset for IPv4 and
+  IPv6, <dates used>,
+  <https://www.caida.org/catalog/datasets/routeviews-prefix2as/>
+- The CAIDA AS Organizations Dataset, <dates used>,
+  <https://www.caida.org/catalog/datasets/as-organizations>,
+  doi:10.21986/CAIDA.DATA.AS-TO-ORG-MAPPING
+
+Questions about the terms go to data-info@caida.org.
+
+### Downloading the data
+
+The broker downloads the data into `CCB_LIMIT_ASN_DOWNLOAD_DIR`, by default
+`$(SPOOL)/htc-ccb-asn`, and builds its tables from it. It does this unless
+`CCB_LIMIT_ASN_FILES` names files of your own, and it does not on an inside
+broker (one with `CCB_OUTBOUND_NEXT_HOP` set); `CCB_LIMIT_ASN_DOWNLOAD =
+true` turns it on in either case. Add the directory to
+`VALID_SPOOL_FILES`, or `condor_preen` removes it:
+
+```
+VALID_SPOOL_FILES = $(VALID_SPOOL_FILES) htc-ccb-asn
+```
+
+What it fetches:
+
+- Once a day, each prefix-to-AS directory's `pfx2as-creation.log`, and the
+  newest file it lists if that is not the one the broker has.
+- Once a week, the AS Organizations directory's
+  `latest.as-org2info.txt.gz`, if it has changed.
+
+Each request after the first is conditional (`If-None-Match` and
+`If-Modified-Since`), so a check with nothing new transfers a few hundred
+bytes. Requests go through the proxy named by `HTTPS_PROXY`, `HTTP_PROXY`
+and `NO_PROXY`, and name the software and nothing else:
+`User-Agent: htc-ccb/<version> (+https://github.com/bbockelm/golang-ccb)`.
+A redirect from https to http is refused.
+
+When it checks:
+
+- Each broker picks a random time of day (of week, for the organizations
+  file) when it starts, and checks at that time plus up to an hour of
+  jitter, at least half an interval after its last check.
+- A broker that starts with intact files checked within the interval does
+  not fetch until its next scheduled check. One that starts with none, or
+  with stale or damaged ones, first checks one to eleven minutes after
+  starting.
+- After a network error, a 408, 429 or 5xx response, or a write that
+  failed, it retries after a random wait of up to 5 minutes, doubling with
+  each failure in a row up to 12 hours (at least a minute each time), and
+  never before a `Retry-After` the server sent. A success resets it.
+- After any other 4xx, or a file it refused, it waits for its next
+  scheduled check.
+- The failure count and the time of the last attempt are kept across
+  restarts, so a broker that restarts often does not fetch more often.
+- One request is in flight at a time.
+
+Each file is checked before it is used: it must decompress in full, parse,
+have prefixes of its family (or, for the organizations file, AS numbers
+that name an organization), and have at least half as many as the file it
+would replace. A refused file is logged, counted as a failure, and not
+downloaded again; the broker waits for a newer one.
+
+What it keeps, in the download directory:
+
+| File | Contents |
+|---|---|
+| `pfx2as-v4.gz`, `pfx2as-v6.gz`, `as2org.gz` | The files in use, with the server's modification time. |
+| `pfx2as-v4.prev.gz`, `pfx2as-v6.prev.gz`, `as2org.prev.gz` | The files they replaced. |
+| `state.json` | Where each file came from, the server's validators, its SHA-256, and the time of the last attempt and the last success. |
+
+A new file is written to a temporary file in the directory, flushed to disk
+and renamed into place, so the files in use are never partly written.
+
+At startup, and on reconfig, the broker loads the files in the directory
+before it downloads anything. If a current file does not load it uses the
+previous one, logs `downloaded prefix-to-AS file did not load; using the
+previous download` (or `AS organization file did not load; using the
+previous one`), counts the failure, and fetches again soon. After a download
+it loads the new file at once; no reconfig is needed, and rate-limit state
+is kept.
+
+A broker with no files and no network starts without them. Classes that
+list ASNs then match no source, and the broker logs `prefix-to-AS data not
+downloaded yet; network classes that list ASNs match no source until it
+is`. Failed downloads are logged at warning level once an hour at most, and
+counted in the collector ad ([MONITORING.md](MONITORING.md)).
+
+`CCB_LIMIT_ASN_FILES` and the download together build one table from both;
+a file of your own can add prefixes the public data lacks.
+
+#### A mirror
+
+Point the broker at a copy of the directories, served over http or https
+with the same layout: `pfx2as-creation.log` and the files it lists, and
+`latest.as-org2info.txt.gz`.
+
+```
+CCB_LIMIT_ASN_DOWNLOAD_URL_V4  = https://mirror.example.org/routeviews-prefix2as
+CCB_LIMIT_ASN_DOWNLOAD_URL_V6  = https://mirror.example.org/routeviews6-prefix2as
+CCB_LIMIT_ASN_ORG_DOWNLOAD_URL = https://mirror.example.org/as-organizations
+```
+
+#### Turning it off
+
+```
+CCB_LIMIT_ASN_DOWNLOAD     = false
+CCB_LIMIT_ASN_ORG_DOWNLOAD = false
+```
+
+`CCB_LIMIT_ASN_ORG_DOWNLOAD` follows `CCB_LIMIT_ASN_DOWNLOAD` unless set.
+Turning a download off drops its table.
 
 ### The files
 
-Each line of a file is one prefix and its origin, tab-separated:
+Each line of a prefix-to-AS file is one prefix and its origin,
+tab-separated:
 
 ```
 192.0.2.0	24	64496
@@ -206,12 +334,19 @@ no line that parses, fails the load.
 A full IPv4 and IPv6 table takes about 20 MB of memory and under a second to
 load. A lookup takes well under a microsecond.
 
-### Keeping the files current
+The AS Organizations file has two sections, each introduced by a
+`# format:` line naming its `|`-separated fields: AS records (`aut`, the AS
+number, and `org_id`) and organization records (`org_id`, `org_name`,
+`country`). htc-ccb keeps each AS number's organization name and country.
 
-The files' directory lists them in `pfx2as-creation.log`, one per line:
-a sequence number, a Unix time, and the file's path relative to the
-directory. A daily cron job can fetch the newest, check it, and rename it
-into place, so the broker never reads a half-written file:
+### Keeping the files yourself
+
+For a broker without outbound access, fetch the prefix-to-AS files
+elsewhere and name them in `CCB_LIMIT_ASN_FILES`. The files' directory
+lists them in `pfx2as-creation.log`, one per line: a sequence number, a Unix
+time, and the file's path relative to the directory. A daily cron job can
+fetch the newest, check it, and rename it into place, so the broker never
+reads a half-written file:
 
 ```sh
 #!/bin/sh
@@ -241,7 +376,6 @@ on the host.
 ### Configuration
 
 ```
-CCB_LIMIT_ASN_FILES = /var/lib/condor/pfx2as/v4.pfx2as.gz, /var/lib/condor/pfx2as/v6.pfx2as.gz
 CCB_LIMIT_CLASSES = POOL
 
 # The pool's sites and their providers.
@@ -265,6 +399,9 @@ CCB_LIMIT_POOL_MAX_REGISTRATIONS_CLASS = 0
 CCB_LIMIT_POOL_MAX_SPLICES_CLASS = 0
 ```
 
+With files of your own, add
+`CCB_LIMIT_ASN_FILES = /var/lib/condor/pfx2as/v4.pfx2as.gz, /var/lib/condor/pfx2as/v6.pfx2as.gz`.
+
 AS numbers may be written `AS64496` or `64496`. Lookups follow these rules:
 
 - A CIDR network wins over an ASN. A source in any class's
@@ -278,24 +415,29 @@ AS numbers may be written `AS64496` or `64496`. Lookups follow these rules:
 - An AS number may be listed in one class only. htc-ccb refuses a
   configuration that lists one in two.
 - A class needs `CCB_LIMIT_<CLASS>_NETWORKS`, `CCB_LIMIT_<CLASS>_ASNS`, or
-  both. `CCB_LIMIT_<CLASS>_ASNS` without `CCB_LIMIT_ASN_FILES` is an error.
+  both. `CCB_LIMIT_<CLASS>_ASNS` with neither `CCB_LIMIT_ASN_FILES` nor the
+  download is an error.
 
-`CCB_LIMIT_ASN_FILES` without any ASN class is allowed: the lockout logs and
-records then name each source's ASNs.
+Prefix-to-AS data without any ASN class is allowed: the lockout logs and
+records then name each source's ASNs, and the logs the organizations that
+hold them.
 
 ### Loading and reloading
 
 htc-ccb loads the files at startup. On reconfig it rereads them if a file's
 size or modification time has changed, and rebuilds the table only if their
-contents have. Removing `CCB_LIMIT_ASN_FILES` drops the table.
+contents have. Removing `CCB_LIMIT_ASN_FILES`, with the download off, drops
+the table.
 
 If the files cannot be loaded:
 
 - With a table in force, the broker keeps it, applies the rest of the
   reconfigured limits, and logs `prefix-to-AS data not reloaded; keeping the
   table in force` with the files that table came from.
-- With no table in force and a class that lists ASNs, the broker does not
-  start, or the reconfig is refused and the previous policy stays.
+- With no table in force and a class that lists ASNs, a broker that does
+  not download the data does not start, or the reconfig is refused and the
+  previous policy stays. A broker that downloads it starts, or applies the
+  reconfig, without a table, and logs `prefix-to-AS data not loaded`.
 - With no table in force and no class that lists ASNs, the broker logs
   `prefix-to-AS data not loaded`, and starts or applies the reconfig without
   a table.
@@ -307,9 +449,9 @@ A source whose class changes with a new table is treated as a reconfig that
 changes networks treats it: its scores and lockouts move to its new class,
 and a lockout lifts if the new class has that track off.
 
-The collector ad describes the table in use ([MONITORING.md](MONITORING.md)).
-`CCBASNTableDataTime` is the modification time of the oldest file; alert when
-it is more than a few days old:
+The collector ad describes the table in use and the downloads
+([MONITORING.md](MONITORING.md)). `CCBASNTableDataTime` is the modification
+time of the oldest file; alert when it is more than a few days old:
 
 ```sh
 condor_status -subsystem CCB -const 'time() - CCBASNTableDataTime > 3 * 86400'
@@ -463,7 +605,7 @@ and not enforced.
 
 | Message | Level | When |
 |---|---|---|
-| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. With `CCB_LIMIT_ASN_FILES` set, `asn` gives the source's origin ASNs when the lockout started, e.g. `AS64496,AS64497`, here and in the lockout lines below. |
+| `source locked out` | Warn | A lockout starts. Gives the source, class, track, duration, lockout count and what it was scored for, e.g. `probe: non_cedar ×4 (tls ×3, http ×1)`. With prefix-to-AS data loaded, `asn` gives the source's origin ASNs when the lockout started, e.g. `AS64496,AS64497`, here and in the lockout lines below; with the AS Organizations file loaded, `asn_org` names their holders, e.g. `AS64496 Example Networks, Inc. (US)`. |
 | `source would be locked out (observe mode)` | Warn | The same, in observe mode. |
 | `source lockout ended` | Info | A lockout ends, with how many connections it refused. |
 | `source lockout lifted by reconfig` | Info | A reconfig lifted it. |
@@ -488,10 +630,11 @@ chain.
 | `app.ccb.lockout.lifted` | A reconfig lifted a lockout. | `Actor`: `daemon`. `Details.Cause`: `exempt`, `track_off`, `mode_off`, or `rekeyed` when a widened prefix merged two lockouts and the longer one stands; and `Refused`. |
 | `app.ccb.lockout.vouched` | A vouched source reached its threshold. At most hourly per source. | `Details`: `Class`, `Registrations` (held now), `LastVouch`, `Reasons`. |
 
-With `CCB_LIMIT_ASN_FILES` set, each of these records also has
+With prefix-to-AS data loaded, each of these records also has
 `Details.ASNs`, the origin AS numbers of `Peer` when the lockout started (for
 `vouched`, when the record was made), if the table listed it. A reload of the
-table does not change them.
+table does not change them. Records carry the AS numbers only, not the organizations
+that hold them.
 
 A site that wants the kernel to drop locked-out sources can point fail2ban
 at the `app.ccb.lockout.start` records with `Outcome = "enforced"`, using
@@ -565,7 +708,14 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_CLASSES` | | Network class names, letters, digits and `_`. |
 | `CCB_LIMIT_<CLASS>_NETWORKS` | | The class's networks: CIDRs or single addresses. Each class needs this, `_ASNS`, or both. |
 | `CCB_LIMIT_<CLASS>_ASNS` | | The class's origin AS numbers, `AS64496` or `64496`. An AS may be in one class only. |
-| `CCB_LIMIT_ASN_FILES` | | RouteViews prefix-to-AS files, IPv4 and IPv6, gzip-compressed or not. Required for `_ASNS`. |
+| `CCB_LIMIT_ASN_FILES` | | RouteViews prefix-to-AS files of your own, IPv4 and IPv6, gzip-compressed or not. `_ASNS` needs these or the download. |
+| `CCB_LIMIT_ASN_DOWNLOAD` | | Download the prefix-to-AS files from CAIDA and keep them current. Default `true`, unless `CCB_LIMIT_ASN_FILES` is set or `CCB_OUTBOUND_NEXT_HOP` is. |
+| `CCB_LIMIT_ASN_ORG_DOWNLOAD` | | Download CAIDA's AS Organizations file, to name ASNs' holders in log lines. Default: as `CCB_LIMIT_ASN_DOWNLOAD`. |
+| `CCB_LIMIT_ASN_DOWNLOAD_DIR` | | Where the downloads are kept. Default `$(SPOOL)/htc-ccb-asn`. |
+| `CCB_LIMIT_ASN_DOWNLOAD_URL_V4`, `CCB_LIMIT_ASN_DOWNLOAD_URL_V6` | | The prefix-to-AS dataset directories. Default CAIDA's `routeviews-prefix2as` and `routeviews6-prefix2as`. |
+| `CCB_LIMIT_ASN_ORG_DOWNLOAD_URL` | | The AS Organizations dataset directory. Default CAIDA's `as-organizations`. |
+| `CCB_LIMIT_ASN_DOWNLOAD_INTERVAL` | | Seconds between checks for new prefix-to-AS files. Default 86400; at least 3600. |
+| `CCB_LIMIT_ASN_ORG_DOWNLOAD_INTERVAL` | | Seconds between checks for a new AS Organizations file. Default 604800; at least 3600. |
 | `CCB_LIMIT_CONNECT_RATE`, `_BURST` | class | New connections per source. |
 | `CCB_LIMIT_CONNECT_CLASS_RATE`, `_BURST` | class | New connections, whole class. |
 | `CCB_LIMIT_CONNECT_TOTAL_RATE`, `_BURST` | | New connections, broker-wide. |

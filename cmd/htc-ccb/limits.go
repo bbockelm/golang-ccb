@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/logging"
 
@@ -17,8 +19,35 @@ const spliceDescriptorShare = 4
 // brokerLimits reads the rate-limit policy from configuration. When
 // CCB_LIMIT_MAX_SPLICES_TOTAL is unset it is derived from the process's
 // descriptor limit.
-func brokerLimits(cfg *config.Config) (ccbserver.Limits, error) {
-	l, err := ccbserver.LimitsFromConfig(cfg.Get)
+//
+// An inside broker does not download the ASN data unless told to: there
+// is one on every node a tunneling pool reaches, often started fresh with
+// each glidein, and the sources it sees are the daemons beside it.
+func brokerLimits(cfg *config.Config, inside bool) (ccbserver.Limits, error) {
+	get := cfg.Get
+	if inside {
+		set := func(name string) (string, bool) {
+			v, ok := cfg.Get(name)
+			return v, ok && strings.TrimSpace(v) != ""
+		}
+		get = func(name string) (string, bool) {
+			if v, ok := set(name); ok {
+				return v, true
+			}
+			switch {
+			case strings.EqualFold(name, ccbserver.ASNDownloadKnob):
+				return "false", true
+			case strings.EqualFold(name, ccbserver.ASNOrgDownloadKnob):
+				// Unset, it follows the prefix-to-AS download.
+				if v, ok := set(ccbserver.ASNDownloadKnob); ok {
+					return v, true
+				}
+				return "false", true
+			}
+			return cfg.Get(name)
+		}
+	}
+	l, err := ccbserver.LimitsFromConfig(get)
 	if err != nil {
 		return l, err
 	}
@@ -43,7 +72,7 @@ func logLimits(log *logging.Logger, l ccbserver.Limits) {
 // The server reloads CCB_LIMIT_ASN_FILES if they changed, and keeps the
 // table it has if they cannot be loaded.
 func reloadLimits(log *logging.Logger, srv *ccbserver.Server, cfg *config.Config) {
-	l, err := brokerLimits(cfg)
+	l, err := brokerLimits(cfg, srv.Inside())
 	if err == nil {
 		err = srv.SetLimits(l)
 	}
