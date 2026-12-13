@@ -96,6 +96,7 @@ func TestRetryAfterDoesNotOutlastGrace(t *testing.T) {
 		_, _ = w.Write(errorFrame("busy").AppendTo(nil))
 	}))
 	t.Cleanup(hs.Close)
+	dialed := time.Now()
 	c := dial(t, &testServer{url: hs.URL + wscarrier.DefaultPath}, DialConfig{Grace: 30 * time.Second, Hold: time.Second})
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	start := time.Now()
@@ -103,8 +104,9 @@ func TestRetryAfterDoesNotOutlastGrace(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(err), "past this pipe's grace") {
 		t.Errorf("Read returned %v after %s, want the pipe failed on the broker's ask", err, time.Since(start).Round(100*time.Millisecond))
 	}
-	if d := asClient(t, c).BrokerRetryAfter(); d != time.Hour {
-		t.Errorf("the failed pipe reports a Retry-After of %v, want 1h", d)
+	nb := asClient(t, c).BrokerNotBefore()
+	if nb.Before(dialed.Add(time.Hour)) || nb.After(time.Now().Add(time.Hour)) {
+		t.Errorf("the failed pipe says no new session before %v, want an hour after the refusal (after %v)", nb, dialed.Add(time.Hour))
 	}
 }
 

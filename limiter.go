@@ -193,6 +193,36 @@ type bucket struct {
 	lim  *rate.Limiter
 	rate Rate
 	key  bucketKey
+
+	// tail spreads the waits given to refusals on a bucket many sources
+	// share: each is told the time at the tail, which then moves on by one
+	// operation's worth of the rate, so they do not all return at once.
+	tailMu sync.Mutex
+	tail   time.Time
+}
+
+// maxSpreadWait caps the wait a refusal on a shared bucket is given.
+const maxSpreadWait = 5 * time.Minute
+
+// waitFor is how long a refusal at now should wait, delay being when the
+// bucket would admit it: delay itself for a source's own bucket, and the
+// spread time at the tail for a shared one.
+func (b *bucket) waitFor(now time.Time, delay time.Duration) time.Duration {
+	if b.key.scope == scopeSource || !b.rate.Limited() {
+		return delay
+	}
+	b.tailMu.Lock()
+	defer b.tailMu.Unlock()
+	earliest := now.Add(delay)
+	if b.tail.Before(earliest) {
+		b.tail = earliest
+	}
+	if limit := now.Add(maxSpreadWait); b.tail.After(limit) {
+		b.tail = limit
+	}
+	d := b.tail.Sub(now)
+	b.tail = b.tail.Add(time.Duration(float64(time.Second) / b.rate.PerSecond))
+	return d
 }
 
 type countKey struct {
@@ -445,8 +475,14 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	for _, b := range bs {
 		r := b.lim.ReserveN(now, 1)
 		if !r.OK() {
+			// More than the bucket's burst: it never admits this at once.
+			// Come back when one operation's worth has refilled.
 			cancelAll()
-			return l.refuse(kind, b, eps)
+			e := l.refuse(kind, b, eps)
+			if b.rate.Limited() {
+				e.Wait = b.waitFor(now, time.Duration(float64(time.Second)/b.rate.PerSecond))
+			}
+			return e
 		}
 		rs = append(rs, r)
 		if d := r.DelayFrom(now); d > delay || worst == nil {
@@ -456,7 +492,7 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	if delay > maxWait {
 		cancelAll()
 		e := l.refuse(kind, worst, eps)
-		e.Wait = delay
+		e.Wait = worst.waitFor(now, delay)
 		return e
 	}
 	if delay <= 0 {

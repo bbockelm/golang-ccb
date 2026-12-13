@@ -1026,9 +1026,9 @@ authorized, failures over the tunnel count against that address; once it is,
 the address is vouched for, so one healthy glidein behind a site proxy keeps
 the proxy's address from being locked out for the rest. A tunnel refused for
 any of these reasons is answered `503` with `Retry-After`, and the glidein's
-broker opens no new tunnel until that long has passed. The `Retry-After` grows
-with the number of tunnels being refused, so a pool reconnecting after a broker
-restart spreads out.
+broker opens no new tunnel until that long has passed. Refusals for a full
+limit are told times spread at the rate the broker can admit tunnels, so a pool
+reconnecting after a broker restart spreads out.
 
 In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
 requests of up to 1 MiB. It gets the full buffers -- 8 MiB, and 4 MiB requests --

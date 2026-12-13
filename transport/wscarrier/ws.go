@@ -115,9 +115,9 @@ type ListenConfig struct {
 	// Rejected, if set, is told of each carrier request refused for its
 	// credential or its form.
 	Rejected func(remote string, why Rejection)
-	// Pressure sets the Retry-After of refusals for capacity (see Busy). Nil
-	// means one of the listener's own, on the system clock.
-	Pressure *Pressure
+	// Clock is the time the listener's refusal schedules read (see
+	// Schedule); nil means time.Now. For tests.
+	Clock func() time.Time
 	// Mount, if set, builds a handler for the requests on Path that are not
 	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
 	// how a second carrier shares this listener's port, session limits,
@@ -160,9 +160,14 @@ type Admission struct {
 	Admit    func(remote string) (Ticket, error)
 	Screen   func(remote string) error
 	Rejected func(remote string, why Rejection)
-	// Pressure is the listener's: a mounted carrier refusing for capacity
-	// sends the Retry-After it gives (RetryAfterFor).
-	Pressure *Pressure
+	// SessionSchedule and UnauthorizedSchedule are the listener's schedules
+	// for refusals at its session limit and at its limit on pipes not yet
+	// authorized. A mounted carrier refused at either sends the Retry-After
+	// it gives -- for an Admit refusal that is Busy, UnauthorizedSchedule's,
+	// through RetryAfterFor -- and tells it how long each place it held was
+	// held.
+	SessionSchedule      *Schedule
+	UnauthorizedSchedule *Schedule
 	// Deliver hands an established pipe to Accept, blocking until it is taken.
 	// It fails, and the caller still owns the pipe, when the listener is
 	// closing or ctx ends first.
@@ -230,11 +235,10 @@ func Busy(err error) bool {
 }
 
 // RetryAfterFor is the Retry-After for a refusal with err: for a refusal for
-// capacity (Busy), the one p gives as it counts the refusal; otherwise
-// RetryAfterOf.
-func RetryAfterFor(p *Pressure, err error) time.Duration {
+// capacity (Busy), the one s schedules; otherwise RetryAfterOf.
+func RetryAfterFor(s *Schedule, err error) time.Duration {
 	if Busy(err) {
-		return p.Refuse()
+		return s.Refuse()
 	}
 	return RetryAfterOf(err)
 }
@@ -252,14 +256,22 @@ func RetryAfterOf(err error) time.Duration {
 	return DefaultRetryAfter
 }
 
-// ParseRetryAfter reads a Retry-After given in seconds, as the carrier
-// listener sends it, capped at MaxRetryAfter; 0 when there is none.
+// ParseRetryAfter reads a Retry-After, in seconds or as an HTTP date,
+// capped at MaxRetryAfter; 0 when there is none or it has passed.
 func ParseRetryAfter(h http.Header) time.Duration {
-	secs, err := strconv.ParseInt(strings.TrimSpace(h.Get("Retry-After")), 10, 64)
-	if err != nil || secs <= 0 {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
 		return 0
 	}
-	return time.Duration(min(secs, int64(MaxRetryAfter/time.Second))) * time.Second
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil {
+		return time.Duration(min(secs, uint64(MaxRetryAfter/time.Second))) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		return MaxRetryAfter // all digits, too large to hold
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return min(max(time.Until(t), 0), MaxRetryAfter)
+	}
+	return 0
 }
 
 // SetRetryAfter sets a response's Retry-After to d in whole seconds, rounded
@@ -369,9 +381,9 @@ type Listener struct {
 	// authReadLimit is the read limit once a pipe's peer is authorized.
 	authReadLimit int64
 
-	admit    func(remote string) (Ticket, error)
-	rejected func(remote string, why Rejection)
-	pressure *Pressure
+	admit                     func(remote string) (Ticket, error)
+	rejected                  func(remote string, why Rejection)
+	sessionSched, unauthSched *Schedule
 }
 
 // UnauthorizedLimit is how many pipes whose peers are not yet authorized a
@@ -418,15 +430,13 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		perSource:    make(map[string]int),
 		admit:        cfg.Admit,
 		rejected:     cfg.Rejected,
-		pressure:     cfg.Pressure,
-	}
-	if l.pressure == nil {
-		l.pressure = NewPressure(nil)
 	}
 	l.maxUnauthorized = UnauthorizedLimit(maxSessions)
 	if cfg.MaxUnauthorized > 0 {
 		l.maxUnauthorized = cfg.MaxUnauthorized
 	}
+	l.sessionSched = NewSchedule(cfg.Clock, maxSessions)
+	l.unauthSched = NewSchedule(cfg.Clock, l.maxUnauthorized)
 	l.authReadLimit = -1 // unlimited: an authorized peer, yamux-bounded
 	if cfg.ReadLimit > 0 {
 		l.authReadLimit = cfg.ReadLimit
@@ -435,21 +445,22 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 	mux.HandleFunc(path, l.handle)
 	if cfg.Mount != nil {
 		l.mounted = cfg.Mount(Admission{
-			Path:             path,
-			Verify:           cfg.Verify,
-			ReadLimit:        readLimit,
-			MaxSessions:      maxSessions,
-			Available:        l.available,
-			HoldUnauthorized: l.holdUnauthorized,
-			FreeUnauthorized: l.freeUnauthorized,
-			Acquire:          l.acquire,
-			Release:          l.release,
-			Admit:            cfg.Admit,
-			Screen:           cfg.Screen,
-			Rejected:         cfg.Rejected,
-			Pressure:         l.pressure,
-			Deliver:          l.deliver,
-			Done:             ctx.Done(),
+			Path:                 path,
+			Verify:               cfg.Verify,
+			ReadLimit:            readLimit,
+			MaxSessions:          maxSessions,
+			Available:            l.available,
+			HoldUnauthorized:     l.holdUnauthorized,
+			FreeUnauthorized:     l.freeUnauthorized,
+			Acquire:              l.acquire,
+			Release:              l.release,
+			Admit:                cfg.Admit,
+			Screen:               cfg.Screen,
+			Rejected:             cfg.Rejected,
+			SessionSchedule:      l.sessionSched,
+			UnauthorizedSchedule: l.unauthSched,
+			Deliver:              l.deliver,
+			Done:                 ctx.Done(),
 		})
 		// Everything below the path goes to the mounted handler. A path that
 		// already ends in "/" is itself that subtree pattern, and handle
@@ -488,7 +499,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	// the token check.
 	ticket, err := AdmitPipe(l.admit, r.RemoteAddr)
 	if err != nil {
-		SetRetryAfter(w.Header(), RetryAfterFor(l.pressure, err))
+		SetRetryAfter(w.Header(), RetryAfterFor(l.unauthSched, err))
 		http.Error(w, "carrier pipe refused: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -518,17 +529,18 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	source := SourceOf(r)
 	if !l.acquire(source) {
 		ticket.Done()
-		SetRetryAfter(w.Header(), l.pressure.Refuse())
+		SetRetryAfter(w.Header(), l.sessionSched.Refuse())
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
 		return
 	}
 	if !l.holdUnauthorized() {
 		ticket.Done()
 		l.release(source)
-		SetRetryAfter(w.Header(), l.pressure.Refuse())
+		SetRetryAfter(w.Header(), l.unauthSched.Refuse())
 		http.Error(w, "too many carrier sessions not yet authorized", http.StatusServiceUnavailable)
 		return
 	}
+	admitted := l.sessionSched.Now()
 	released := false
 	defer func() {
 		if !released {
@@ -544,7 +556,11 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	// NetConn lifts the read limit, so it is set after.
 	nc := websocket.NetConn(l.ctx, c, websocket.MessageBinary)
-	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), release: func() { l.release(source) }, ticket: ticket}
+	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), ticket: ticket}
+	wc.release = func() {
+		l.release(source)
+		l.sessionSched.Held(l.sessionSched.Now().Sub(admitted))
+	}
 	if l.verify != nil {
 		wc.authorized.Store(true)
 		c.SetReadLimit(l.authReadLimit)
@@ -556,7 +572,10 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		c.SetReadLimit(limit)
 		wc.onAuthorize = func() { c.SetReadLimit(l.authReadLimit) }
-		wc.freeUnauthorized = l.freeUnauthorized
+		wc.freeUnauthorized = func() {
+			l.freeUnauthorized()
+			l.unauthSched.Held(l.unauthSched.Now().Sub(admitted))
+		}
 	}
 	released = true // wc owns the slot from here
 	select {

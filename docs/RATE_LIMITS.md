@@ -98,15 +98,21 @@ Requests within an established HTTPS carrier session are not admitted again.
 |---|---|
 | The source is locked out | 503, `Retry-After`: the time left on the lockout |
 | Connections per source, class and broker-wide (`CCB_LIMIT_CONNECT_*`) | 503, `Retry-After`: the time until the rate admits it |
-| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` by refusal rate (below) |
-| Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` by refusal rate |
+| Pending per source (`CCB_LIMIT_MAX_PENDING`) | 503, `Retry-After` from the source's schedule (below) |
+| Pipes not yet authorized per source (`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, off by default) | 503, `Retry-After` from the source's schedule |
 
-A refusal because a limit on what is held at once is full -- these, and the
-carrier's own session and not-yet-authorized limits -- carries a `Retry-After`
-of one second plus one more for every five such refusals a second over the
-last ten seconds, up to a minute. When every inside broker reconnects at once,
-those refused later are told to wait longer. Inside brokers wait at least the
-`Retry-After` before opening another pipe.
+A refusal because a limit on what is held at once is full is given a time on
+that limit's schedule: the first refusal is told one second, and each later
+one a little more, at the rate the limit can admit pipes -- its size over how
+long a place in it has lately been held -- so that when every inside broker
+reconnects at once they are told to come back spread over the time the
+broker needs, at most five minutes. The carrier's session limit and its
+limit on pipes not yet authorized each have their own schedule; a source's
+own caps (the two above) have one per source, so one source's refusals do
+not set any other source's `Retry-After`. A refusal on a connect rate a
+class or the whole broker shares is likewise given times spread at that
+rate. Inside brokers wait at least the `Retry-After` before opening another
+pipe.
 
 A pipe is pending, and not yet authorized, until a command over it is
 authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`), or until

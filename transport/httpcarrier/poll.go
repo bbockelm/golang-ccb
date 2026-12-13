@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -162,11 +161,10 @@ func brokerRetryAfter(err error) time.Duration {
 	return 0
 }
 
-// retryWait is how long to wait for a Retry-After of d: d, and up to half as
-// long again so that peers refused together do not return together. Never
-// less than d: the broker's Retry-After is a minimum.
+// retryWait is how long to wait for a Retry-After of d: d, which is a
+// minimum, and wscarrier.RetryJitter more.
 func retryWait(d time.Duration) time.Duration {
-	return d + rand.N(d/2+1)
+	return d + wscarrier.RetryJitter(d)
 }
 
 // final reports whether retrying cannot help: the broker itself refused.
@@ -204,6 +202,7 @@ type client struct {
 	wg     sync.WaitGroup
 
 	lastOK     atomic.Int64 // unix nanos of the last successful exchange
+	refusedAt  atomic.Int64 // unix nanos of the last refusal with a Retry-After
 	failures   atomic.Int64 // exchanges that failed and were retried
 	advertised atomic.Uint64
 
@@ -478,10 +477,18 @@ func (c *client) closing() {
 	}()
 }
 
-// BrokerRetryAfter is how long the broker asked this node to wait before
-// opening another session, when the pipe failed on a request the broker
-// refused with a Retry-After; 0 otherwise.
-func (c *client) BrokerRetryAfter() time.Duration { return brokerRetryAfter(c.failure()) }
+// BrokerNotBefore is when the broker said this node may open another
+// session, when the pipe failed on a request the broker refused with a
+// Retry-After: the time of that refusal plus its Retry-After. Zero
+// otherwise.
+func (c *client) BrokerNotBefore() time.Time {
+	ask := brokerRetryAfter(c.failure())
+	at := c.refusedAt.Load()
+	if ask <= 0 || at == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, at).Add(ask)
+}
 
 func (c *client) markOK() { c.lastOK.Store(time.Now().UnixNano()) }
 
@@ -517,11 +524,13 @@ func (c *client) retry(what string, err error, backoff *time.Duration) bool {
 		// for a SYN. If that is past Grace, the pipe fails now, carrying the
 		// broker's ask for whoever dials the next one.
 		if ask > c.cfg.Grace-since {
+			c.refusedAt.Store(time.Now().UnixNano())
 			c.fail(fmt.Errorf("httpcarrier: the broker asked for %s before the next request, past this pipe's grace: %w", ask, err))
 			c.cancel()
 			return false
 		}
-		wait = max(retryWait(ask), ask)
+		c.refusedAt.Store(time.Now().UnixNano())
+		wait = retryWait(ask)
 	}
 	// Never wait past Grace: the pipe fails then, whatever the broker asked.
 	wait = max(min(wait, c.cfg.Grace-since), 0)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -270,37 +271,37 @@ func staticVerifier(good string) TokenVerifier {
 	}
 }
 
-// Refusals for capacity -- the session limit, or an Admit refusal that is
-// Busy -- get a Retry-After that grows with how many are refused.
-func TestBusyRetryAfterGrows(t *testing.T) {
+// Refusals for capacity are given times spread on the listener's schedule
+// for the limit that refused them: at the session limit, the session
+// schedule; for an Admit refusal that is Busy, the schedule for pipes not
+// yet authorized.
+func TestBusyRetryAfterIsScheduled(t *testing.T) {
 	clk := newFakeClock()
 	ra := newRecordingAdmit()
-	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, MaxSessions: 1, Admit: ra.admit, Pressure: NewPressure(clk.now)})
+	ln, base := listenLocal(t, ListenConfig{AllowUnauthenticated: true, MaxSessions: 1, Admit: ra.admit, Clock: clk.now})
 	c, err := dialUnauth(t, base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { go c.Close() }()
 	acceptOne(t, ln)
-	var first, last string
-	for i := range 150 {
+	// One place, no hold measured yet: the schedule's floor rate.
+	gap := spacing(minAdmitRate)
+	for i := range 20 {
 		a := upgradeRequest(t, base, "")
 		if a.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("upgrade %d past the session limit got %d", i, a.StatusCode)
 		}
-		if i == 0 {
-			first = a.Header.Get("Retry-After")
+		d := time.Second + time.Duration(i)*gap
+		if got, want := a.Header.Get("Retry-After"), strconv.FormatInt(int64((d+time.Second-1)/time.Second), 10); got != want {
+			t.Fatalf("refusal %d: Retry-After %q, want %q", i, got, want)
 		}
-		last = a.Header.Get("Retry-After")
-	}
-	if first != "1" || last != "4" {
-		t.Fatalf("Retry-After went from %q to %q over 150 refusals in an instant, want 1 to 4", first, last)
 	}
 	ra.mu.Lock()
 	ra.refuse = busyErr{}
 	ra.mu.Unlock()
-	if a := upgradeRequest(t, base, ""); a.Header.Get("Retry-After") != "4" {
-		t.Fatalf("a busy Admit refusal got Retry-After %q, want 4", a.Header.Get("Retry-After"))
+	if a := upgradeRequest(t, base, ""); a.Header.Get("Retry-After") != "1" {
+		t.Fatalf("a busy Admit refusal got Retry-After %q, want 1 from the unauthorized schedule", a.Header.Get("Retry-After"))
 	}
 }
 
@@ -331,3 +332,11 @@ func TestDialReportsBrokerRetryAfter(t *testing.T) {
 		t.Fatalf("Dial = %v (%+v), want a Retry-After of 30s that is not the broker's", err, de)
 	}
 }
+
+// fakeClock is a clock the test moves.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func newFakeClock() *fakeClock { return &fakeClock{t: time.Unix(1_800_000_000, 0)} }
