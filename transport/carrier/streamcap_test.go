@@ -99,9 +99,11 @@ func TestRefusedStreamOverrun(t *testing.T) {
 // CEDAR client does (send its command, read, close when the broker closes
 // it), is not reported and does not close the pipe, however long the
 // refused streams take to be closed: on a real path every client reads its
-// refusal a round trip after the whole burst was sent.
+// refusal a round trip after the whole burst was sent. The burst is larger
+// than maxRefusedDraining, so part of it waits in yamux's backlog until the
+// first refused streams are closed, but no larger than that backlog can hold.
 func TestBurstOfWellBehavedStreams(t *testing.T) {
-	const capN, burst = DefaultUnauthorizedStreams, 600
+	const capN, burst = DefaultUnauthorizedStreams, DefaultUnauthorizedStreams + maxRefusedDraining + 200
 	b := newFirstBytesBroker(t, false, false, WithUnauthorizedStreams(capN))
 	d, pipe := b.dial(t)
 	b.timers.await(t)
@@ -140,13 +142,16 @@ func TestBurstOfWellBehavedStreams(t *testing.T) {
 	for range capN {
 		held = append(held, <-accepted)
 	}
-	waitFor(t, "the burst to be refused", func() bool { return int(b.refused.Load()) == burst-capN })
+	waitFor(t, "the first refused streams", func() bool { return int(b.refused.Load()) == maxRefusedDraining })
 	close(release)
 	waitFor(t, "the refused streams' peers to close them", func() bool { return eofs.Load() == burst-capN })
 	for _, c := range held {
 		_ = c.Close()
 	}
 	wg.Wait()
+	if n := b.refused.Load(); int(n) != burst-capN {
+		t.Fatalf("%d of the burst refused, want %d", n, burst-capN)
+	}
 	if n := b.overrun.Load(); n != 0 || pipe.(*trackedPipe).closed.Load() {
 		t.Fatalf("a burst of %d well-behaved streams was reported (Overrun %d) or closed the pipe (%v)",
 			burst, n, pipe.(*trackedPipe).closed.Load())

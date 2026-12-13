@@ -79,6 +79,9 @@ type Server struct {
 	// a full used set, less those places freed since: each is told the time
 	// the next one frees.
 	usedWaiting int
+	// starts limits how often each source starts sessions, so one source
+	// cannot fill used.
+	starts *sourceStarts
 }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
@@ -98,6 +101,7 @@ func Handler(cfg ServerConfig) *Server {
 	}
 	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
 	s.sched = wscarrier.NewReleaseSchedule(cfg.Admission.Now, s.maxSessions)
+	s.starts = newSourceStarts(usedIDLimit(s.maxSessions))
 	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
@@ -317,6 +321,11 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
 		return
 	}
+	if wait, ok := s.startRoom(startSource(r), time.Now()); !ok {
+		wscarrier.SetRetryAfter(w.Header(), wait)
+		refuse(w, http.StatusServiceUnavailable, (&sourceBusyError{wait}).Error())
+		return
+	}
 	id := newSessionID(time.Now().Add(sessionIDLifetime))
 	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: s.sessionKey(id[:])}
 	w.Header().Set("Content-Type", contentType)
@@ -401,6 +410,26 @@ func (e *usedFullError) Error() string {
 }
 func (e *usedFullError) RetryAfter() time.Duration { return e.wait }
 
+// sourceBusyError is a first request from a source that has started as many
+// sessions as it may for now (sourceStarts); it may try again in wait.
+type sourceBusyError struct{ wait time.Duration }
+
+func (e *sourceBusyError) Error() string {
+	return "too many new HTTPS carrier sessions from this address"
+}
+func (e *sourceBusyError) RetryAfter() time.Duration { return e.wait }
+
+// startRoom reports whether src may start a session at now, and if not, the
+// Retry-After it is told.
+func (s *Server) startRoom(src string, now time.Time) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.starts.room(src, now) {
+		return 0, true
+	}
+	return s.starts.refuse(src, now), false
+}
+
 // refusedError is a first request Admission.Admit refused.
 type refusedError struct{ err error }
 
@@ -428,6 +457,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	default:
 	}
 	source := wscarrier.SourceOf(r)
+	starter := startSource(r)
 	s.mu.Lock()
 	if sess := s.sessions[id]; sess != nil {
 		s.mu.Unlock()
@@ -441,6 +471,11 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		wait := s.usedFullWait(now)
 		s.mu.Unlock()
 		return nil, &usedFullError{wait} // until some used IDs expire
+	}
+	if !s.starts.room(starter, now) {
+		wait := s.starts.refuse(starter, now)
+		s.mu.Unlock()
+		return nil, &sourceBusyError{wait}
 	}
 	s.mu.Unlock()
 	// Admission runs once per session, at its first request, and outside the
@@ -466,6 +501,12 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 		s.mu.Unlock()
 		ticket.Done()
 		return nil, &usedFullError{wait}
+	}
+	if !s.starts.room(starter, now) {
+		wait := s.starts.refuse(starter, now)
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, &sourceBusyError{wait}
 	}
 	if len(s.sessions) >= s.maxSessions {
 		s.mu.Unlock()
@@ -521,6 +562,7 @@ func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.
 	}
 	s.sessions[id] = sess
 	s.used.add(id, expiry)
+	s.starts.take(starter, now)
 	s.mu.Unlock()
 	go func() {
 		if err := s.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
@@ -601,6 +643,9 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body i
 			case errors.Is(err, errBusy):
 				wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
+			case errors.As(err, new(*sourceBusyError)):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+				refuse(w, http.StatusServiceUnavailable, err.Error())
 			default:
 				unknown()
 			}
@@ -1011,6 +1056,8 @@ func (s *Server) janitor() {
 			}
 			freed := s.used.prune(now)
 			s.usedWaiting = max(s.usedWaiting-freed, 0)
+			s.used.prune(now)
+			s.starts.sweep(now)
 			s.mu.Unlock()
 			for _, sess := range stale {
 				s.remove(sess, errSessionExpired)
