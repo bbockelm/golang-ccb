@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -147,6 +148,33 @@ func (st *blockState) advance(h int64) {
 		}
 	}
 	st.succHour = h
+}
+
+// savedSuccesses is the ring as the file keeps it: the hours of the last
+// trustDemoteWindow with successes, oldest first.
+func (st *blockState) savedSuccesses(now time.Time) []trustFileHour {
+	st.advance(unixHour(now))
+	var out []trustFileHour
+	for h := st.succHour - 23; h <= st.succHour; h++ {
+		if c := st.succ[((h%24)+24)%24]; c > 0 {
+			out = append(out, trustFileHour{Hour: h, Count: c})
+		}
+	}
+	return out
+}
+
+// loadSuccesses fills the ring from the file's hours: an hour in the future
+// counts as now's, and one more than a day old not at all.
+func (st *blockState) loadSuccesses(hours []trustFileHour, now time.Time) {
+	st.succ, st.succHour = [24]uint32{}, unixHour(now)
+	for _, e := range hours {
+		h := min(e.Hour, st.succHour)
+		if st.succHour-h >= 24 {
+			continue
+		}
+		i := ((h % 24) + 24) % 24
+		st.succ[i] = uint32(min(uint64(st.succ[i])+uint64(e.Count), math.MaxUint32))
+	}
 }
 
 // successes counts the successes in the last trustDemoteWindow.
@@ -643,6 +671,14 @@ type trustFileBlock struct {
 	// Lockouts are the block's lockouts in the last day, for the rules
 	// that demote it and learn it again.
 	Lockouts []trustFileLockout `json:"lockouts,omitempty"`
+	// Successes are the block's authorizations of the last day, counted
+	// per hour, so a restart does not leave its lockouts unanswered.
+	Successes []trustFileHour `json:"successes,omitempty"`
+}
+
+type trustFileHour struct {
+	Hour  int64  `json:"hour"` // Unix time / 3600
+	Count uint32 `json:"count"`
 }
 
 type trustFileLockout struct {
@@ -710,6 +746,7 @@ func (t *trustStore) load(path string) (int, error) {
 		}
 		sort.Slice(st.lockouts, func(i, j int) bool { return st.lockouts[i].at.Before(st.lockouts[j].at) })
 		st.pruneLockouts(now)
+		st.loadSuccesses(fb.Successes, now)
 		if st.known && now.Sub(st.lastSuccess) > trustForgetAfter {
 			continue
 		}
@@ -757,6 +794,7 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 		for _, n := range st.lockouts {
 			fb.Lockouts = append(fb.Lockouts, trustFileLockout{At: n.at.Unix(), Source: n.source})
 		}
+		fb.Successes = st.savedSuccesses(now)
 		tf.Blocks = append(tf.Blocks, fb)
 	}
 	path, log := t.path, t.log

@@ -984,8 +984,8 @@ by renaming a new file into place: at the next minute after a block is
 learned, demoted or forgotten, hourly when only the times of the last
 authorizations have changed, and at shutdown, which waits up to ten seconds
 for it. A file that cannot be read is logged, and the broker starts with no
-known blocks. The file keeps each block's lockouts of the last day, so a
-demotion survives a restart. Times in the file that lie in the future, from
+known blocks. The file keeps each block's lockouts and authorizations of
+the last day, so a restart neither undoes a demotion nor makes one. Times in the file that lie in the future, from
 a clock that was wrong, are read as now. Temporary files an interrupted save
 left beside it (`htc-ccb-trust.json.tmp-` and digits) are removed at
 startup.
