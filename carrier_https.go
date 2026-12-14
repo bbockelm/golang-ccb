@@ -12,11 +12,11 @@ import (
 // It starts at httpsStartAllowance, and earns more: its allowance doubles
 // each time one of its HTTPS sessions is authorized as a real identity, up
 // to its class's ClassLimits.HTTPSSessions; halves for each hour without
-// such an authorization, down to the start; and, when one of its sessions is
-// closed for not being authorized in time (the probation or the first-bytes
-// deadline), goes back to the start more than the sessions it holds
-// authorized, so one expiry does not shut out a source that is mostly
-// working.
+// such an authorization, down to the start more than the sessions it holds
+// authorized; and, when one of its sessions is closed for not being
+// authorized in time (the probation or the first-bytes deadline), falls to
+// that floor, if it is above it. A source that is mostly working is never
+// shut out by its own decay or by one expiry.
 //
 // A source in a known block is held to nothing of its own until the HTTPS
 // session limit is three quarters full: a site behind one TLS-intercepting
@@ -49,15 +49,17 @@ type httpsAllowance struct {
 	since               time.Time // the last authorization, or the last halving since
 }
 
-// current is the allowance at now, halved for each httpsAllowanceDecay since
-// the last authorization, never below start.
-func (h *httpsAllowance) current(now time.Time, start int) int {
+// current is the allowance at now, at least start, halved for each
+// httpsAllowanceDecay since the last authorization while above floor, and
+// never by decay to below it.
+func (h *httpsAllowance) current(now time.Time, start, floor int) int {
 	if h.limit <= start {
 		h.limit, h.since = start, now
 		return start
 	}
-	for h.limit > start && now.Sub(h.since) >= httpsAllowanceDecay {
-		h.limit = max(h.limit/2, start)
+	floor = max(floor, start)
+	for h.limit > floor && now.Sub(h.since) >= httpsAllowanceDecay {
+		h.limit = max(h.limit/2, floor)
 		h.since = h.since.Add(httpsAllowanceDecay)
 	}
 	return h.limit
@@ -66,6 +68,14 @@ func (h *httpsAllowance) current(now time.Time, start int) int {
 // startAllowance is where an unknown source's allowance starts, for a class
 // cap of c.
 func startAllowance(c int) int { return min(httpsStartAllowance, c) }
+
+// floor is the least the allowance of an unknown source with allowance h
+// falls to, for a class cap of c: the start more than the sessions it holds
+// authorized, so a source that is mostly working is never shut out by its
+// own decay.
+func (h *httpsAllowance) floor(c int) int {
+	return min(c, max(startAllowance(c), h.authHeld+httpsStartAllowance))
+}
 
 // holdHTTPSLocked takes a place for an HTTPS session from key, of class c,
 // or refuses it: over the source's allowance, or, under pressure, over the
@@ -129,11 +139,10 @@ func (a *pipeAdmitter) httpsAllowanceLocked(c *compiledClass, h *httpsAllowance,
 		return 0, false
 	}
 	if unknown {
-		start := startAllowance(classCap)
 		if h == nil {
-			return start, true
+			return startAllowance(classCap), true
 		}
-		return min(h.current(now, start), classCap), true
+		return min(h.current(now, startAllowance(classCap), h.floor(classCap)), classCap), true
 	}
 	if a.maxHTTPS <= 0 || !overPressure(int64(a.httpsTotal+1), int64(a.maxHTTPS)) {
 		return 0, false
@@ -205,14 +214,13 @@ func (a *pipeAdmitter) authorizedHTTPS(t *pipeTicket) {
 	if classCap <= 0 {
 		return
 	}
-	start := startAllowance(classCap)
-	h.limit = min(max(h.current(now, start), start)*2, classCap)
+	h.limit = min(h.current(now, startAllowance(classCap), h.floor(classCap))*2, classCap)
 	h.since = now
 }
 
 // failedHTTPS starts the allowance of the source of t again, if t is an HTTPS
-// session closed for not being authorized in time: at the start, more than
-// the sessions the source holds authorized.
+// session closed for not being authorized in time: down to the start more
+// than the sessions the source holds authorized, never up.
 func (a *pipeAdmitter) failedHTTPS(t *pipeTicket) {
 	t.mu.Lock()
 	https := t.https
@@ -220,11 +228,14 @@ func (a *pipeAdmitter) failedHTTPS(t *pipeTicket) {
 	if !https {
 		return
 	}
+	classCap := a.lim.policy().classify(t.ep.addr).lim.HTTPSSessions
 	now := a.clock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if h := a.https[t.unauthKey]; h != nil {
-		h.limit, h.since = h.authHeld+httpsStartAllowance, now
+	if h := a.https[t.unauthKey]; h != nil && classCap > 0 {
+		cur := h.current(now, startAllowance(classCap), h.floor(classCap))
+		h.limit = max(startAllowance(classCap), min(cur, h.authHeld+httpsStartAllowance))
+		h.since = now
 	}
 	a.lim.refusals.stats.inc(statHTTPSAllowanceResets)
 }
@@ -237,7 +248,7 @@ func (a *pipeAdmitter) sweepHTTPSLocked(now time.Time) {
 	}
 	a.httpsSwept = now
 	for k, h := range a.https {
-		if h.held == 0 && h.current(now, httpsStartAllowance) <= httpsStartAllowance {
+		if h.held == 0 && h.current(now, httpsStartAllowance, httpsStartAllowance) <= httpsStartAllowance {
 			delete(a.https, k)
 		}
 	}
@@ -251,7 +262,7 @@ func (a *pipeAdmitter) httpsRaised() int {
 	defer a.mu.Unlock()
 	n := 0
 	for _, h := range a.https {
-		if h.current(now, httpsStartAllowance) > httpsStartAllowance {
+		if h.current(now, httpsStartAllowance, httpsStartAllowance) > httpsStartAllowance {
 			n++
 		}
 	}

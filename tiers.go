@@ -36,8 +36,9 @@ import (
 // before authorization, and of the carrier listener's limit on pipes not yet
 // authorized. Only unknown sources are refused at it, so a lockout of any
 // source halves its key's budget, down to a sixteenth, whether or not the
-// key has known blocks: they are admitted whatever the budget. It doubles
-// back for each hour without one.
+// key has known blocks: they are admitted whatever the budget. A key with a
+// known block is halved at most twice (to a quarter), one with none at most
+// four times (to a sixteenth). It doubles back for each hour without one.
 //
 // These refusals are for capacity: they never score.
 
@@ -64,8 +65,13 @@ func unknownSlice(c int64, share int) int64 {
 
 // Per-ASN budgets.
 const (
-	// maxASNShrink is how many times a budget may be halved.
-	maxASNShrink = 4
+	// maxASNShrink is how many times a budget may be halved, and
+	// maxKnownASNShrink how many times one whose key has known blocks may
+	// be: a large shared network (a cloud provider's) is locked out of
+	// somewhere all the time, and a site there not yet known shares its
+	// budget with every unknown source in it.
+	maxASNShrink      = 4
+	maxKnownASNShrink = 2
 	// asnRecovery is how long after its last shrink a budget doubles back.
 	asnRecovery = time.Hour
 	// minASNPending and minASNBytes are the least a shrunk budget allows.
@@ -126,8 +132,9 @@ func (s *asnShrinks) level(k string, now time.Time) int {
 	return s.levelLocked(k, now)
 }
 
-// shrink halves k's budget once more, and returns its level.
-func (s *asnShrinks) shrink(k string, now time.Time) int {
+// shrink halves k's budget once more, to at most limit halvings, and
+// returns its level.
+func (s *asnShrinks) shrink(k string, now time.Time, limit int) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.m == nil {
@@ -139,9 +146,11 @@ func (s *asnShrinks) shrink(k string, now time.Time) int {
 		sh = &asnShrink{}
 		s.m[k] = sh
 	}
-	sh.level = min(lvl+1, maxASNShrink)
+	// A key held to fewer halvings than it has (it gained a known block
+	// since) keeps them, but reads as no more than its limit.
+	sh.level = max(min(lvl+1, limit), min(lvl, maxASNShrink))
 	sh.at = now
-	return sh.level
+	return min(sh.level, limit)
 }
 
 // shrunk counts the ASN keys whose budgets are shrunk now.
@@ -184,16 +193,36 @@ func tierName(unknown bool) string {
 	return "known"
 }
 
+// asnShrinkLimit is how many times the budget of the ASN key k may be
+// halved: maxKnownASNShrink if k has a known block, maxASNShrink if not.
+func (l *limiter) asnShrinkLimit(k string) int {
+	if l.blocks.asnKnown(k) {
+		return maxKnownASNShrink
+	}
+	return maxASNShrink
+}
+
+// asnLevel is how many times the budget of the ASN key k is halved now,
+// within asnShrinkLimit: a key that became known after it was halved more
+// gets the higher floor at once.
+func (l *limiter) asnLevel(k string, now time.Time) int {
+	lvl := l.asn.level(k, now)
+	if lvl == 0 {
+		return 0
+	}
+	return min(lvl, l.asnShrinkLimit(k))
+}
+
 // asnPendingCap is the per-ASN budget for pending connections in class c, for
 // the ASN key k.
 func (l *limiter) asnPendingCap(p *policy, c *compiledClass, k string, now time.Time) int {
-	return int(asnBudgetCap(int64(c.lim.MaxPendingClass), p.limits.ASNShare, l.asn.level(k, now), minASNPending))
+	return int(asnBudgetCap(int64(c.lim.MaxPendingClass), p.limits.ASNShare, l.asnLevel(k, now), minASNPending))
 }
 
 // asnBytesCap is the per-ASN budget for bytes held in class c, for the ASN
 // key k.
 func (l *limiter) asnBytesCap(p *policy, c *compiledClass, k string, now time.Time) int64 {
-	return asnBudgetCap(c.lim.MaxPendingBytesClass, p.limits.ASNShare, l.asn.level(k, now), minASNBytes)
+	return asnBudgetCap(c.lim.MaxPendingBytesClass, p.limits.ASNShare, l.asnLevel(k, now), minASNBytes)
 }
 
 // pendingPriority is what a pending connection or pipe counts toward beyond
@@ -271,7 +300,7 @@ func (l *limiter) lockedOut(p *policy, a netip.Addr, source string, observed boo
 	}
 	fx = l.blocks.lockout(a, source)
 	if k := asnKey(p.asn, a); k != "" && p.limits.ASNShare > 0 {
-		shrink = l.asn.shrink(k, l.now())
+		shrink = l.asn.shrink(k, l.now(), l.asnShrinkLimit(k))
 		l.refusals.stats.inc(statASNBudgetShrinks)
 	}
 	return tier, shrink, fx

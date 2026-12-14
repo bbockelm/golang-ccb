@@ -966,9 +966,10 @@ known, and neither does a command at `WRITE` alone, though it
 
 Only blocks that have authorized are remembered, so a flood from new
 addresses adds nothing to the table. It holds at most 65536 blocks, and at
-most 256 in one IPv6 /32. When either is full, the block whose last
-authorization is oldest -- in the table, or in the /32 -- is dropped to make
-room, and the log says how many were dropped once a minute.
+most 256 in one IPv6 /32. When the table is full, the block whose last
+authorization is oldest of a random sample of 64 is dropped to make room;
+when a /32 is, its oldest block. The log says how many were dropped once a
+minute.
 
 At startup, and at most every ten minutes on reconfig, the log names the
 known origin ASNs, those with the most known blocks first, up to 50:
@@ -983,9 +984,11 @@ by renaming a new file into place: at the next minute after a block is
 learned, demoted or forgotten, hourly when only the times of the last
 authorizations have changed, and at shutdown, which waits up to ten seconds
 for it. A file that cannot be read is logged, and the broker starts with no
-known blocks. Times in the file that lie in the future, from a clock that
-was wrong, are read as now. Temporary files an interrupted save left beside
-it are removed at startup.
+known blocks. The file keeps each block's lockouts of the last day, so a
+demotion survives a restart. Times in the file that lie in the future, from
+a clock that was wrong, are read as now. Temporary files an interrupted save
+left beside it (`htc-ccb-trust.json.tmp-` and digits) are removed at
+startup.
 
 `condor_preen` deletes what it does not recognise in `SPOOL`. The packaged
 configuration adds the file to `VALID_SPOOL_FILES`; if you replace that
@@ -1049,7 +1052,10 @@ counted under the keys it gives, what is held stays counted under the key it
 was taken under until it is given back, and the known ASNs are counted again.
 
 When a source is locked out, its key's budget halves -- whether or not the
-key has known blocks, which the budget never refuses -- down to a sixteenth (but not below 4 places or 1 MiB, or the
+key has known blocks, which the budget never refuses -- down to a quarter
+for a key with a known block, so a site not yet known in a large shared
+network (a cloud provider's) is not shut out by the rest of that network,
+and to a sixteenth for a key with none (but not below 4 places or 1 MiB, or the
 whole budget if that is less). It doubles back for each hour after the last
 halving. A lockout in observe mode halves nothing. A budget bounds what an
 ASN may hold at once: nobody is locked out by ASN, and a lockout still
@@ -1069,10 +1075,10 @@ sources together. Within it:
 - A source in the unknown tier may hold at first 4, at most
   `CCB_LIMIT_HTTPS_SESSIONS`. Each time one of its HTTPS sessions is
   authorized as a real identity (not `CLAIMTOBE`), its allowance doubles,
-  up to that cap; for each hour with none, it halves, down to 4; when one of
-  its sessions is closed for not being authorized in time
-  (`CCB_CARRIER_PIPE_PROBATION` or `CCB_CARRIER_PIPE_FIRST_BYTES`), it goes
-  back to 4 more than the sessions it holds authorized.
+  up to that cap; for each hour with none, it halves, but not below 4 more
+  than the sessions it holds authorized; when one of its sessions is closed
+  for not being authorized in time (`CCB_CARRIER_PIPE_PROBATION` or
+  `CCB_CARRIER_PIPE_FIRST_BYTES`), it falls to that, if it is above it.
 
 A session over an allowance is refused `503` with a `Retry-After` from the
 source's own schedule. WebSocket pipes are not counted.

@@ -842,3 +842,43 @@ func TestASNTableSwap(t *testing.T) {
 		}
 	}
 }
+
+// A key with a known block is halved at most twice, to a quarter, however
+// many of its sources are locked out; one with none, to a sixteenth. A key
+// halved more before it gained a known block reads at the higher floor.
+func TestKnownASNShrinkFloor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := tierLimits()
+		l.ASNTable = parseTable(t, asnTierData)
+		lm, j, _ := newRepLimiter(t, l)
+		lm.setJournal(j)
+		p := lm.policy()
+		budget := func(k string) int { return lm.asnPendingCap(p, p.def, k, time.Now()) }
+		for i := 1; i <= 6; i++ {
+			lockOutFor(t, lm, fmt.Sprintf("100.64.0.%d", i))
+		}
+		if got := budget("AS64503"); got != minASNPending {
+			t.Fatalf("a key with no known block at %d, want the sixteenth's floor %d", got, minASNPending)
+		}
+		makeKnown(lm, "192.0.9.1")
+		for i := 1; i <= 6; i++ {
+			lockOutFor(t, lm, fmt.Sprintf("192.0.2.%d", i))
+		}
+		if got := budget("AS64500"); got != 25>>maxKnownASNShrink {
+			t.Fatalf("a key with a known block at %d, want a quarter, %d", got, 25>>maxKnownASNShrink)
+		}
+		starts := j.of(recordLockoutStart)
+		if detailInt(t, starts[len(starts)-1], "ASNBudgetShrink") != maxKnownASNShrink {
+			t.Fatalf("the record says %v halvings", starts[len(starts)-1].Details["ASNBudgetShrink"])
+		}
+		makeKnown(lm, "100.64.9.1")
+		if got := budget("AS64503"); got != 25>>maxKnownASNShrink {
+			t.Fatalf("a key that gained a known block reads %d, want a quarter", got)
+		}
+		lockOutFor(t, lm, "100.64.0.20")
+		starts = j.of(recordLockoutStart)
+		if detailInt(t, starts[len(starts)-1], "ASNBudgetShrink") != maxKnownASNShrink {
+			t.Fatalf("the record for a key now known says %v halvings", starts[len(starts)-1].Details["ASNBudgetShrink"])
+		}
+	})
+}

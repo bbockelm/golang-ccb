@@ -195,8 +195,8 @@ type trustStore struct {
 
 	mu     sync.RWMutex
 	blocks map[netip.Prefix]*blockState
-	// per32 counts the IPv6 blocks remembered in each /32.
-	per32    map[netip.Prefix]int
+	// per32 holds the IPv6 blocks remembered in each /32.
+	per32    map[netip.Prefix]map[netip.Prefix]struct{}
 	table    *ASNTable
 	knownASN map[string]int // known blocks per origin key
 	journal  audit.AppRecorder
@@ -217,7 +217,7 @@ type trustStore struct {
 
 func newTrustStore(log *slog.Logger) *trustStore {
 	return &trustStore{now: time.Now, log: log, blocks: map[netip.Prefix]*blockState{},
-		per32: map[netip.Prefix]int{}, knownASN: map[string]int{}}
+		per32: map[netip.Prefix]map[netip.Prefix]struct{}{}, knownASN: map[string]int{}}
 }
 
 // anyKnown reports whether any block is known: until one is, every source is
@@ -234,6 +234,16 @@ func (t *trustStore) known(a netip.Addr) bool {
 	defer t.mu.RUnlock()
 	st := t.blocks[b]
 	return st != nil && st.known
+}
+
+// asnKnown reports whether the origin key k has a known block.
+func (t *trustStore) asnKnown(k string) bool {
+	if t == nil || k == "" {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.knownASN[k] > 0
 }
 
 // setTable sets the prefix-to-AS table known blocks' origins are looked up
@@ -314,15 +324,18 @@ func (t *trustStore) success(a netip.Addr) (learned bool) {
 // success is oldest if the table, or b's IPv6 /32, is full. The caller
 // holds t.mu.
 func (t *trustStore) addBlockLocked(b netip.Prefix, st *blockState) {
-	if p32, ok := v6slash32(b); ok && t.per32[p32] >= maxTrustBlocksPer32 {
-		t.evictOldestLocked(func(o netip.Prefix) bool { q, ok := v6slash32(o); return ok && q == p32 })
+	if p32, ok := v6slash32(b); ok && len(t.per32[p32]) >= maxTrustBlocksPer32 {
+		t.evictOldestInLocked(t.per32[p32])
 	}
 	if len(t.blocks) >= maxTrustBlocks {
-		t.evictOldestLocked(func(netip.Prefix) bool { return true })
+		t.evictOldSampleLocked()
 	}
 	t.blocks[b] = st
 	if p32, ok := v6slash32(b); ok {
-		t.per32[p32]++
+		if t.per32[p32] == nil {
+			t.per32[p32] = map[netip.Prefix]struct{}{}
+		}
+		t.per32[p32][b] = struct{}{}
 	}
 	if st.known {
 		t.knownCount.Add(1)
@@ -338,9 +351,8 @@ func (t *trustStore) removeBlockLocked(b netip.Prefix) {
 	}
 	delete(t.blocks, b)
 	if p32, ok := v6slash32(b); ok {
-		if n := t.per32[p32] - 1; n > 0 {
-			t.per32[p32] = n
-		} else {
+		delete(t.per32[p32], b)
+		if len(t.per32[p32]) == 0 {
 			delete(t.per32, p32)
 		}
 	}
@@ -351,14 +363,41 @@ func (t *trustStore) removeBlockLocked(b netip.Prefix) {
 	t.dirty = true
 }
 
-// evictOldestLocked drops, of the blocks in, the one whose last success is
-// oldest. The caller holds t.mu.
-func (t *trustStore) evictOldestLocked(in func(netip.Prefix) bool) {
+// evictSampleSize is how many blocks a full table looks at to find one to
+// drop. Go's map iteration starts at a random place, so this is a random
+// sample, and its oldest is among the oldest overall without scanning the
+// whole table under the lock every admission reads.
+const evictSampleSize = 64
+
+// evictOldSampleLocked drops the block whose last success is oldest of a
+// random sample of the table. The caller holds t.mu.
+func (t *trustStore) evictOldSampleLocked() {
+	var victim netip.Prefix
+	var oldest time.Time
+	n := 0
+	for b, st := range t.blocks {
+		if n == 0 || st.lastSuccess.Before(oldest) {
+			victim, oldest = b, st.lastSuccess
+		}
+		if n++; n == evictSampleSize {
+			break
+		}
+	}
+	if n > 0 {
+		t.removeBlockLocked(victim)
+		t.evicted++
+	}
+}
+
+// evictOldestInLocked drops, of the blocks in set (at most
+// maxTrustBlocksPer32), the one whose last success is oldest. The caller
+// holds t.mu.
+func (t *trustStore) evictOldestInLocked(set map[netip.Prefix]struct{}) {
 	var victim netip.Prefix
 	var oldest time.Time
 	found := false
-	for b, st := range t.blocks {
-		if in(b) && (!found || st.lastSuccess.Before(oldest)) {
+	for b := range set {
+		if st := t.blocks[b]; st != nil && (!found || st.lastSuccess.Before(oldest)) {
 			victim, oldest, found = b, st.lastSuccess, true
 		}
 	}
@@ -601,6 +640,14 @@ type trustFileBlock struct {
 	KnownSince  int64  `json:"known_since,omitempty"`
 	LastSuccess int64  `json:"last_success,omitempty"`
 	CooledUntil int64  `json:"cooled_until,omitempty"`
+	// Lockouts are the block's lockouts in the last day, for the rules
+	// that demote it and learn it again.
+	Lockouts []trustFileLockout `json:"lockouts,omitempty"`
+}
+
+type trustFileLockout struct {
+	At     int64  `json:"at"`
+	Source string `json:"source"`
 }
 
 // load reads the blocks saved at path, if it exists, and saves to it from
@@ -617,11 +664,7 @@ func (t *trustStore) load(path string) (int, error) {
 	if path == "" {
 		return 0, nil
 	}
-	if left, err := filepath.Glob(path + ".tmp*"); err == nil {
-		for _, f := range left {
-			_ = os.Remove(f)
-		}
-	}
+	removeLeftovers(path)
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
@@ -659,6 +702,14 @@ func (t *trustStore) load(path string) (int, error) {
 		if fb.CooledUntil != 0 {
 			st.cooledUntil = notAfter(time.Unix(fb.CooledUntil, 0), now.Add(trustCooldown))
 		}
+		for _, l := range fb.Lockouts {
+			if len(st.lockouts) == maxLockoutNotes {
+				break
+			}
+			st.lockouts = append(st.lockouts, lockoutNote{at: notAfter(time.Unix(l.At, 0), now), source: l.Source})
+		}
+		sort.Slice(st.lockouts, func(i, j int) bool { return st.lockouts[i].at.Before(st.lockouts[j].at) })
+		st.pruneLockouts(now)
 		if st.known && now.Sub(st.lastSuccess) > trustForgetAfter {
 			continue
 		}
@@ -702,6 +753,10 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 		if !st.cooledUntil.IsZero() {
 			fb.CooledUntil = st.cooledUntil.Unix()
 		}
+		st.pruneLockouts(now)
+		for _, n := range st.lockouts {
+			fb.Lockouts = append(fb.Lockouts, trustFileLockout{At: n.at.Unix(), Source: n.source})
+		}
 		tf.Blocks = append(tf.Blocks, fb)
 	}
 	path, log := t.path, t.log
@@ -731,7 +786,7 @@ func writeFileAtomic(path string, v any) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+tempInfix+"*")
 	if err != nil {
 		return err
 	}
@@ -761,6 +816,27 @@ func writeFileAtomic(path string, v any) error {
 		_ = d.Close()
 	}
 	return nil
+}
+
+// tempInfix and the digits os.CreateTemp puts after it name the temporary
+// file a save writes beside path, and nothing else.
+const tempInfix = ".tmp-"
+
+// removeLeftovers removes the temporary files an interrupted save to path
+// left: exactly the names writeFileAtomic creates, and no other file.
+func removeLeftovers(path string) {
+	dir, base := filepath.Dir(path), filepath.Base(path)+tempInfix
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), base)
+		if !ok || rest == "" || !e.Type().IsRegular() || strings.Trim(rest, "0123456789") != "" {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
 }
 
 // TrustFileName is the default name of the file htc-ccb keeps its known

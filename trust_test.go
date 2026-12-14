@@ -431,20 +431,27 @@ func TestTrustFileFromTheFuture(t *testing.T) {
 func TestTrustLoadRemovesLeftovers(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, TrustFileName)
-	for _, n := range []string{path + ".tmp123", path + ".tmp456"} {
+	for _, n := range []string{path + ".tmp-123", path + ".tmp-456"} {
 		if err := os.WriteFile(n, []byte("partial"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	other := filepath.Join(dir, "job_queue.log")
-	_ = os.WriteFile(other, nil, 0o600)
+	// Not the writer's names: kept.
+	for _, n := range []string{"job_queue.log", TrustFileName + ".tmp123", TrustFileName + ".tmp-12a", "other.json.tmp-1"} {
+		_ = os.WriteFile(filepath.Join(dir, n), nil, 0o600)
+	}
 	lm, _, _ := trustLimiter(t, DefaultLimits(), nil)
 	if _, err := lm.blocks.load(path); err != nil {
 		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 || entries[0].Name() != "job_queue.log" {
-		t.Fatalf("directory holds %v, want the other file only", entries)
+	if len(entries) != 4 {
+		t.Fatalf("directory holds %v, want the four other files only", entries)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), TrustFileName+".tmp-") && strings.Trim(strings.TrimPrefix(e.Name(), TrustFileName+".tmp-"), "0123456789") == "" {
+			t.Fatalf("leftover %s kept", e.Name())
+		}
 	}
 }
 
@@ -515,17 +522,21 @@ func TestTrustTableBounds(t *testing.T) {
 		t.Fatal("the drops were not logged")
 	}
 
+	// A full table drops old blocks, from a sample, for new ones: of ten
+	// thousand new blocks none is dropped while older ones remain.
 	lm, _, _ = trustLimiter(t, DefaultLimits(), clk)
 	for i := range maxTrustBlocks {
 		clk.advance(time.Millisecond)
 		lm.noteTrusted(ep(fmt.Sprintf("10.%d.%d.1", i/256, i%256)), trustCauseCommand)
 	}
-	clk.advance(time.Second)
-	lm.noteTrusted(ep("10.0.0.1"), trustCauseCommand) // the first, now the newest
-	clk.advance(time.Second)
-	lm.noteTrusted(ep("198.51.100.1"), trustCauseCommand)
-	if !known(lm, "198.51.100.1") || !known(lm, "10.0.0.1") || known(lm, "10.0.1.1") {
-		t.Fatal("a full table did not drop its oldest block for a new one")
+	for i := range 10000 {
+		clk.advance(time.Millisecond)
+		lm.noteTrusted(ep(fmt.Sprintf("11.%d.%d.1", i/256, i%256)), trustCauseCommand)
+	}
+	for i := range 10000 {
+		if !known(lm, fmt.Sprintf("11.%d.%d.1", i/256, i%256)) {
+			t.Fatalf("new block %d was dropped while older ones remained", i)
+		}
 	}
 	if b, _ := lm.blocks.counts(); b != maxTrustBlocks {
 		t.Fatalf("%d known, want %d", b, maxTrustBlocks)

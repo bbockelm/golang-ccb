@@ -195,7 +195,7 @@ func (a *pipeAdmitter) admitPipe(remote string, https bool) (wscarrier.Ticket, e
 	t.unknown = unknown
 	asnK := asnKey(p.asn, ep.addr)
 	t.asnKey = asnK
-	asnLevel := a.lim.asn.level(asnK, a.lim.now())
+	asnLevel := a.lim.asnLevel(asnK, a.lim.now())
 	a.mu.Lock()
 	if a.maxUnauthPerSource > 0 && a.unauth[key] >= a.maxUnauthPerSource {
 		a.mu.Unlock()

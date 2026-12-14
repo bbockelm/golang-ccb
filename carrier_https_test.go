@@ -113,33 +113,45 @@ func TestHTTPSAllowanceSlowStart(t *testing.T) {
 		t.Fatal("setup: five authorizations against ten lockouts learned the block again")
 	}
 
-	// Keep only the sessions authorized as a real identity.
+	// A session closed by the probation before it was authorized: the
+	// allowance falls to 4 more than the 5 held authorized.
+	a.expired(&ticketedPipe{ticket: held[1]})
 	for _, tk := range held {
 		if !slices.Contains(authed, tk) {
 			tk.Done()
 		}
 	}
-	// Quiet for an hour: halved to 32, 5 held.
-	clk.advance(time.Hour)
 	more, _ := openHTTPS(t, a, src, 100)
-	if len(more) != 27 {
-		t.Fatalf("%d more admitted with 5 held and the allowance halved to 32, want 27", len(more))
+	if len(more) != 4 {
+		t.Fatalf("%d more admitted after a probation close with 5 held, want 4 (allowance 9)", len(more))
 	}
 	for _, tk := range more {
 		tk.Done()
 	}
-	clk.advance(2 * time.Hour)
+	// Quiet hours never take it below that.
+	clk.advance(3 * time.Hour)
 	more, _ = openHTTPS(t, a, src, 100)
-	if len(more) != 3 {
-		t.Fatalf("%d more admitted three hours on (allowance 8, 5 held), want 3", len(more))
+	if len(more) != 4 {
+		t.Fatalf("%d more admitted three quiet hours on, want 4: the allowance decayed below 4 more than those held authorized", len(more))
 	}
-
-	// A session closed by the probation before it was authorized: back to
-	// 4 more than the 5 held authorized, not to 4.
-	a.expired(&ticketedPipe{ticket: more[0]})
-	more[0].Done()
-	if again, _ := openHTTPS(t, a, src, 100); len(again) != 2 {
-		t.Fatalf("%d more admitted after a probation close with 7 held, want 2 (allowance 9)", len(again))
+	// Above it, it halves: one more authorization takes it to 18, and a
+	// quiet hour to the floor of 10.
+	authorizeReal(more[0])
+	clk.advance(time.Hour)
+	if again, _ := openHTTPS(t, a, src, 100); len(again) != 1 {
+		t.Fatalf("%d more admitted with 9 held and the allowance at 10, want 1", len(again))
+	}
+	// An expiry never raises it, even from below the floor.
+	a.mu.Lock()
+	h0 := a.https[keyIn(lm.policy().def, netip.MustParseAddr("198.51.100.5"))]
+	h0.limit = 5
+	a.mu.Unlock()
+	a.expired(&ticketedPipe{ticket: more[1]})
+	a.mu.Lock()
+	got := h0.limit
+	a.mu.Unlock()
+	if got != 5 {
+		t.Fatalf("an expiry moved an allowance of 5 to %d", got)
 	}
 
 	// The first-bytes deadline does the same.
