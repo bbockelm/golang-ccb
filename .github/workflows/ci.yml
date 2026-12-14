@@ -156,6 +156,12 @@ jobs:
     - name: Build
       run: go build -v ./...
 
+    - name: Check the root module requires the asn module in ./asn
+      # The broker is built and tested against the asn module its go.mod requires, which
+      # comes from the module proxy, not from ./asn: a change there that is not required here
+      # would ship untested.
+      run: ./scripts/check-asn-pin.sh
+
     - name: Build the htc-ccb binary
       # Everything that ships is static and cgo-free -- the daemon runs on
       # worker nodes with an older libc than this runner's, and the container

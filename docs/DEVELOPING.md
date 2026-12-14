@@ -14,8 +14,9 @@ in `asn/`, is the prefix-to-AS data, standard library only, so that other
 programs can use it without the broker's dependencies. The root module requires
 it at a published version: a change to `asn/` that the broker needs is
 published (merged and tagged, or pinned at its commit) before the root module
-moves to it. CI tests each module on its own (the root module's `./...` does not
-reach into `asn/`).
+moves to it, and CI (`scripts/check-asn-pin.sh`) fails while the module the root
+requires differs from `./asn`. CI tests each module on its own (the root module's
+`./...` does not reach into `asn/`).
 
 A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 "Tag submodules on release" workflow then tags the same commit `asn/vX.Y.Z`.
