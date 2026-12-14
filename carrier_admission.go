@@ -299,10 +299,12 @@ func (t *pipeTicket) Authorized() {
 		return
 	}
 	t.authorized = true
-	t.releaseHeldLocked()
+	// Vouch first: the source is vouched for no later than its pending
+	// place is freed.
 	if !t.ep.exempt && t.ep.addr.IsValid() && (!t.byCommand || t.realIdentity) {
 		t.releaseReg = t.a.lim.rep.registered(t.ep)
 	}
+	t.releaseHeldLocked()
 	t.mu.Unlock()
 }
 
