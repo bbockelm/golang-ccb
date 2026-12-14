@@ -55,7 +55,18 @@ func TestPipeAuthorizationVouchesOnlyARealIdentity(t *testing.T) {
 	}
 	real := mustAdmit(t, a, "198.51.100.2:1")
 	real.commandAuthorizes(true)
+	// The source is vouched for no later than the pipe's pending place is
+	// freed: a caller that sees the place free sees the vouch.
+	free := real.releasePending
+	regsAtFree := -1
+	real.releasePending = func() {
+		regsAtFree = repLiveRegs(lm, "198.51.100.2")
+		free()
+	}
 	real.Authorized()
+	if regsAtFree != 1 {
+		t.Fatalf("the pending place was freed with %d registrations vouching, want the pipe's", regsAtFree)
+	}
 	if !repVouched(lm, "198.51.100.2") {
 		t.Fatal("a pipe authorized as a real identity did not vouch for its source")
 	}
@@ -100,6 +111,7 @@ func TestClaimedRegistrationDoesNotVouch(t *testing.T) {
 func TestPipeClaimedDoesNotVouch(t *testing.T) {
 	srv, wsURL := startAdmissionBroker(t, lockoutLimits(BanEnforce), nil)
 	authorizedPipe(t, wsURL)
+	// Its pending place is freed after it vouches, if it does.
 	waitUntil(t, "the pipe to be authorized", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
 	if repVouched(srv.limits, "127.0.0.1") {
 		t.Fatal("a pipe authorized as CLAIMTOBE vouched for its source")
@@ -202,12 +214,12 @@ func TestRealIdentityVouches(t *testing.T) {
 		if neg.NegotiatedAuth == security.AuthClaimToBe || neg.NegotiatedAuth == security.AuthNone {
 			t.Fatalf("the handshake negotiated %q, not a token", neg.NegotiatedAuth)
 		}
-		waitUntil(t, "the pipe to be authorized", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
 		// The pipe itself holds the source's immunity, as a registration
 		// does, not only the command's own vouch.
-		if !repVouched(srv.limits, "127.0.0.1") || repLiveRegs(srv.limits, "127.0.0.1") != 1 {
-			t.Fatal("a pipe authorized with an IDTOKEN did not vouch for its source")
-		}
+		waitUntil(t, "the authorized pipe to vouch for its source", func() bool {
+			return repVouched(srv.limits, "127.0.0.1") && repLiveRegs(srv.limits, "127.0.0.1") == 1
+		})
+		waitUntil(t, "the pipe's pending place to be freed", func() bool { return pendingPipesFrom(srv.limits, "127.0.0.1") == 0 })
 	})
 	t.Run("TCP registration", func(t *testing.T) {
 		rec := &logCatcher{}
