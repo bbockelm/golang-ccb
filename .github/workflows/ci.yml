@@ -110,6 +110,54 @@ jobs:
     - name: Run tests
       run: go test -race -count=1 ./...
 
+  # The Test job builds the broker against the asn module its go.mod requires: what a
+  # consumer of github.com/bbockelm/golang-ccb gets. This job builds and tests it against the
+  # asn module in the tree as well, through a workspace made here (not committed), so a change
+  # to asn/ is tested with the broker before it is released and the root module's requirement
+  # moves to it (docs/DEVELOPING.md).
+  in-tree-asn:
+    name: Test against the in-tree asn module
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        check-latest: true
+        go-version: '1.27'
+        cache: true
+
+    - name: Note whether asn/ differs from the version required
+      # Not a failure: a change to asn/ is released after it merges, and the requirement moves
+      # to the release in a follow-up.
+      run: |
+        set -euo pipefail
+        mod=github.com/bbockelm/golang-ccb/asn
+        ver="$(go list -m -f '{{.Version}}' "$mod")"
+        go mod download "$mod@$ver"
+        dir="$(go list -m -f '{{.Dir}}' "$mod")"
+        # A module zip carries the repository's LICENSE when the module has none of its own.
+        if diff -rq --exclude=LICENSE "$dir" asn; then
+          echo "asn/ is $mod@$ver, which the root module requires"
+        else
+          echo "::notice title=asn differs from the required version::asn/ differs from $mod@$ver, which go.mod requires. After the next release, move the requirement to asn/vX.Y.Z."
+        fi
+
+    - name: Use the in-tree asn module
+      run: go work init . ./asn
+
+    - name: Build
+      run: go build ./...
+
+    - name: Run go vet
+      run: go vet ./...
+
+    - name: Run tests
+      run: go test -race -timeout=15m ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

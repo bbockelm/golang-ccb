@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -244,5 +245,55 @@ func TestPreviousFileNamed(t *testing.T) {
 	}
 	if inst[DatasetV6].Previous != nil {
 		t.Error("an unchanged file has a previous one")
+	}
+}
+
+// TestProductWithoutURL: a program that names itself and gives no page
+// sends its name alone, not this package's page.
+func TestProductWithoutURL(t *testing.T) {
+	f := newDLFixture(t)
+	f.caida.Publish("v4", 1, "a.pfx2as.gz", gz(t, asntest.PrefixData("v4", 4, 64500)), t0)
+	f.caida.Publish("v6", 1, "a6.pfx2as.gz", gz(t, asntest.PrefixData("v6", 4, 64500)), t0)
+	f.caida.SetOrg(gz(t, orgTestData), t0)
+	d := NewDownloader(f.cfg(), Options{Product: "prog", Logger: slog.New(f.lc), RandN: maxRand})
+	if err := d.Sync(context.Background(), SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reqs := f.caida.Requests()
+	if len(reqs) == 0 {
+		t.Fatal("no requests")
+	}
+	for _, r := range reqs {
+		// The test binary's version is unknown, so the name is all there is.
+		if r.UserAgent != "prog" {
+			t.Errorf("User-Agent %q; want %q", r.UserAgent, "prog")
+		}
+	}
+}
+
+// TestSyncReportsBusy: a due Sync that finds another process downloading
+// into the directory says so, for each job, and sends nothing.
+func TestSyncReportsBusy(t *testing.T) {
+	f := newDLFixture(t)
+	if err := os.Mkdir(f.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockASNDir(f.dir) // the other process
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	var installs int
+	d := NewDownloader(f.cfg(), Options{Logger: slog.New(f.lc), RandN: maxRand, OnInstall: func() { installs++ }})
+	err = d.Sync(context.Background(), SyncOptions{})
+	if !errors.Is(err, ErrDirBusy) || errors.Is(err, ErrNotDue) || strings.Count(err.Error(), ErrDirBusy.Error()) != 2 {
+		t.Fatalf("Sync: %v; want ErrDirBusy for both jobs", err)
+	}
+	if n := len(f.caida.Requests()); n != 0 {
+		t.Errorf("%d requests while another process held the directory", n)
+	}
+	// What the other process installs is to be loaded.
+	if installs != 2 {
+		t.Errorf("OnInstall called %d times; want once a job", installs)
 	}
 }

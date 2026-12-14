@@ -9,3 +9,6 @@ transport/sshcarrier/remotebin/builds/*.gz
 
 # HTCondor for the GlideinWMS e2e test's pool, from build-ap-condor.sh.
 /test/e2e-glideinwms/.ap-condor/
+# A workspace over ./asn is for local and CI use only (docs/DEVELOPING.md).
+/go.work
+/go.work.sum

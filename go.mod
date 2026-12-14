@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/PelicanPlatform/classad v0.54.1
-	github.com/bbockelm/golang-ccb/asn v0.0.0-20261214025531-f4f45a2b8eba
+	github.com/bbockelm/golang-ccb/asn v0.8.2
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
 	github.com/htcondor/cedar v0.7.26
