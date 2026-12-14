@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bbockelm/golang-ccb/asn"
 )
 
 // The rate-limit configuration knobs. A knob in classKnobs exists once for
@@ -352,7 +354,7 @@ func asnDownloadFromConfig(lookup func(string) (string, bool), haveFiles bool) (
 	for _, k := range []struct{ name, v string }{
 		{knobASNDownloadURLV4, d.URLV4}, {knobASNDownloadURLV6, d.URLV6}, {knobASNOrgDownloadURL, d.OrgURL}} {
 		if k.v != "" {
-			if err := checkDownloadURL(k.v); err != nil {
+			if err := asn.CheckURL(k.v); err != nil {
 				return ASNDownload{}, fmt.Errorf("%s: %w", k.name, err)
 			}
 		}
@@ -394,7 +396,7 @@ func classFromConfig(lookup func(string) (string, bool), name string, def ClassL
 func parseASNs(v string) ([]uint32, error) {
 	var out []uint32
 	for _, f := range splitList(v) {
-		n, err := parseASN(f)
+		n, err := asn.ParseASN(f)
 		if err != nil {
 			return nil, err
 		}

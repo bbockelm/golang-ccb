@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/htcondor/golang-htcondor/audit"
+
+	"github.com/bbockelm/golang-ccb/asn"
 )
 
 // Automatic trust tiers.
@@ -302,13 +304,13 @@ func (t *trustStore) addASNLocked(b netip.Prefix, d int) {
 }
 
 // asnKey is the key a's origins are budgeted under: its origin AS numbers,
-// ascending, as originText renders them ("AS64496" or, for a prefix with
+// ascending, as asn.OriginText renders them ("AS64496" or, for a prefix with
 // several origins, "AS64497,AS64498"); "" when tab does not list a.
 func asnKey(tab *ASNTable, a netip.Addr) string {
 	if tab == nil || !a.IsValid() {
 		return ""
 	}
-	return originText(tab.Origins(a))
+	return asn.OriginText(tab.Origins(a))
 }
 
 // success notes that a connection or pipe from a was authorized as a real

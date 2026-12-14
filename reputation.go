@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/htcondor/golang-htcondor/audit"
+
+	"github.com/bbockelm/golang-ccb/asn"
 )
 
 // track is one kind of bad behaviour, scored and locked out separately: a
@@ -944,8 +946,8 @@ func withASN(attrs []any, asns []uint32, orgs *ASNOrgTable) []any {
 	if len(asns) == 0 {
 		return attrs
 	}
-	attrs = append(attrs, "asn", originText(asns))
-	if o := orgs.orgText(asns); o != "" {
+	attrs = append(attrs, "asn", asn.OriginText(asns))
+	if o := orgs.Describe(asns); o != "" {
 		attrs = append(attrs, "asn_org", o)
 	}
 	return attrs

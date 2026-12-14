@@ -71,6 +71,45 @@ jobs:
         flags: unittests
         fail_ci_if_error: false
 
+  # asn/ is a separate Go module (its own go.mod, go 1.25, standard library only) so that
+  # programs using the prefix-to-AS data do not take on the broker's dependencies. The root
+  # module's `go test ./...` does not descend into a nested module, so it has a job of its own.
+  asn:
+    name: Test asn module
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The floor named in asn/go.mod, and the newest release.
+        go-version: ['1.25', '1.27']
+    defaults:
+      run:
+        working-directory: asn
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        check-latest: true
+        go-version: ${{ matrix.go-version }}
+        # No go.sum: the module has no dependencies.
+        cache: false
+
+    - name: Check it has no dependencies
+      run: |
+        if grep -qE '^(require|replace)' go.mod; then
+          echo "::error::asn/go.mod requires or replaces a module; the asn module is standard library only"
+          exit 1
+        fi
+
+    - name: Run go vet
+      run: go vet ./...
+
+    - name: Run tests
+      run: go test -race -count=1 ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -89,6 +128,14 @@ jobs:
     - name: Run golangci-lint
       uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       with:
+        args: --timeout=5m
+
+    - name: Run golangci-lint on the asn module
+      # A nested module: the run above does not reach it. Same configuration (.golangci.yml
+      # is found in the parent directory).
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        working-directory: asn
         args: --timeout=5m
 
   build:

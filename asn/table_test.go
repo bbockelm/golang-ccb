@@ -1,4 +1,4 @@
-package ccbserver
+package asn
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func parseTable(t *testing.T, files ...string) *ASNTable {
+func parseTable(t *testing.T, files ...string) *Table {
 	t.Helper()
 	names := make([]string, len(files))
 	readers := make([]io.Reader, len(files))
@@ -24,7 +24,7 @@ func parseTable(t *testing.T, files ...string) *ASNTable {
 		names[i] = fmt.Sprintf("file%d", i)
 		readers[i] = strings.NewReader(f)
 	}
-	tbl, err := ParseASNTable(names, readers)
+	tbl, err := ParseTable(names, readers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func gz(t testing.TB, s string) []byte {
 	return b.Bytes()
 }
 
-func origins(tbl *ASNTable, a string) []uint32 {
+func origins(tbl *Table, a string) []uint32 {
 	return tbl.Origins(netip.MustParseAddr(a))
 }
 
@@ -102,7 +102,7 @@ func TestParseASNTableFormat(t *testing.T) {
 // TestParseASNTableGzip: a compressed file is detected by its first bytes,
 // and the two kinds of file mix.
 func TestParseASNTableGzip(t *testing.T) {
-	tbl, err := ParseASNTable([]string{"v4.txt", "v6"}, []io.Reader{
+	tbl, err := ParseTable([]string{"v4.txt", "v6"}, []io.Reader{
 		bytes.NewReader(gz(t, "192.0.2.0\t24\t64500\n")),
 		strings.NewReader("2001:db8::\t32\t64510\n"),
 	})
@@ -164,7 +164,7 @@ func TestParseASNTableRejectsEmptyAndBroken(t *testing.T) {
 		"truncated gzip": bytes.NewReader(full[:len(full)-6]),
 		"corrupt gzip":   bytes.NewReader(append([]byte{0x1f, 0x8b}, "not really"...)),
 	} {
-		_, err := ParseASNTable([]string{"ok", name}, []io.Reader{strings.NewReader(good), r})
+		_, err := ParseTable([]string{"ok", name}, []io.Reader{strings.NewReader(good), r})
 		if err == nil {
 			t.Errorf("%s: loaded", name)
 			continue
@@ -173,8 +173,8 @@ func TestParseASNTableRejectsEmptyAndBroken(t *testing.T) {
 			t.Errorf("%s: error %q does not name the file", name, err)
 		}
 		if strings.Contains(name, "malformed") || strings.Contains(name, "empty") || strings.Contains(name, "comments") {
-			if !errors.Is(err, ErrASNFileEmpty) {
-				t.Errorf("%s: error %v, want ErrASNFileEmpty", name, err)
+			if !errors.Is(err, ErrFileEmpty) {
+				t.Errorf("%s: error %v, want ErrFileEmpty", name, err)
 			}
 		}
 	}
@@ -328,13 +328,13 @@ func TestRangesAreMinimal(t *testing.T) {
 
 func TestParseASN(t *testing.T) {
 	for in, want := range map[string]uint32{"AS64500": 64500, "as1": 1, "64500": 64500, "4294967295": 4294967295} {
-		if got, err := parseASN(in); err != nil || got != want {
-			t.Errorf("parseASN(%q) = %d, %v", in, got, err)
+		if got, err := ParseASN(in); err != nil || got != want {
+			t.Errorf("ParseASN(%q) = %d, %v", in, got, err)
 		}
 	}
 	for _, in := range []string{"", "AS", "AS0", "0", "ASX", "64500.1", "-1", "4294967296", "AS 1"} {
-		if _, err := parseASN(in); err == nil {
-			t.Errorf("parseASN(%q) accepted", in)
+		if _, err := ParseASN(in); err == nil {
+			t.Errorf("ParseASN(%q) accepted", in)
 		}
 	}
 }
@@ -360,7 +360,7 @@ func TestASNLoaderReloadsOnlyChanges(t *testing.T) {
 	writeDataFile(t, v4, gz(t, "192.0.2.0\t24\t64500\n"), t0)
 	writeDataFile(t, v6, []byte("2001:db8::\t32\t64510\n"), t0)
 	clock := t0.Add(time.Hour)
-	l := &ASNLoader{Now: func() time.Time { return clock }}
+	l := &Loader{Now: func() time.Time { return clock }}
 	paths := []string{v4, v6}
 
 	first, err := l.Load(paths)
@@ -425,8 +425,8 @@ func TestASNLoaderReloadsOnlyChanges(t *testing.T) {
 }
 
 func TestLoadASNTableNoFiles(t *testing.T) {
-	if tbl, err := LoadASNTable(); err == nil || tbl != nil {
-		t.Errorf("LoadASNTable() = %v, %v", tbl, err)
+	if tbl, err := LoadTable(); err == nil || tbl != nil {
+		t.Errorf("LoadTable() = %v, %v", tbl, err)
 	}
 }
 
@@ -472,13 +472,13 @@ func TestParseASNTableEdges(t *testing.T) {
 	}
 
 	data := append(gz(t, "10.0.0.0\t8\t1\n"), gz(t, "11.0.0.0\t8\t2\n")...)
-	both, err := ParseASNTable([]string{"f"}, []io.Reader{bytes.NewReader(data)})
+	both, err := ParseTable([]string{"f"}, []io.Reader{bytes.NewReader(data)})
 	if err != nil || both.Info().PrefixesV4 != 2 {
 		t.Errorf("concatenated gzip members: %v", err)
 	}
 
 	huge := "10.0.0.0\t8\t1\n" + strings.Repeat("x", 2<<20) + "\n11.0.0.0\t8\t2\n"
-	if _, err := ParseASNTable([]string{"f"}, []io.Reader{strings.NewReader(huge)}); err == nil {
+	if _, err := ParseTable([]string{"f"}, []io.Reader{strings.NewReader(huge)}); err == nil {
 		t.Error("a line over 1 MiB was skipped rather than failing the file")
 	}
 }
@@ -487,7 +487,7 @@ func TestParseASNTableEdges(t *testing.T) {
 func TestInfoIsACopy(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "f")
 	writeDataFile(t, file, []byte("192.0.2.0\t24\t1\nbad\n"), time.Unix(1, 0))
-	tbl, err := LoadASNTable(file)
+	tbl, err := LoadTable(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +503,7 @@ func TestInfoIsACopy(t *testing.T) {
 func TestASNLoaderReset(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "f")
 	writeDataFile(t, file, []byte("192.0.2.0\t24\t1\n"), time.Unix(1, 0))
-	var l ASNLoader
+	var l Loader
 	if _, err := l.Load([]string{file}); err != nil {
 		t.Fatal(err)
 	}
@@ -538,5 +538,84 @@ func TestChunkedKeepsEveryValue(t *testing.T) {
 	}
 	if len(c.all()) != 0 {
 		t.Error("all did not empty the collection")
+	}
+}
+
+// refOriginsWithin is OriginsWithin done the slow way: the origins of every
+// address of q where the longest match can change -- q's first address, and
+// each prefix's first address and the one after its last that fall in q.
+func refOriginsWithin(prefixes []refPrefix, q netip.Prefix) []uint32 {
+	points := []netip.Addr{q.Addr()}
+	for _, r := range prefixes {
+		if r.p.Addr().Is4() != q.Addr().Is4() {
+			continue
+		}
+		points = append(points, r.p.Addr())
+		if n := lastAddr(r.p).Next(); n.IsValid() {
+			points = append(points, n)
+		}
+	}
+	var out []uint32
+	for _, a := range points {
+		if q.Contains(a) {
+			out = append(out, refOrigins(prefixes, a)...)
+		}
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// TestOriginsWithinMatchesBruteForce: the origins of a prefix are those of
+// every part of it, on random nested prefixes, asked about prefixes of every
+// length (the table's own among them).
+func TestOriginsWithinMatchesBruteForce(t *testing.T) {
+	for seed := range uint64(10) {
+		for _, c := range []struct {
+			base    netip.Prefix
+			maxBits int
+		}{
+			{netip.MustParsePrefix("10.0.0.0/12"), 32},
+			{netip.MustParsePrefix("0.0.0.0/0"), 8},
+			{netip.MustParsePrefix("2001:db8::/32"), 128},
+			{netip.MustParsePrefix("2001:db8::/56"), 72},
+		} {
+			rng := rand.New(rand.NewPCG(seed, 1))
+			prefixes := randomPrefixes(rng, c.base, c.maxBits, 200)
+			tbl := parseTable(t, prefixFile(prefixes))
+			queries := []netip.Prefix{c.base}
+			for _, r := range prefixes[:50] {
+				queries = append(queries, r.p)
+			}
+			for _, r := range randomPrefixes(rng, c.base, c.base.Addr().BitLen(), 100) {
+				queries = append(queries, r.p)
+			}
+			for _, q := range queries {
+				if got, want := tbl.OriginsWithin(q), refOriginsWithin(prefixes, q); !slices.Equal(got, want) {
+					t.Fatalf("seed %d: OriginsWithin(%s) = %v, want %v", seed, q, got, want)
+				}
+			}
+		}
+	}
+	tbl := parseTable(t, "192.0.2.0\t25\t64496\n192.0.2.128\t25\t64497\n198.51.100.255\t32\t64499\n")
+	for q, want := range map[string][]uint32{
+		"192.0.2.0/24":         {64496, 64497},
+		"198.51.100.0/24":      {64499}, // a range starting at the prefix's last address
+		"198.51.100.255/32":    {64499},
+		"::ffff:192.0.2.0/120": {64496, 64497},
+		"192.0.2.0/26":         {64496},
+		"198.51.101.0/24":      nil,
+		"192.0.2.77/24":        {64496, 64497}, // not masked: the /24 it names
+	} {
+		if got := tbl.OriginsWithin(netip.MustParsePrefix(q)); !slices.Equal(got, want) {
+			t.Errorf("OriginsWithin(%s) = %v, want %v", q, got, want)
+		}
+	}
+	var none *Table
+	if none.OriginsWithin(netip.MustParsePrefix("192.0.2.0/24")) != nil || tbl.OriginsWithin(netip.Prefix{}) != nil {
+		t.Error("a nil table or an invalid prefix has origins")
 	}
 }

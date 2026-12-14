@@ -1,4 +1,4 @@
-package ccbserver
+package asn
 
 import (
 	"bytes"
@@ -36,11 +36,11 @@ func orgFile(first uint32, n int) string {
 
 func TestParseASNOrgTable(t *testing.T) {
 	for _, data := range [][]byte{[]byte(orgTestData), gz(t, orgTestData)} {
-		tbl, err := ParseASNOrgTable("test", bytes.NewReader(data))
+		tbl, err := ParseOrgTable("test", bytes.NewReader(data))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for asn, want := range map[uint32]ASNOrg{
+		for asn, want := range map[uint32]Org{
 			64496: {"Example Networks, Inc.", "US"},
 			64497: {"Other GmbH", "DE"},
 			64499: {"Example Networks, Inc.", "US"},
@@ -58,12 +58,12 @@ func TestParseASNOrgTable(t *testing.T) {
 		if i.ASNs != 3 || i.Orgs != 2 || i.Skipped != 2 { // "bogus", and 64498's unknown org
 			t.Errorf("info %+v", i)
 		}
-		if got := tbl.orgText([]uint32{64496, 64498, 64497}); got != "AS64496 Example Networks, Inc. (US); AS64497 Other GmbH (DE)" {
-			t.Errorf("orgText = %q", got)
+		if got := tbl.Describe([]uint32{64496, 64498, 64497}); got != "AS64496 Example Networks, Inc. (US); AS64497 Other GmbH (DE)" {
+			t.Errorf("Describe = %q", got)
 		}
 	}
-	var none *ASNOrgTable
-	if _, ok := none.Lookup(64496); ok || none.orgText([]uint32{64496}) != "" {
+	var none *OrgTable
+	if _, ok := none.Lookup(64496); ok || none.Describe([]uint32{64496}) != "" {
 		t.Error("a nil table names an organization")
 	}
 }
@@ -81,11 +81,11 @@ func TestParseASNOrgTableByFieldName(t *testing.T) {
 		"RIPE|B|64500\n" + // later record wins
 		"RIPE|A|64501\n" +
 		"RIPE|B|64502\n"
-	tbl, err := ParseASNOrgTable("test", strings.NewReader(data))
+	tbl, err := ParseOrgTable("test", strings.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o, _ := tbl.Lookup(64501); o != (ASNOrg{"First Org", "NL"}) {
+	if o, _ := tbl.Lookup(64501); o != (Org{"First Org", "NL"}) {
 		t.Errorf("64501: %+v", o)
 	}
 	o, _ := tbl.Lookup(64500)
@@ -102,12 +102,12 @@ func TestParseASNOrgTableRejects(t *testing.T) {
 		"no AS":        "# format: org_id|org_name|country\nA|Org|US\n",
 		"unknown head": "# format: x|y\n1|2\n",
 	} {
-		if _, err := ParseASNOrgTable("test", strings.NewReader(data)); !errors.Is(err, ErrASNOrgFileEmpty) {
+		if _, err := ParseOrgTable("test", strings.NewReader(data)); !errors.Is(err, ErrOrgFileEmpty) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
 	full := gz(t, orgTestData)
-	if _, err := ParseASNOrgTable("test", bytes.NewReader(full[:len(full)-6])); err == nil {
+	if _, err := ParseOrgTable("test", bytes.NewReader(full[:len(full)-6])); err == nil {
 		t.Error("a truncated gzip stream parsed")
 	}
 }

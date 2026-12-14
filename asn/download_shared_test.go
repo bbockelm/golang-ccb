@@ -1,4 +1,4 @@
-package ccbserver
+package asn
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bbockelm/golang-ccb/asn/asntest"
 )
 
 // TestASNSharedDirReloadsWhatAnotherInstalled: two brokers share a
@@ -18,14 +20,14 @@ import (
 // the one it loaded before A's install.
 func TestASNSharedDirReloadsWhatAnotherInstalled(t *testing.T) {
 	f := newDLFixture(t)
-	f.caida.publish("v4", 1, "a.pfx2as.gz", gz(t, prefixData("v4", 10, 64500)), t0)
-	f.caida.publish("v6", 1, "a6.pfx2as.gz", gz(t, prefixData("v6", 10, 64500)), t0)
+	f.caida.Publish("v4", 1, "a.pfx2as.gz", gz(t, asntest.PrefixData("v4", 10, 64500)), t0)
+	f.caida.Publish("v6", 1, "a6.pfx2as.gz", gz(t, asntest.PrefixData("v6", 10, 64500)), t0)
 	a := f.downloader()
-	a.attempt(context.Background(), a.job(asnJobPrefixes))
+	a.attempt(context.Background(), a.job(JobPrefixes))
 
 	var bUpdates atomic.Int32
 	b := newASNDownloader(f.cfg(), a.log, f.hooks, func() { bUpdates.Add(1) })
-	b.attempt(context.Background(), b.job(asnJobPrefixes)) // B now has file 1 loaded (say)
+	b.attempt(context.Background(), b.job(JobPrefixes)) // B now has file 1 loaded (say)
 	bUpdates.Store(0)
 
 	age := func() {
@@ -33,22 +35,22 @@ func TestASNSharedDirReloadsWhatAnotherInstalled(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st.Jobs[asnJobPrefixes].LastSuccess = time.Now().Add(-13 * time.Hour)
+		st.Jobs[JobPrefixes].LastSuccess = time.Now().Add(-13 * time.Hour)
 		if err := a.store.writeState(st); err != nil {
 			t.Fatal(err)
 		}
 	}
 	age() // B's check is old news to A
 	// A installs file 2.
-	newer := gz(t, prefixData("v4", 12, 64501))
-	f.caida.publish("v4", 2, "b.pfx2as.gz", newer, t0.Add(24*time.Hour))
-	a.attempt(context.Background(), a.job(asnJobPrefixes))
+	newer := gz(t, asntest.PrefixData("v4", 12, 64501))
+	f.caida.Publish("v4", 2, "b.pfx2as.gz", newer, t0.Add(24*time.Hour))
+	a.attempt(context.Background(), a.job(JobPrefixes))
 	if !bytes.Equal(readFile(t, a.store.current(asnSetV4)), newer) {
 		t.Fatal("precondition: A did not install the newer file")
 	}
 	// Time passes: A's success is more than half an interval old when B checks.
 	age()
-	b.attempt(context.Background(), b.job(asnJobPrefixes))
+	b.attempt(context.Background(), b.job(JobPrefixes))
 	if bUpdates.Load() == 0 {
 		t.Error("B never reloads the file A installed: its check finds it 'up to date' and reports no change")
 	}
@@ -62,7 +64,7 @@ func TestASNSharedDirReloadsWhatAnotherInstalled(t *testing.T) {
 func TestASNServerDamageIsRefusedOnSecondSight(t *testing.T) {
 	f := newDLFixture(t)
 	bad := append(gz(t, orgTestData), []byte("junk")...)
-	f.caida.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+	f.caida.SetOverride(func(w http.ResponseWriter, r *http.Request) bool {
 		if !strings.HasSuffix(r.URL.Path, asnSetOrg.latest) {
 			return false
 		}
@@ -76,12 +78,12 @@ func TestASNServerDamageIsRefusedOnSecondSight(t *testing.T) {
 		return true
 	})
 	d := f.downloader()
-	j := d.job(asnJobOrgs)
+	j := d.job(JobOrgs)
 	full := 0
 	for range 5 {
 		d.attempt(context.Background(), j)
-		for _, r := range f.caida.requests() {
-			if r.status == http.StatusOK {
+		for _, r := range f.caida.Requests() {
+			if r.Status == http.StatusOK {
 				full++
 			}
 		}
@@ -97,11 +99,11 @@ func TestASNServerDamageIsRefusedOnSecondSight(t *testing.T) {
 // downloaded again; damage that differs each time stays a retry.
 func TestASNPrefixServerDamageRefusedOnSecondSight(t *testing.T) {
 	f := newDLFixture(t)
-	bad := append(gz(t, prefixData("v4", 10, 64500)), []byte("junk")...)
-	rel := f.caida.publish("v4", 1, "a.pfx2as.gz", bad, t0)
-	f.caida.publish("v6", 1, "a6.pfx2as.gz", gz(t, prefixData("v6", 10, 64500)), t0)
+	bad := append(gz(t, asntest.PrefixData("v4", 10, 64500)), []byte("junk")...)
+	rel := f.caida.Publish("v4", 1, "a.pfx2as.gz", bad, t0)
+	f.caida.Publish("v6", 1, "a6.pfx2as.gz", gz(t, asntest.PrefixData("v6", 10, 64500)), t0)
 	d := f.downloader()
-	j := d.job(asnJobPrefixes)
+	j := d.job(JobPrefixes)
 	d.attempt(context.Background(), j)
 	if d.st.Files["v4"].Rejected != "" || time.Until(j.next) > asnRetryBase {
 		t.Fatalf("first sight: rejected %q, next in %v; want a retry", d.st.Files["v4"].Rejected, time.Until(j.next))
@@ -111,10 +113,10 @@ func TestASNPrefixServerDamageRefusedOnSecondSight(t *testing.T) {
 		t.Fatalf("second sight: rejected %q, next in %v; want refused until the next scheduled check",
 			d.st.Files["v4"].Rejected, time.Until(j.next))
 	}
-	f.caida.requests()
+	f.caida.Requests()
 	d.attempt(context.Background(), j)
-	for _, r := range f.caida.requests() {
-		if strings.HasSuffix(r.path, rel) {
+	for _, r := range f.caida.Requests() {
+		if strings.HasSuffix(r.Path, rel) {
 			t.Error("a file refused as damaged on the server was downloaded again")
 		}
 	}

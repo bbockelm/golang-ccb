@@ -31,6 +31,7 @@ import (
 	"github.com/htcondor/cedar/stream"
 	"github.com/htcondor/golang-htcondor/audit"
 
+	"github.com/bbockelm/golang-ccb/asn"
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 )
@@ -509,12 +510,12 @@ type Server struct {
 	// table was filled in: what a reload after a download builds from.
 	// Guarded by setLimits.
 	configured Limits
-	// The ASN downloads (asn_download.go). asnDL downloads what asnDLCfg
+	// The ASN downloads (package asn). asnDL downloads what asnDLCfg
 	// asks for, nil when it asks for nothing; asnDLStop stops it once it
 	// has started; asnBG is the context StartBackground was given, nil
 	// before. asnReload runs the reloads that follow a download. All but
 	// asnDL are guarded by setLimits.
-	asnDL     atomic.Pointer[asnDownloader]
+	asnDL     atomic.Pointer[asn.Downloader]
 	asnDLCfg  ASNDownload
 	asnDLStop func()
 	asnBG     context.Context
@@ -522,7 +523,7 @@ type Server struct {
 	// asnOrgs loads the AS organizations file the downloads keep;
 	// asnOrgFailures counts the loads that failed. The table in use is
 	// limits.rep.orgs.
-	asnOrgs        asnOrgLoader
+	asnOrgs        asn.OrgLoader
 	asnOrgFailures atomic.Int64
 
 	// Inbound tunneling (Config.Upstream). hops holds one registration per
@@ -1443,14 +1444,19 @@ func (s *Server) configureASNDownload(d ASNDownload) {
 		s.asnDLStop = nil
 	}
 	s.asnDLCfg = d
-	if !d.active() {
+	if !d.Active() {
 		s.asnDL.Store(nil)
 		return
 	}
-	dl := newASNDownloader(d, s.log, s.cfg.asnHooks, s.asnReload.notify)
+	opts := asn.Options{Product: asnProduct, ProductURL: asnProductURL, ProductModule: asnProductModule,
+		Logger: s.log, OnInstall: s.asnReload.notify}
+	if h := s.cfg.asnHooks; h != nil {
+		opts.Client, opts.RandN = h.client, h.randN
+	}
+	dl := asn.NewDownloader(d, opts)
 	s.asnDL.Store(dl)
 	if s.asnBG != nil {
-		s.asnDLStop = dl.start(s.asnBG)
+		s.asnDLStop = dl.Start(s.asnBG)
 	}
 }
 
@@ -1462,7 +1468,7 @@ func (s *Server) startASNDownload(ctx context.Context) {
 	s.asnBG = ctx
 	go s.asnReload.run(ctx, s.reloadASN)
 	if dl := s.asnDL.Load(); dl != nil {
-		s.asnDLStop = dl.start(ctx)
+		s.asnDLStop = dl.Start(ctx)
 	}
 }
 
@@ -1503,10 +1509,10 @@ func (s *Server) loadOrgs(d ASNDownload) {
 	rep := s.limits.rep
 	if !d.Orgs {
 		rep.orgs.Store(nil)
-		s.asnOrgs.reset()
+		s.asnOrgs.Reset()
 		return
 	}
-	primary, fallback := asnStore{dir: d.Dir}.loadPaths(asnSetOrg)
+	primary, fallback := asn.OrgFiles(d.Dir)
 	paths := primary
 	if fallback != nil {
 		paths = append(paths, fallback...)
@@ -1514,11 +1520,11 @@ func (s *Server) loadOrgs(d ASNDownload) {
 	if len(paths) == 0 {
 		return
 	}
-	t, fresh, errs := s.asnOrgs.load(paths)
+	t, fresh, errs := s.asnOrgs.Load(paths)
 	if len(errs) > 0 {
 		s.asnOrgFailures.Add(1)
 		if dl := s.asnDL.Load(); dl != nil {
-			dl.recheck(asnJobOrgs)
+			dl.Recheck(asn.JobOrgs)
 		}
 		if t != nil {
 			s.log.Warn("AS organization file did not load; using the previous one", "error", errors.Join(errs...),
@@ -1577,7 +1583,7 @@ func prepareASN(l *Limits, loader *ASNLoader, inForce *ASNTable) (asnLoad, error
 	admin := slices.Clone(l.ASNFiles)
 	var cur, prev []string
 	if downloading {
-		cur, prev = asnStore{dir: l.ASNDownload.Dir}.loadPaths(asnSetV4, asnSetV6)
+		cur, prev = asn.PrefixFiles(l.ASNDownload.Dir)
 	}
 	candidates := [][]string{append(slices.Clone(admin), cur...)}
 	if prev != nil {
@@ -1649,7 +1655,7 @@ func (s *Server) reportASN(load asnLoad) {
 		s.log.Warn("prefix-to-AS files did not all load; using the ones that did", "error", load.partialErr,
 			"files", files)
 		if dl := s.asnDL.Load(); dl != nil && load.downloadDamaged {
-			dl.recheck(asnJobPrefixes)
+			dl.Recheck(asn.JobPrefixes)
 		}
 	}
 	switch {

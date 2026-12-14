@@ -1,0 +1,115 @@
+# Mirror a release tag onto the per-module tags.
+#
+# This is a multi-module repo: consumers pin github.com/bbockelm/golang-ccb (root) and its
+# submodules (.../asn), and every module must be tagged at the SAME commit or a consumer ends
+# up with an inconsistent set. Creating those tags by hand is error-prone -- a module can be
+# tagged off the wrong commit (a feature branch tip instead of the merged main).
+#
+# So: publish a GitHub release as usual (`gh release create vX.Y.Z --target <sha>`, which
+# creates the root vX.Y.Z tag and the release event; release.yml then builds and attaches the
+# binaries on the tag), and this workflow mirrors that one commit to <module>/vX.Y.Z for EVERY
+# submodule. The submodule set is DISCOVERED from the tree (every go.mod under the root whose
+# module path matches its directory), not hardcoded -- so a newly added module is tagged
+# automatically, with no edit to this workflow. The human picks exactly one commit; the module
+# tags are derived from it, never hand-entered.
+#
+# A release created by a workflow with GITHUB_TOKEN raises no release event, so a tag pushed by
+# hand (which has release.yml create the release) is not mirrored: cut releases with
+# `gh release create`. The module tags pushed here do not start release.yml or the container
+# workflow (they do not match v*, and tags pushed with GITHUB_TOKEN start no workflow).
+
+name: Tag submodules on release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write # push the module tags
+
+jobs:
+  tag-submodules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0 # full history, so the default-branch ancestor check works
+
+      - name: Mirror the release tag to each module
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          # Only mirror semantic-version tags (v1.2.3, v1.2.3-rc1). A non-version tag
+          # (a doc snapshot, a one-off) is left alone.
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
+            echo "release tag '$TAG' is not vMAJOR.MINOR.PATCH; not mirroring to modules"
+            exit 0
+          fi
+
+          sha="$(git rev-parse HEAD)"
+          echo "release $TAG is at $sha"
+
+          # Refuse to tag modules off a commit that isn't on the default branch -- e.g. a
+          # release accidentally cut from a topic branch. (The GitHub UI defaults a
+          # release's target to the default branch, so this only trips on a deliberate
+          # off-branch target.)
+          git fetch --quiet origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$sha" FETCH_HEAD; then
+            echo "::error::release commit $sha is not on '$DEFAULT_BRANCH'; refusing to tag modules"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Discover every submodule: a go.mod below the root whose declared module path is
+          # exactly "<root module>/<dir>" (the Go multi-module convention). This tags any new
+          # module automatically; a stray/fixture go.mod whose path does not match its dir is
+          # skipped rather than mis-tagged.
+          root_mod="$(sed -n 's/^module //p' go.mod | head -1 | tr -d '[:space:]')"
+          mods=""
+          while IFS= read -r gm; do
+            dir="${gm#./}"; dir="${dir%/go.mod}"
+            mp="$(sed -n 's/^module //p' "$gm" | head -1 | tr -d '[:space:]')"
+            if [[ "$mp" == "$root_mod/$dir" ]]; then
+              mods="$mods $dir"
+            else
+              echo "skipping $gm: module path '$mp' != '$root_mod/$dir' (not a mirror-tagged submodule)"
+            fi
+          done < <(find . -mindepth 2 -name go.mod -not -path './.git/*' | sort)
+          echo "submodules to mirror:$mods"
+
+          failed=0
+          for mod in $mods; do
+            mtag="$mod/$TAG"
+
+            # Never move an existing tag. If it is already published, leave it untouched
+            # (git push would reject a move anyway); flag a mismatch so a bad prior tag is
+            # visible rather than silently tolerated.
+            if git ls-remote --exit-code --tags origin "refs/tags/$mtag" >/dev/null 2>&1; then
+              existing="$(git ls-remote --tags origin "refs/tags/$mtag^{}" | awk 'NR==1{print $1}')"
+              [[ -z "$existing" ]] && existing="$(git ls-remote --tags origin "refs/tags/$mtag" | awk 'NR==1{print $1}')"
+              if [[ "$existing" == "$sha" ]]; then
+                echo "$mtag already at $sha; nothing to do"
+              else
+                echo "::error::$mtag already exists at $existing, not the release commit $sha (a tag was moved or hand-created wrong); not touching it"
+                failed=1
+              fi
+              continue
+            fi
+
+            git tag -a "$mtag" -m "$mod $TAG (mirrored from release $TAG)" "$sha"
+            git push origin "refs/tags/$mtag"
+            echo "created $mtag -> $sha"
+          done
+
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::error::one or more module tags did not match the release commit; see above"
+            exit 1
+          fi
+          echo "All module tags mirror $TAG at $sha."

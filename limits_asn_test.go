@@ -621,7 +621,7 @@ func TestDocumentedASNExample(t *testing.T) {
 	block = block[:strings.Index(block, "```")]
 	// The example relies on the download: put a file where it keeps one.
 	dir := t.TempDir()
-	file := asnStore{dir: dir}.current(asnSetV4)
+	file := filepath.Join(dir, "pfx2as-v4.gz")
 	writeDataFile(t, file, []byte("192.0.2.0\t24\t64496\n"), time.Unix(1_700_000_000, 0))
 	cfg := map[string]string{"SPOOL": "/nonexistent", knobASNDownloadDir: dir}
 	for _, line := range strings.Split(block, "\n") {

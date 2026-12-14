@@ -7,9 +7,18 @@ and [ADMIN_TUNNELING.md](ADMIN_TUNNELING.md) instead.
 
 ## 1. The repository
 
-One Go module, `github.com/bbockelm/golang-ccb`, rooted at the top. The broker
-itself is the root package (`ccbserver`); the command is a thin wrapper that
-reads HTCondor configuration and wires it up.
+Two Go modules. `github.com/bbockelm/golang-ccb`, rooted at the top, is the
+broker: the root package (`ccbserver`), and the command, a thin wrapper that
+reads HTCondor configuration and wires it up. `github.com/bbockelm/golang-ccb/asn`,
+in `asn/`, is the prefix-to-AS data, standard library only, so that other
+programs can use it without the broker's dependencies. The root module requires
+it at a published version: a change to `asn/` that the broker needs is
+published (merged and tagged, or pinned at its commit) before the root module
+moves to it. CI tests each module on its own (the root module's `./...` does not
+reach into `asn/`).
+
+A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
+"Tag submodules on release" workflow then tags the same commit `asn/vX.Y.Z`.
 
 | Path | What is there |
 |---|---|
@@ -19,6 +28,7 @@ reads HTCondor configuration and wires it up.
 | `sqlitestore.go` | reconnect + session persistence (`modernc.org/sqlite`, cgo-free) |
 | `cmd/htc-ccb/` | the daemon: flags, config, `condor_master` integration |
 | `trace.go`, `tracing/` | tracing hooks in the broker (no OpenTelemetry import), and the OpenTelemetry adapters (the broker's hooks, and cedar's command, reverse-connect and client hooks for any Go CEDAR daemon or target) and exporter the daemon uses; `-tags notracing` builds the daemon without it. See [design/TRACING.md](design/TRACING.md) |
+| `asn/`, `asn/asntest/` | address-to-AS lookups from CAIDA's prefix-to-AS and AS Organizations datasets, and the downloader that keeps them current; standard library only, so other programs use it too. `asntest` serves a fake of CAIDA's directories and makes test data |
 | `transport/carrier/` | yamux multiplexing over one byte pipe — what turns a single tunnel into many connections |
 | `transport/wscarrier/` | the WebSocket carrier, including HTTP `CONNECT` through a site proxy |
 | `transport/fstun/` | the filesystem carrier |

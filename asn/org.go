@@ -1,9 +1,10 @@
-package ccbserver
+package asn
 
 import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +17,9 @@ import (
 	"unicode/utf8"
 )
 
-// ASNOrgTable names the organization that holds each AS number, as read
-// from CAIDA's AS Organizations dataset (as2org). It is for display only:
-// log lines that name a source's ASNs add the organization's name and
-// country. It is immutable once built and safe for concurrent use.
+// OrgTable names the organization that holds each AS number, as read
+// from CAIDA's AS Organizations dataset (as2org). It is immutable once
+// built and safe for concurrent use.
 //
 // The file has two kinds of record, each section introduced by a
 // "# format:" line naming its fields, separated by "|":
@@ -31,7 +31,7 @@ import (
 //
 // The fields are found by name, so a column added or moved does not break
 // the parse.
-type ASNOrgTable struct {
+type OrgTable struct {
 	asns []uint32 // sorted
 	orgs []uint32 // orgs[i] is the organization of asns[i]
 	// Organization i's name is text[start[i]:cc[i]] and its country
@@ -40,19 +40,19 @@ type ASNOrgTable struct {
 	cc    []uint32
 	text  string
 
-	info ASNOrgTableInfo
+	info OrgTableInfo
 }
 
-// ASNOrg is an organization that holds an AS number.
-type ASNOrg struct {
+// Org is an organization that holds an AS number.
+type Org struct {
 	Name    string
 	Country string
 }
 
-// ASNOrgTableInfo describes a loaded ASNOrgTable.
-type ASNOrgTableInfo struct {
+// OrgTableInfo describes a loaded OrgTable.
+type OrgTableInfo struct {
 	// File is the file the table was read from.
-	File ASNFile
+	File File
 	// ASNs counts the AS numbers with an organization, and Orgs the
 	// organizations they name.
 	ASNs, Orgs int
@@ -64,30 +64,30 @@ type ASNOrgTableInfo struct {
 }
 
 // Info describes the table.
-func (t *ASNOrgTable) Info() ASNOrgTableInfo {
+func (t *OrgTable) Info() OrgTableInfo {
 	if t == nil {
-		return ASNOrgTableInfo{}
+		return OrgTableInfo{}
 	}
 	return t.info
 }
 
 // Lookup returns the organization that holds asn.
-func (t *ASNOrgTable) Lookup(asn uint32) (ASNOrg, bool) {
+func (t *OrgTable) Lookup(asn uint32) (Org, bool) {
 	if t == nil {
-		return ASNOrg{}, false
+		return Org{}, false
 	}
 	i, ok := slices.BinarySearch(t.asns, asn)
 	if !ok {
-		return ASNOrg{}, false
+		return Org{}, false
 	}
 	o := t.orgs[i]
-	return ASNOrg{Name: t.text[t.start[o]:t.cc[o]], Country: t.text[t.cc[o]:t.start[o+1]]}, true
+	return Org{Name: t.text[t.start[o]:t.cc[o]], Country: t.text[t.cc[o]:t.start[o+1]]}, true
 }
 
-// orgText renders the organizations of asns for a log line:
+// Describe renders the organizations of asns for a log line:
 // "AS64496 Example Networks, Inc. (US); AS64497 ...". ASNs the table does
 // not name are left out; "" if it names none.
-func (t *ASNOrgTable) orgText(asns []uint32) string {
+func (t *OrgTable) Describe(asns []uint32) string {
 	if t == nil {
 		return ""
 	}
@@ -106,19 +106,19 @@ func (t *ASNOrgTable) orgText(asns []uint32) string {
 	return strings.Join(parts, "; ")
 }
 
-// ErrASNOrgFileEmpty reports an AS organizations file in which no AS record
+// ErrOrgFileEmpty reports an AS organizations file in which no AS record
 // names an organization the file has.
-var ErrASNOrgFileEmpty = errors.New("no AS-to-organization records in the file")
+var ErrOrgFileEmpty = errors.New("no AS-to-organization records in the file")
 
 // maxOrgField bounds an organization's name and country as kept: a longer
 // one is cut, at a character boundary.
 const maxOrgField = 200
 
-// ParseASNOrgTable builds a table from AS organizations data, gzip-
+// ParseOrgTable builds a table from AS organizations data, gzip-
 // compressed or not. name labels r in messages. A file with no AS record
 // that names an organization in it is an error; records that do not parse
 // are skipped and counted.
-func ParseASNOrgTable(name string, r io.Reader) (*ASNOrgTable, error) {
+func ParseOrgTable(name string, r io.Reader) (*OrgTable, error) {
 	br, closeGz, err := maybeGunzip(name, r)
 	if err != nil {
 		return nil, err
@@ -140,7 +140,7 @@ func ParseASNOrgTable(name string, r io.Reader) (*ASNOrgTable, error) {
 	}
 	t := p.build()
 	if len(t.asns) == 0 {
-		return nil, fmt.Errorf("%s: %w", name, ErrASNOrgFileEmpty)
+		return nil, fmt.Errorf("%s: %w", name, ErrOrgFileEmpty)
 	}
 	return t, nil
 }
@@ -251,7 +251,7 @@ func (p *orgParser) orgRecord(f [][]byte) {
 
 // build resolves each AS number's organization. The last record for an AS
 // number wins.
-func (p *orgParser) build() *ASNOrgTable {
+func (p *orgParser) build() *OrgTable {
 	start := append(p.start, uint32(p.text.Len()))
 	slices.SortStableFunc(p.ases, func(a, b asOrgRec) int {
 		switch {
@@ -262,7 +262,7 @@ func (p *orgParser) build() *ASNOrgTable {
 		}
 		return 0
 	})
-	t := &ASNOrgTable{start: start, cc: p.cc, text: p.text.String()}
+	t := &OrgTable{start: start, cc: p.cc, text: p.text.String()}
 	used := map[uint32]bool{}
 	skipped := p.skipped
 	for i, a := range p.ases {
@@ -280,7 +280,7 @@ func (p *orgParser) build() *ASNOrgTable {
 	}
 	t.asns = slices.Clip(t.asns)
 	t.orgs = slices.Clip(t.orgs)
-	t.info = ASNOrgTableInfo{ASNs: len(t.asns), Orgs: len(used), Skipped: skipped}
+	t.info = OrgTableInfo{ASNs: len(t.asns), Orgs: len(used), Skipped: skipped}
 	return t
 }
 
@@ -309,24 +309,25 @@ func cleanOrgField(b []byte) string {
 	return strings.TrimSpace(s)
 }
 
-// asnOrgLoader loads an AS organizations file, from the first of several
-// candidates that loads, and reloads it only when it changes. It is safe
-// for concurrent use.
-type asnOrgLoader struct {
-	now func() time.Time
+// OrgLoader loads an AS organizations file, from the first of several
+// candidates that loads, and reloads it only when it changes. The zero
+// value is ready to use, and it is safe for concurrent use.
+type OrgLoader struct {
+	// Now, if set, is the clock LoadedAt is read from.
+	Now func() time.Time
 
 	mu    sync.Mutex
-	table *ASNOrgTable
+	table *OrgTable
 	path  string
 	stat  fileStat
 	sum   [sha256.Size]byte
 }
 
-// load returns the table read from the first of paths that loads, and
+// Load returns the table read from the first of paths that loads, and
 // whether it is a different table from the one returned before. errs
 // collects why the paths before it did not load. If none loads it returns
 // the table loaded before (nil if none) and the errors.
-func (l *asnOrgLoader) load(paths []string) (t *ASNOrgTable, fresh bool, errs []error) {
+func (l *OrgLoader) Load(paths []string) (t *OrgTable, fresh bool, errs []error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, p := range paths {
@@ -339,7 +340,7 @@ func (l *asnOrgLoader) load(paths []string) (t *ASNOrgTable, fresh bool, errs []
 	return l.table, false, errs
 }
 
-func (l *asnOrgLoader) loadOne(p string) (*ASNOrgTable, bool, error) {
+func (l *OrgLoader) loadOne(p string) (*OrgTable, bool, error) {
 	fi, err := os.Stat(p)
 	if err != nil {
 		return nil, false, err
@@ -357,22 +358,22 @@ func (l *asnOrgLoader) loadOne(p string) (*ASNOrgTable, bool, error) {
 		l.stat = st
 		return l.table, false, nil
 	}
-	t, err := ParseASNOrgTable(p, bytes.NewReader(data))
+	t, err := ParseOrgTable(p, bytes.NewReader(data))
 	if err != nil {
 		return nil, false, err
 	}
 	now := time.Now
-	if l.now != nil {
-		now = l.now
+	if l.Now != nil {
+		now = l.Now
 	}
 	t.info.LoadedAt = now()
-	t.info.File = ASNFile{Path: p, Size: st.size, ModTime: st.mtime}
+	t.info.File = File{Path: p, Size: st.size, ModTime: st.mtime, SHA256: hex.EncodeToString(sum[:])}
 	l.table, l.path, l.stat, l.sum = t, p, st, sum
 	return t, true, nil
 }
 
-// reset forgets the table loaded.
-func (l *asnOrgLoader) reset() {
+// Reset forgets the table loaded.
+func (l *OrgLoader) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.table, l.path, l.stat, l.sum = nil, "", fileStat{}, [sha256.Size]byte{}

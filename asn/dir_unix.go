@@ -1,6 +1,6 @@
 //go:build unix
 
-package ccbserver
+package asn
 
 import (
 	"errors"
@@ -11,7 +11,7 @@ import (
 )
 
 // lockASNDir takes an exclusive lock on dir's lock file without waiting, so
-// that one process at a time downloads into dir. It returns errASNDirBusy
+// that one process at a time downloads into dir. It returns ErrDirBusy
 // if another holds it. Closing the file releases the lock.
 func lockASNDir(dir string) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(dir, asnLockFile), os.O_RDWR|os.O_CREATE, 0o644)
@@ -21,7 +21,7 @@ func lockASNDir(dir string) (*os.File, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errASNDirBusy
+			return nil, ErrDirBusy
 		}
 		return nil, err
 	}
@@ -30,8 +30,8 @@ func lockASNDir(dir string) (*os.File, error) {
 
 // checkASNDir refuses a download directory that is not a directory (a
 // symbolic link included), that this process's user does not own, or that
-// its group or others can write: whoever can write there chooses the
-// prefix-to-AS table the broker classifies sources by.
+// its group or others can write: whoever can write there chooses the data
+// the program's tables are built from.
 func checkASNDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	if err != nil {

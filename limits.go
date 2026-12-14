@@ -388,7 +388,7 @@ func (l *Limits) validate() error {
 		return fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS data is configured (%s or %s)",
 			knobASNFiles, knobASNDownload)
 	}
-	if err := l.ASNDownload.validate(); err != nil {
+	if err := l.ASNDownload.Validate(); err != nil {
 		return err
 	}
 	for _, r := range []Rate{l.Total.Connect, l.Total.Register, l.Total.Request, l.Total.ProxyConnect, l.Total.Bandwidth} {
@@ -548,8 +548,8 @@ func (l *Limits) Describe() []string {
 		lines = append(lines, fmt.Sprintf("asn table: %d IPv4 and %d IPv6 prefixes, %d skipped lines, data from %s, loaded %s",
 			i.PrefixesV4, i.PrefixesV6, i.Skipped, i.OldestData().UTC().Format(time.RFC3339), i.LoadedAt.UTC().Format(time.RFC3339)))
 	}
-	if l.ASNDownload.active() {
-		lines = append(lines, l.ASNDownload.describe())
+	if l.ASNDownload.Active() {
+		lines = append(lines, l.ASNDownload.Describe())
 	}
 	t := l.Total
 	lines = append(lines, "total: "+joinParts(
