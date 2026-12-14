@@ -1,5 +1,7 @@
 github.com/PelicanPlatform/classad v0.54.1 h1:9vmdgovAWb+YqRpMqkhvXAygpq5M9EgBhBOjlO/iQek=
 github.com/PelicanPlatform/classad v0.54.1/go.mod h1:PEBQZp1N+KqUcAPMWhHqdCq+P5OSEYT2V14SeiXVM04=
+github.com/bbockelm/golang-ccb/asn v0.0.0-20261214025531-f4f45a2b8eba h1:WRWT2OxyTJz49nyFPBVX7Dnv+MX5++mmUjOwpU3b2jg=
+github.com/bbockelm/golang-ccb/asn v0.0.0-20261214025531-f4f45a2b8eba/go.mod h1:HDkp0TPESC2+do8M2EGx+S5Rt36RoL0fu6+scdKE2NA=
 github.com/bbockelm/gosssd v0.0.4 h1:VfPc8eqINew99vwq3+si4FC+tpcauXrSntGmaii4zqY=
 github.com/bbockelm/gosssd v0.0.4/go.mod h1:Hz8jIcIkQnFmA/ekP2ZWpnPqmyIxftPPFsi+Y3wqRL0=
 github.com/cenkalti/backoff/v7 v7.0.3 h1:oJlXCmDgfNcGYViwioz1cZ1kHebejP4OLfJ/gqMQVWA=

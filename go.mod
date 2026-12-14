@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/PelicanPlatform/classad v0.54.1
+	github.com/bbockelm/golang-ccb/asn v0.0.0-20261214025531-f4f45a2b8eba
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
 	github.com/htcondor/cedar v0.7.26
@@ -60,11 +61,8 @@ require (
 )
 
 require (
-	github.com/bbockelm/golang-ccb/asn v0.0.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/pkg/errors v0.9.1 // indirect
 	golang.org/x/crypto v0.60.0
 )
-
-replace github.com/bbockelm/golang-ccb/asn => ./asn
