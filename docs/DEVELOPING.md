@@ -7,9 +7,18 @@ and [ADMIN_TUNNELING.md](ADMIN_TUNNELING.md) instead.
 
 ## 1. The repository
 
-One Go module, `github.com/bbockelm/golang-ccb`, rooted at the top. The broker
-itself is the root package (`ccbserver`); the command is a thin wrapper that
-reads HTCondor configuration and wires it up.
+Two Go modules. `github.com/bbockelm/golang-ccb`, rooted at the top, is the
+broker: the root package (`ccbserver`), and the command, a thin wrapper that
+reads HTCondor configuration and wires it up. `github.com/bbockelm/golang-ccb/asn`,
+in `asn/`, is the prefix-to-AS data, standard library only, so that other
+programs can use it without the broker's dependencies. The root module requires
+it at a published version: a change to `asn/` that the broker needs is
+published (merged and tagged, or pinned at its commit) before the root module
+moves to it. CI tests each module on its own (the root module's `./...` does not
+reach into `asn/`).
+
+A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
+"Tag submodules on release" workflow then tags the same commit `asn/vX.Y.Z`.
 
 | Path | What is there |
 |---|---|
