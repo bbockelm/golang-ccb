@@ -148,7 +148,10 @@ func TestHTTPSAllowanceSlowStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The first-bytes deadline tells Silent, then Expired, as the carrier
+	// listener does.
 	a.silent(&ticketedPipe{ticket: silent[0]})
+	a.expired(&ticketedPipe{ticket: silent[0]})
 	a.mu.Lock()
 	h := a.https[keyIn(lm.policy().def, netip.MustParseAddr("198.51.100.6"))]
 	a.mu.Unlock()

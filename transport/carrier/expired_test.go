@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// The probation tells the Expired hook of a pipe it closes whose peer had
-// to be authorized and was not, and only of such a pipe.
+// The probation tells the Expired hook of each pipe it closes, whether or
+// not its peer had to be authorized: the broker closed it.
 func TestProbationTellsExpired(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -16,7 +16,7 @@ func TestProbationTellsExpired(t *testing.T) {
 		want int32
 	}{
 		{"not authorized", false, 1},
-		{"authorized on arrival", true, 0},
+		{"authorized on arrival", true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inner := tcpListener(t)
@@ -51,7 +51,7 @@ func TestProbationTellsExpired(t *testing.T) {
 			if n := expired.Load(); n != tc.want {
 				t.Fatalf("Expired ran %d times, want %d", n, tc.want)
 			}
-			if tc.want > 0 && last.Load() != pipe {
+			if last.Load() != pipe {
 				t.Fatal("Expired was not handed the pipe")
 			}
 		})
