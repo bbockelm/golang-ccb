@@ -11,6 +11,8 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
+
+	"github.com/bbockelm/golang-ccb/asn"
 )
 
 // The broker's statistics, published in its collector ad (PublishStats).
@@ -673,26 +675,26 @@ func (s *Server) publishASNDownload(ad *classad.ClassAd, d ASNDownload) {
 	if dl == nil {
 		return
 	}
-	st := dl.status()
+	st := dl.Status()
 	for _, j := range []struct{ job, prefix string }{
-		{asnJobPrefixes, "CCBASNDownload"}, {asnJobOrgs, "CCBASNOrgDownload"}} {
-		js, ok := st.jobs[j.job]
+		{asn.JobPrefixes, "CCBASNDownload"}, {asn.JobOrgs, "CCBASNOrgDownload"}} {
+		js, ok := st.Jobs[j.job]
 		if !ok {
 			continue
 		}
-		unix(j.prefix+"LastAttempt", js.lastAttempt)
-		unix(j.prefix+"LastSuccess", js.lastSuccess)
-		unix(j.prefix+"NextAttempt", js.next)
-		ad.InsertAttr(j.prefix+"Failures", int64(js.failures))
+		unix(j.prefix+"LastAttempt", js.LastAttempt)
+		unix(j.prefix+"LastSuccess", js.LastSuccess)
+		unix(j.prefix+"NextAttempt", js.Next)
+		ad.InsertAttr(j.prefix+"Failures", int64(js.Failures))
 	}
 	for _, f := range []struct{ key, name, time string }{
-		{asnSetV4.key, "CCBASNDownloadFileV4", "CCBASNDownloadFileTimeV4"},
-		{asnSetV6.key, "CCBASNDownloadFileV6", "CCBASNDownloadFileTimeV6"},
-		{asnSetOrg.key, "CCBASNOrgDownloadFile", "CCBASNOrgDownloadFileTime"},
+		{asn.DatasetV4, "CCBASNDownloadFileV4", "CCBASNDownloadFileTimeV4"},
+		{asn.DatasetV6, "CCBASNDownloadFileV6", "CCBASNDownloadFileTimeV6"},
+		{asn.DatasetOrg, "CCBASNOrgDownloadFile", "CCBASNOrgDownloadFileTime"},
 	} {
-		if fs, ok := st.files[f.key]; ok {
-			ad.InsertAttrString(f.name, fs.source)
-			unix(f.time, fs.generated)
+		if fs, ok := st.Files[f.key]; ok {
+			ad.InsertAttrString(f.name, fs.Source)
+			unix(f.time, fs.Generated)
 		}
 	}
 }

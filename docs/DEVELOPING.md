@@ -19,6 +19,7 @@ reads HTCondor configuration and wires it up.
 | `sqlitestore.go` | reconnect + session persistence (`modernc.org/sqlite`, cgo-free) |
 | `cmd/htc-ccb/` | the daemon: flags, config, `condor_master` integration |
 | `trace.go`, `tracing/` | tracing hooks in the broker (no OpenTelemetry import), and the OpenTelemetry adapters (the broker's hooks, and cedar's command, reverse-connect and client hooks for any Go CEDAR daemon or target) and exporter the daemon uses; `-tags notracing` builds the daemon without it. See [design/TRACING.md](design/TRACING.md) |
+| `asn/`, `asn/asntest/` | address-to-AS lookups from CAIDA's prefix-to-AS and AS Organizations datasets, and the downloader that keeps them current; standard library only, so other programs use it too. `asntest` serves a fake of CAIDA's directories and makes test data |
 | `transport/carrier/` | yamux multiplexing over one byte pipe — what turns a single tunnel into many connections |
 | `transport/wscarrier/` | the WebSocket carrier, including HTTP `CONNECT` through a site proxy |
 | `transport/fstun/` | the filesystem carrier |

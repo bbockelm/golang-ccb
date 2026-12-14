@@ -1,6 +1,6 @@
 //go:build !unix
 
-package ccbserver
+package asn
 
 import (
 	"fmt"

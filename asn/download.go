@@ -1,4 +1,4 @@
-package ccbserver
+package asn
 
 import (
 	"bufio"
@@ -28,19 +28,19 @@ import (
 	"time"
 )
 
-// ASNDownload has the Server fetch the data its ASN lookups use, and keep
-// it current: the RouteViews prefix-to-AS files (CAIDA's
-// routeviews-prefix2as and routeviews6-prefix2as datasets), which classes
-// with ASNs are matched against, and CAIDA's AS Organizations dataset, which
-// log lines that name a source's ASNs use to name their holders.
+// Config says which of the data ASN lookups use a Downloader fetches and
+// keeps current: the RouteViews prefix-to-AS files (CAIDA's
+// routeviews-prefix2as and routeviews6-prefix2as datasets), and CAIDA's AS
+// Organizations dataset, which names the holders of AS numbers.
 //
 // The files are kept in Dir, with the previous good copy of each, and with
-// what is known about them in a state file, so a restarted broker loads them
-// at once and does not fetch again while they are fresh. A broker that
-// cannot reach the server keeps working on what it has, or without the data.
-type ASNDownload struct {
-	// Prefixes downloads the prefix-to-AS files; the table is built from
-	// them and from Limits.ASNFiles.
+// what is known about them in a state file, so a restarted process loads
+// them at once and does not fetch again while they are fresh. A process
+// that cannot reach the server keeps working on what it has, or without the
+// data. Config is comparable: a changed Config is a reason to restart the
+// downloads.
+type Config struct {
+	// Prefixes downloads the prefix-to-AS files.
 	Prefixes bool
 	// Orgs downloads the AS organizations file.
 	Orgs bool
@@ -54,43 +54,40 @@ type ASNDownload struct {
 	// latest.as-org2info.txt.gz. "" means CAIDA's.
 	OrgURL string
 	// Interval and OrgInterval are how often each is checked for a newer
-	// file. 0 means DefaultASNPrefixInterval and DefaultASNOrgInterval;
-	// less than MinASNDownloadInterval is refused.
+	// file. 0 means DefaultPrefixInterval and DefaultOrgInterval;
+	// less than MinInterval is refused.
 	Interval, OrgInterval time.Duration
 }
 
-// The defaults for ASNDownload.
+// The defaults for Config.
 const (
-	DefaultASNPrefixURLV4    = "https://publicdata.caida.org/datasets/routing/routeviews-prefix2as"
-	DefaultASNPrefixURLV6    = "https://publicdata.caida.org/datasets/routing/routeviews6-prefix2as"
-	DefaultASNOrgURL         = "https://publicdata.caida.org/datasets/as-organizations"
-	DefaultASNPrefixInterval = 24 * time.Hour
-	DefaultASNOrgInterval    = 7 * 24 * time.Hour
-	MinASNDownloadInterval   = time.Hour
-	// ASNDownloadDirName is the directory under SPOOL the daemon keeps
-	// the files in when CCB_LIMIT_ASN_DOWNLOAD_DIR is unset.
-	ASNDownloadDirName = "htc-ccb-asn"
+	DefaultPrefixURLV4    = "https://publicdata.caida.org/datasets/routing/routeviews-prefix2as"
+	DefaultPrefixURLV6    = "https://publicdata.caida.org/datasets/routing/routeviews6-prefix2as"
+	DefaultOrgURL         = "https://publicdata.caida.org/datasets/as-organizations"
+	DefaultPrefixInterval = 24 * time.Hour
+	DefaultOrgInterval    = 7 * 24 * time.Hour
+	MinInterval           = time.Hour
 )
 
-// active reports whether anything is downloaded.
-func (d ASNDownload) active() bool { return d.Prefixes || d.Orgs }
+// Active reports whether anything is downloaded.
+func (d Config) Active() bool { return d.Prefixes || d.Orgs }
 
-// withDefaults fills in the defaults.
-func (d ASNDownload) withDefaults() ASNDownload {
+// WithDefaults fills in the defaults.
+func (d Config) WithDefaults() Config {
 	if d.URLV4 == "" {
-		d.URLV4 = DefaultASNPrefixURLV4
+		d.URLV4 = DefaultPrefixURLV4
 	}
 	if d.URLV6 == "" {
-		d.URLV6 = DefaultASNPrefixURLV6
+		d.URLV6 = DefaultPrefixURLV6
 	}
 	if d.OrgURL == "" {
-		d.OrgURL = DefaultASNOrgURL
+		d.OrgURL = DefaultOrgURL
 	}
 	if d.Interval == 0 {
-		d.Interval = DefaultASNPrefixInterval
+		d.Interval = DefaultPrefixInterval
 	}
 	if d.OrgInterval == 0 {
-		d.OrgInterval = DefaultASNOrgInterval
+		d.OrgInterval = DefaultOrgInterval
 	}
 	d.URLV4 = strings.TrimRight(d.URLV4, "/")
 	d.URLV6 = strings.TrimRight(d.URLV6, "/")
@@ -98,40 +95,46 @@ func (d ASNDownload) withDefaults() ASNDownload {
 	return d
 }
 
-func (d ASNDownload) validate() error {
-	if !d.active() {
+// Validate checks d: an absolute Dir when anything is downloaded,
+// intervals of at least MinInterval, and http or https directory URLs.
+func (d Config) Validate() error {
+	if !d.Active() {
 		return nil
 	}
 	if !filepath.IsAbs(d.Dir) {
-		return fmt.Errorf("ccbserver: downloading the ASN data needs an absolute directory to keep it in, not %q", d.Dir)
+		return fmt.Errorf("asn: downloading the ASN data needs an absolute directory to keep it in, not %q", d.Dir)
 	}
 	for _, iv := range []time.Duration{d.Interval, d.OrgInterval} {
-		if iv != 0 && iv < MinASNDownloadInterval {
-			return fmt.Errorf("ccbserver: an ASN download interval of %s is under the minimum of %s", iv, MinASNDownloadInterval)
+		if iv != 0 && iv < MinInterval {
+			return fmt.Errorf("asn: an ASN download interval of %s is under the minimum of %s", iv, MinInterval)
 		}
 	}
 	for _, u := range []string{d.URLV4, d.URLV6, d.OrgURL} {
 		if u == "" {
 			continue
 		}
-		if err := checkDownloadURL(u); err != nil {
+		if err := CheckURL(u); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkDownloadURL(u string) error {
+// CheckURL refuses a dataset directory URL that is not http or https, or
+// that carries credentials, a query or a fragment.
+func CheckURL(u string) error {
 	p, err := url.Parse(u)
 	if err != nil || (p.Scheme != "https" && p.Scheme != "http") || p.Host == "" || p.User != nil ||
 		p.RawQuery != "" || p.Fragment != "" {
-		return fmt.Errorf("ccbserver: ASN download URL %q: want an http or https URL of a directory, with no credentials or query", u)
+		return fmt.Errorf("asn: ASN download URL %q: want an http or https URL of a directory, with no credentials or query", u)
 	}
 	return nil
 }
 
-func (d ASNDownload) describe() string {
-	d = d.withDefaults()
+// Describe says what d downloads, from where, how often, and into which
+// directory, for a log line.
+func (d Config) Describe() string {
+	d = d.WithDefaults()
 	var parts []string
 	if d.Prefixes {
 		parts = append(parts, fmt.Sprintf("prefix-to-AS every %s from %s and %s", d.Interval, d.URLV4, d.URLV6))
@@ -153,9 +156,9 @@ type asnDataset struct {
 }
 
 var (
-	asnSetV4  = asnDataset{key: "v4", file: "pfx2as-v4.gz"}
-	asnSetV6  = asnDataset{key: "v6", file: "pfx2as-v6.gz"}
-	asnSetOrg = asnDataset{key: "org", file: "as2org.gz", latest: "latest.as-org2info.txt.gz"}
+	asnSetV4  = asnDataset{key: DatasetV4, file: "pfx2as-v4.gz"}
+	asnSetV6  = asnDataset{key: DatasetV6, file: "pfx2as-v6.gz"}
+	asnSetOrg = asnDataset{key: DatasetOrg, file: "as2org.gz", latest: "latest.as-org2info.txt.gz"}
 )
 
 const (
@@ -339,33 +342,49 @@ const (
 	asnFailureLogEvery   = time.Hour
 	asnMaxFutureSkew     = 48 * time.Hour // a creation-log entry dated further ahead is ignored
 	asnLockFile          = ".lock"
-	asnProjectURL        = "https://github.com/bbockelm/golang-ccb"
-	asnModulePath        = "github.com/bbockelm/golang-ccb"
 	asnCollapseDivisor   = 2 // a file with fewer than 1/2 the records of the one it replaces is refused
-	asnJobPrefixes       = "prefixes"
-	asnJobOrgs           = "orgs"
 	asnDescribePrefixes  = "prefix-to-AS data"
 	asnDescribeOrgs      = "AS organization data"
-	asnDownloadUserAgent = "htc-ccb"
+	defaultProduct       = "golang-ccb-asn"
+	defaultProductURL    = "https://github.com/bbockelm/golang-ccb"
+	defaultProductModule = "github.com/bbockelm/golang-ccb"
 )
 
-// asnUserAgent names the software and nothing else: no site, host or user.
-func asnUserAgent() string {
+// The jobs a Downloader runs, as Recheck and Status name them.
+const (
+	// JobPrefixes downloads the IPv4 and IPv6 prefix-to-AS files.
+	JobPrefixes = "prefixes"
+	// JobOrgs downloads the AS organizations file.
+	JobOrgs = "orgs"
+)
+
+// The datasets a Downloader keeps, as Status and Installed name them.
+const (
+	DatasetV4  = "v4"
+	DatasetV6  = "v6"
+	DatasetOrg = "org"
+)
+
+// userAgent names the software and nothing else: no site, host or user. It
+// is "<product>/<version> (+<url>)", the version being that of module in
+// the running binary's build information (the main module's when module
+// is ""), and left out when unknown.
+func userAgent(product, url, module string) string {
 	v := ""
 	if bi, ok := debug.ReadBuildInfo(); ok {
-		if bi.Main.Path == asnModulePath {
+		if module == "" || bi.Main.Path == module {
 			v = bi.Main.Version
 		}
 		for _, d := range bi.Deps {
-			if d.Path == asnModulePath {
+			if module != "" && d.Path == module {
 				v = d.Version
 			}
 		}
 	}
 	if v == "" || v == "(devel)" {
-		return asnDownloadUserAgent + " (+" + asnProjectURL + ")"
+		return product + " (+" + url + ")"
 	}
-	return asnDownloadUserAgent + "/" + v + " (+" + asnProjectURL + ")"
+	return product + "/" + v + " (+" + url + ")"
 }
 
 // newASNHTTPClient honours the proxy environment (HTTPS_PROXY, HTTP_PROXY,
@@ -433,7 +452,7 @@ func asnRetry(err error) (retry bool, after time.Duration) {
 	return true, 0
 }
 
-// asnDirError is a download directory the broker will not write in: not a
+// asnDirError is a download directory the downloader will not write in: not a
 // directory, or one others can write. It stands until an administrator
 // fixes it, so it waits for the next scheduled check.
 type asnDirError struct{ err error }
@@ -488,9 +507,9 @@ type asnJob struct {
 	sets     []asnDataset
 	base     map[string]string // dataset key -> dataset directory URL
 	interval time.Duration
-	// phase is this broker's time of day (of week, for the weekly check)
+	// phase is this process's time of day (of week, for the weekly check)
 	// for its scheduled checks, chosen at random when the downloader
-	// starts, so that brokers do not all check at once.
+	// starts, so that processes do not all check at once.
 	phase time.Duration
 	next  time.Time
 	// lastWarn is when a failure was last logged at warning level.
@@ -499,22 +518,47 @@ type asnJob struct {
 	fails int
 }
 
-// asnDownloadHooks replace the downloader's randomness and HTTP client in
-// tests.
-type asnDownloadHooks struct {
-	client *http.Client
-	// randN returns a uniform value in [0, n).
-	randN func(n int64) int64
+// Options are what a Downloader needs beyond its Config. The zero value
+// is usable.
+type Options struct {
+	// Product names the program in the User-Agent of every request, with
+	// ProductURL, a page about it, and the version of ProductModule in the
+	// running binary's build information (the main module's when "").
+	// The defaults name this package. Nothing else is sent: no site, host
+	// or user.
+	Product, ProductURL, ProductModule string
+	// Logger receives the downloader's log lines; nil means slog.Default().
+	Logger *slog.Logger
+	// Client sends the requests; nil means a client that honours the
+	// proxy environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY), bounds the
+	// wait for a response's headers, and refuses a redirect from https to
+	// anything else.
+	Client *http.Client
+	// Now is the clock; nil means time.Now. The schedule's timers run on
+	// the time package's clock, so a test that replaces Now runs in a
+	// testing/synctest bubble.
+	Now func() time.Time
+	// RandN returns a uniform value in [0, n): the schedule's random
+	// phase, jitter and backoff. nil means one from crypto/rand.
+	RandN func(n int64) int64
+	// OnInstall, if set, is called after the downloader installs a file,
+	// or finds that another process sharing the directory did: the files
+	// should be loaded again. It is called from the downloader's
+	// goroutine and must not block.
+	OnInstall func()
 }
 
-// asnDownloader runs the schedules, one attempt at a time.
-type asnDownloader struct {
-	cfg     ASNDownload
+// Downloader keeps the files of a Config current, running its schedules
+// one attempt at a time. Create one with NewDownloader; it does nothing
+// until Start.
+type Downloader struct {
+	cfg     Config
 	store   asnStore
 	client  *http.Client
 	ua      string
 	log     *slog.Logger
 	randN   func(int64) int64
+	now     func() time.Time
 	updated func() // called, without blocking, after a file is installed
 
 	// wake makes the schedule look again at when each job is due.
@@ -528,26 +572,44 @@ type asnDownloader struct {
 	busyLogged bool
 }
 
-func newASNDownloader(cfg ASNDownload, log *slog.Logger, hooks *asnDownloadHooks, updated func()) *asnDownloader {
-	cfg = cfg.withDefaults()
-	d := &asnDownloader{
+// NewDownloader returns a downloader for cfg, which should have passed
+// Validate. It reads the state file in cfg.Dir, if there is one, and
+// schedules each job's first attempt: a few minutes after Start, or, for
+// files on disk that are intact and were checked within the interval, at
+// the process's next scheduled check.
+func NewDownloader(cfg Config, opts Options) *Downloader {
+	cfg = cfg.WithDefaults()
+	product, url, module := opts.Product, opts.ProductURL, opts.ProductModule
+	if product == "" {
+		product, url, module = defaultProduct, defaultProductURL, defaultProductModule
+	}
+	if url == "" {
+		url = defaultProductURL
+	}
+	d := &Downloader{
 		cfg:     cfg,
 		store:   asnStore{dir: cfg.Dir},
-		client:  newASNHTTPClient(),
-		ua:      asnUserAgent(),
-		log:     log,
-		randN:   cryptoRandN,
-		updated: updated,
+		client:  opts.Client,
+		ua:      userAgent(product, url, module),
+		log:     opts.Logger,
+		randN:   opts.RandN,
+		now:     opts.Now,
+		updated: opts.OnInstall,
 		wake:    make(chan struct{}, 1),
 	}
-	if hooks != nil {
-		if hooks.client != nil {
-			d.client = hooks.client
-		}
-		if hooks.randN != nil {
-			d.randN = hooks.randN
-		}
+	if d.client == nil {
+		d.client = newASNHTTPClient()
 	}
+	if d.log == nil {
+		d.log = slog.Default()
+	}
+	if d.randN == nil {
+		d.randN = cryptoRandN
+	}
+	if d.now == nil {
+		d.now = time.Now
+	}
+	log := d.log
 	st, err := d.store.readState()
 	if err != nil {
 		log.Warn("ASN download state not read; starting afresh", "error", err)
@@ -560,16 +622,16 @@ func newASNDownloader(cfg ASNDownload, log *slog.Logger, hooks *asnDownloadHooks
 		d.st.Files = map[string]*asnFileState{}
 	}
 	if cfg.Prefixes {
-		d.jobs = append(d.jobs, &asnJob{name: asnJobPrefixes, what: asnDescribePrefixes,
+		d.jobs = append(d.jobs, &asnJob{name: JobPrefixes, what: asnDescribePrefixes,
 			sets: []asnDataset{asnSetV4, asnSetV6}, base: map[string]string{"v4": cfg.URLV4, "v6": cfg.URLV6},
 			interval: cfg.Interval})
 	}
 	if cfg.Orgs {
-		d.jobs = append(d.jobs, &asnJob{name: asnJobOrgs, what: asnDescribeOrgs,
+		d.jobs = append(d.jobs, &asnJob{name: JobOrgs, what: asnDescribeOrgs,
 			sets: []asnDataset{asnSetOrg}, base: map[string]string{"org": cfg.OrgURL},
 			interval: cfg.OrgInterval})
 	}
-	now := time.Now()
+	now := d.now()
 	for _, j := range d.jobs {
 		j.phase = time.Duration(d.randN(int64(j.interval)))
 		j.fails = d.jobState(j).Failures
@@ -587,7 +649,7 @@ func cryptoRandN(n int64) int64 {
 	return int64(binary.LittleEndian.Uint64(b[:]) % uint64(n))
 }
 
-func (d *asnDownloader) jobState(j *asnJob) *asnJobState {
+func (d *Downloader) jobState(j *asnJob) *asnJobState {
 	js := d.st.Jobs[j.name]
 	if js == nil {
 		js = &asnJobState{}
@@ -596,7 +658,7 @@ func (d *asnDownloader) jobState(j *asnJob) *asnJobState {
 	return js
 }
 
-func (d *asnDownloader) fileState(ds asnDataset) *asnFileState {
+func (d *Downloader) fileState(ds asnDataset) *asnFileState {
 	fs := d.st.Files[ds.key]
 	if fs == nil {
 		fs = &asnFileState{}
@@ -607,7 +669,7 @@ func (d *asnDownloader) fileState(ds asnDataset) *asnFileState {
 
 // installedOK reports whether ds's current file is the one the state file
 // describes.
-func (d *asnDownloader) installedOK(ds asnDataset, fs *asnFileState) bool {
+func (d *Downloader) installedOK(ds asnDataset, fs *asnFileState) bool {
 	if fs.SHA256 == "" {
 		return false
 	}
@@ -628,9 +690,9 @@ func fileSHA256(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// slot is this broker's first scheduled time for j at or after t, plus a
+// slot is this process's first scheduled time for j at or after t, plus a
 // jitter of up to an hour (a twenty-fourth of the interval, if less).
-func (d *asnDownloader) slot(j *asnJob, t time.Time) time.Time {
+func (d *Downloader) slot(j *asnJob, t time.Time) time.Time {
 	s := t.Truncate(j.interval).Add(j.phase)
 	for s.Before(t) {
 		s = s.Add(j.interval)
@@ -641,7 +703,7 @@ func (d *asnDownloader) slot(j *asnJob, t time.Time) time.Time {
 // backoff is the wait before retry n (1 for the first): exponential with
 // full jitter, from asnRetryBase doubling to asnRetryCap, and never under
 // asnRetryMin.
-func (d *asnDownloader) backoff(n int) time.Duration {
+func (d *Downloader) backoff(n int) time.Duration {
 	ceil := asnRetryCap
 	if n < 1 {
 		n = 1
@@ -654,10 +716,10 @@ func (d *asnDownloader) backoff(n int) time.Duration {
 
 // firstAttempt schedules j when the downloader starts. Files that are on
 // disk, intact and checked within the interval are not fetched until the
-// broker's next scheduled check; otherwise the first attempt is a few
+// next scheduled check; otherwise the first attempt is a few
 // minutes after startup, and no sooner than a backoff after the last failed
-// attempt, so that a broker restarting in a loop does not fetch in a loop.
-func (d *asnDownloader) firstAttempt(j *asnJob, now time.Time) time.Time {
+// attempt, so that a process restarting in a loop does not fetch in a loop.
+func (d *Downloader) firstAttempt(j *asnJob, now time.Time) time.Time {
 	js := d.jobState(j)
 	fresh := !js.LastSuccess.IsZero() && !js.LastSuccess.After(now) && now.Sub(js.LastSuccess) < j.interval
 	for _, ds := range j.sets {
@@ -688,9 +750,10 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
-// start runs the schedules until ctx ends or the returned stop is called;
-// stop waits for an attempt in flight to end.
-func (d *asnDownloader) start(ctx context.Context) (stop func()) {
+// Start runs the schedules in a goroutine until ctx ends or the returned
+// stop is called; stop waits for an attempt in flight to end. A Downloader
+// is started at most once.
+func (d *Downloader) Start(ctx context.Context) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -703,7 +766,7 @@ func (d *asnDownloader) start(ctx context.Context) (stop func()) {
 	}
 }
 
-func (d *asnDownloader) run(ctx context.Context) {
+func (d *Downloader) run(ctx context.Context) {
 	d.removeTemps()
 	for {
 		d.mu.Lock()
@@ -717,7 +780,7 @@ func (d *asnDownloader) run(ctx context.Context) {
 		if j == nil {
 			return
 		}
-		t := time.NewTimer(time.Until(j.next))
+		t := time.NewTimer(j.next.Sub(d.now()))
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -731,15 +794,16 @@ func (d *asnDownloader) run(ctx context.Context) {
 	}
 }
 
-// recheck brings job's next attempt forward to a few minutes from now,
-// unless it is backing off: the files it installed no longer load.
-func (d *asnDownloader) recheck(job string) {
+// Recheck brings job's (JobPrefixes or JobOrgs) next attempt forward to a
+// few minutes from now, unless it is backing off: for when the files it
+// installed no longer load.
+func (d *Downloader) Recheck(job string) {
 	d.mu.Lock()
 	for _, j := range d.jobs {
 		if j.name != job || j.fails > 0 {
 			continue
 		}
-		soon := time.Now().Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
+		soon := d.now().Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
 		if soon.Before(j.next) {
 			j.next = soon
 		}
@@ -751,8 +815,25 @@ func (d *asnDownloader) recheck(job string) {
 	}
 }
 
+// Sync runs one attempt of each job now, in turn, as its schedule would,
+// and returns their errors joined; each job's next attempt is scheduled
+// from its outcome. Another process checking within half an interval, or
+// downloading into the directory now, counts as success. Use it before
+// Start, or without Start (to fetch the data once); not while Start's
+// schedule runs.
+func (d *Downloader) Sync(ctx context.Context) error {
+	d.removeTemps()
+	var errs []error
+	for _, j := range d.jobs {
+		if err := d.try(ctx, j); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", j.what, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // removeTemps clears temporary files an interrupted attempt left.
-func (d *asnDownloader) removeTemps() {
+func (d *Downloader) removeTemps() {
 	m, _ := filepath.Glob(filepath.Join(d.store.dir, asnTempPattern))
 	for _, p := range m {
 		_ = os.Remove(p)
@@ -763,29 +844,33 @@ func (d *asnDownloader) removeTemps() {
 // schedules j's next attempt. It holds the directory's lock throughout; if
 // another process holds it, or checked within half an interval, it skips
 // the check and loads what that process downloaded.
-func (d *asnDownloader) attempt(ctx context.Context, j *asnJob) {
+func (d *Downloader) attempt(ctx context.Context, j *asnJob) { _ = d.try(ctx, j) }
+
+// try is attempt, returning the attempt's error.
+func (d *Downloader) try(ctx context.Context, j *asnJob) error {
 	if err := d.prepareDir(); err != nil {
 		d.finish(j, err)
-		return
+		return err
 	}
 	lock, err := lockASNDir(d.store.dir)
 	if errors.Is(err, errASNDirBusy) {
 		d.skipBusy(j)
-		return
+		return nil
 	}
 	if err != nil {
-		d.finish(j, &asnDirError{err})
-		return
+		err = &asnDirError{err}
+		d.finish(j, err)
+		return err
 	}
 	defer func() { _ = lock.Close() }()
 	if d.checkedElsewhere(j) {
-		return
+		return nil
 	}
 
-	// The attempt counts as failed until it finishes, on disk: a broker
+	// The attempt counts as failed until it finishes, on disk: a process
 	// that dies part-way (out of memory verifying a file, say) restarts
 	// into the backoff, not into another fetch a few minutes later.
-	now := time.Now()
+	now := d.now()
 	d.mu.Lock()
 	js := d.jobState(j)
 	before := *js
@@ -809,14 +894,15 @@ func (d *asnDownloader) attempt(ctx context.Context, j *asnJob) {
 		st := d.cloneStateLocked()
 		d.mu.Unlock()
 		_ = d.store.writeState(st)
-		return
+		return err
 	}
 	d.finish(j, err)
+	return err
 }
 
 // finish records an attempt's outcome and schedules the next.
-func (d *asnDownloader) finish(j *asnJob, err error) {
-	now := time.Now()
+func (d *Downloader) finish(j *asnJob, err error) {
+	now := d.now()
 	d.mu.Lock()
 	js := d.jobState(j)
 	js.LastAttempt = now
@@ -843,7 +929,7 @@ func (d *asnDownloader) finish(j *asnJob, err error) {
 			"next_attempt", j.next.UTC().Format(time.RFC3339)}
 		if j.fails == 1 || now.Sub(j.lastWarn) >= asnFailureLogEvery {
 			j.lastWarn = now
-			d.log.Warn(j.what+" download failed; the broker goes on with the data it has", attrs...)
+			d.log.Warn(j.what+" download failed; going on with the data on hand", attrs...)
 		} else {
 			d.log.Debug(j.what+" download failed", attrs...)
 		}
@@ -864,7 +950,7 @@ func (d *asnDownloader) finish(j *asnJob, err error) {
 
 // prepareDir creates the download directory if it is missing, and refuses
 // one that is not safe to write in.
-func (d *asnDownloader) prepareDir() error {
+func (d *Downloader) prepareDir() error {
 	dir := d.store.dir
 	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("creating the download directory: %w", err)
@@ -878,13 +964,13 @@ func (d *asnDownloader) prepareDir() error {
 // skipBusy is an attempt that found another process downloading into the
 // directory: it loads what that process installs, and checks again at its
 // next scheduled time. It is not a failure.
-func (d *asnDownloader) skipBusy(j *asnJob) {
+func (d *Downloader) skipBusy(j *asnJob) {
 	d.mu.Lock()
 	logged := d.busyLogged
 	d.busyLogged = true
-	j.next = d.slot(j, time.Now().Add(j.interval/2))
+	j.next = d.slot(j, d.now().Add(j.interval/2))
 	d.mu.Unlock()
-	msg := "another process is downloading the ASN data into this directory; this broker loads what it downloads"
+	msg := "another process is downloading the ASN data into this directory; this process loads what it downloads"
 	if logged {
 		d.log.Debug(msg, "dir", d.store.dir)
 	} else {
@@ -899,12 +985,12 @@ func (d *asnDownloader) skipBusy(j *asnJob) {
 // the directory may have written, and reports whether that process checked
 // j within half an interval. If so j is not checked now: its files are
 // loaded, and it is scheduled from that check.
-func (d *asnDownloader) checkedElsewhere(j *asnJob) bool {
+func (d *Downloader) checkedElsewhere(j *asnJob) bool {
 	disk, err := d.store.readState()
 	if err != nil {
 		return false
 	}
-	now := time.Now()
+	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	mine := d.jobState(j).LastSuccess
@@ -930,7 +1016,7 @@ func (d *asnDownloader) checkedElsewhere(j *asnJob) bool {
 // on disk, keeping this process's own job records where the file has none.
 // It reports whether that names a file other than the one this process
 // last knew: another process installed it, and it should be loaded.
-func (d *asnDownloader) adoptLocked(disk asnState) (changed bool) {
+func (d *Downloader) adoptLocked(disk asnState) (changed bool) {
 	for k, v := range disk.Files {
 		if mine := d.st.Files[k]; mine == nil || mine.SHA256 != v.SHA256 {
 			changed = changed || v.SHA256 != ""
@@ -947,7 +1033,7 @@ func (d *asnDownloader) adoptLocked(disk asnState) (changed bool) {
 	return changed
 }
 
-func (d *asnDownloader) cloneStateLocked() asnState {
+func (d *Downloader) cloneStateLocked() asnState {
 	st := asnState{Jobs: map[string]*asnJobState{}, Files: map[string]*asnFileState{}}
 	for k, v := range d.st.Jobs {
 		c := *v
@@ -962,7 +1048,7 @@ func (d *asnDownloader) cloneStateLocked() asnState {
 
 // sync brings j's datasets up to date. It stops at the first error a retry
 // may cure, and goes on past one that only the next scheduled check may.
-func (d *asnDownloader) sync(ctx context.Context, j *asnJob) (changed bool, err error) {
+func (d *Downloader) sync(ctx context.Context, j *asnJob) (changed bool, err error) {
 	var errs []error
 	for _, ds := range j.sets {
 		var c bool
@@ -994,7 +1080,7 @@ func (d *asnDownloader) sync(ctx context.Context, j *asnJob) (changed bool, err 
 
 // get sends a GET. A response other than 200 or 304 is an *asnHTTPError,
 // its body drained.
-func (d *asnDownloader) get(ctx context.Context, u string, hdr http.Header) (*http.Response, error) {
+func (d *Downloader) get(ctx context.Context, u string, hdr http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -1013,7 +1099,7 @@ func (d *asnDownloader) get(ctx context.Context, u string, hdr http.Header) (*ht
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	return nil, &asnHTTPError{url: u, code: resp.StatusCode,
-		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
+		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), d.now())}
 }
 
 // logEntry is one line of a pfx2as-creation.log.
@@ -1066,7 +1152,7 @@ func newestLogEntry(body []byte, now time.Time) (logEntry, error) {
 // syncIndexed brings a prefix-to-AS dataset up to date: it reads the
 // directory's creation log (conditionally, when it has fetched it before)
 // and downloads the newest file it lists if that is not the one installed.
-func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base string) (bool, error) {
+func (d *Downloader) syncIndexed(ctx context.Context, ds asnDataset, base string) (bool, error) {
 	d.mu.Lock()
 	fs := *d.fileState(ds)
 	d.mu.Unlock()
@@ -1101,7 +1187,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 		if len(body) > maxASNLogBytes {
 			return false, &asnContentError{fmt.Errorf("GET %s: larger than %d bytes", logURL, maxASNLogBytes)}
 		}
-		e, err = newestLogEntry(body, time.Now())
+		e, err = newestLogEntry(body, d.now())
 		if err != nil {
 			return false, &asnContentError{fmt.Errorf("GET %s: %w", logURL, err)}
 		}
@@ -1163,7 +1249,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 	}
 	fs.Source, fs.SourceURL, fs.Seq, fs.Generated = e.path, base, e.seq, e.time
 	fs.ETag, fs.LastModified = got.header.Get("ETag"), got.header.Get("Last-Modified")
-	fs.SHA256, fs.Records, fs.Installed, fs.Rejected, fs.DamagedSHA256 = got.sum, n, time.Now(), "", ""
+	fs.SHA256, fs.Records, fs.Installed, fs.Rejected, fs.DamagedSHA256 = got.sum, n, d.now(), "", ""
 	d.saveFileState(ds, fs)
 	d.log.Info(asnDescribePrefixes+" downloaded", "dataset", ds.key, "file", path.Base(e.path),
 		"prefixes", n, "bytes", got.size)
@@ -1173,7 +1259,7 @@ func (d *asnDownloader) syncIndexed(ctx context.Context, ds asnDataset, base str
 // syncLatest brings the organizations dataset up to date: it fetches the
 // directory's latest file, conditionally on the copy installed (and on the
 // one last refused), and installs it if it differs.
-func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base string) (bool, error) {
+func (d *Downloader) syncLatest(ctx context.Context, ds asnDataset, base string) (bool, error) {
 	d.mu.Lock()
 	fs := *d.fileState(ds)
 	d.mu.Unlock()
@@ -1232,7 +1318,7 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 		d.log.Warn(asnDescribeOrgs+" file refused", "url", fileURL, "error", err)
 		return false, &asnContentError{fmt.Errorf("%s: %w", fileURL, err)}
 	}
-	mtime := time.Now()
+	mtime := d.now()
 	if t, err := http.ParseTime(lm); err == nil {
 		mtime = t
 	}
@@ -1241,14 +1327,14 @@ func (d *asnDownloader) syncLatest(ctx context.Context, ds asnDataset, base stri
 	}
 	fs.URL, fs.Source, fs.SourceURL, fs.Generated = base, ds.latest, base, mtime.Unix()
 	fs.ETag, fs.LastModified, fs.RejectedETag = etag, lm, ""
-	fs.SHA256, fs.Records, fs.Installed, fs.DamagedSHA256 = got.sum, n, time.Now(), ""
+	fs.SHA256, fs.Records, fs.Installed, fs.DamagedSHA256 = got.sum, n, d.now(), ""
 	d.saveFileState(ds, fs)
 	d.log.Info(asnDescribeOrgs+" downloaded", "asns", n, "bytes", got.size,
 		"data_time", mtime.UTC().Format(time.RFC3339))
 	return true, nil
 }
 
-func (d *asnDownloader) saveFileState(ds asnDataset, fs asnFileState) {
+func (d *Downloader) saveFileState(ds asnDataset, fs asnFileState) {
 	d.mu.Lock()
 	*d.fileState(ds) = fs
 	d.mu.Unlock()
@@ -1280,7 +1366,7 @@ func (f *fetched) discard() {
 }
 
 // fetchFile downloads u into a temporary file, bounded in size and time.
-func (d *asnDownloader) fetchFile(ctx context.Context, u string, hdr http.Header) (*fetched, error) {
+func (d *Downloader) fetchFile(ctx context.Context, u string, hdr http.Header) (*fetched, error) {
 	ctx, cancel := context.WithTimeout(ctx, asnFileTimeout)
 	defer cancel()
 	resp, err := d.get(ctx, u, hdr)
@@ -1325,7 +1411,7 @@ func (d *asnDownloader) fetchFile(ctx context.Context, u string, hdr http.Header
 // first; otherwise the previous file is left as it is, as the last one known
 // good. Each step is a rename, so the current file is never missing or
 // partly written.
-func (d *asnDownloader) install(ds asnDataset, got *fetched, keepPrev bool, mtime time.Time) error {
+func (d *Downloader) install(ds asnDataset, got *fetched, keepPrev bool, mtime time.Time) error {
 	cur, prev := d.store.current(ds), d.store.prev(ds)
 	if err := os.Chtimes(got.tmp, mtime, mtime); err != nil {
 		return err
@@ -1454,7 +1540,7 @@ func verifyPrefixFile(p, family string) (int, error) {
 		return 0, err
 	}
 	defer done()
-	t, err := ParseASNTable([]string{"download"}, []io.Reader{r})
+	t, err := ParseTable([]string{"download"}, []io.Reader{r})
 	if err != nil {
 		return 0, err
 	}
@@ -1477,74 +1563,98 @@ func verifyOrgFile(p string) (int, error) {
 		return 0, err
 	}
 	defer done()
-	t, err := ParseASNOrgTable("download", r)
+	t, err := ParseOrgTable("download", r)
 	if err != nil {
 		return 0, err
 	}
 	return t.Info().ASNs, nil
 }
 
-// asnDownloadStatus is what the collector ad publishes.
-type asnDownloadStatus struct {
-	jobs  map[string]asnJobStatus
-	files map[string]asnFileStatus
+// Status is what a Downloader has done and will do.
+type Status struct {
+	// Jobs are the schedules, by job name (JobPrefixes, JobOrgs).
+	Jobs map[string]JobStatus
+	// Files are the files installed, by dataset (DatasetV4, DatasetV6,
+	// DatasetOrg); a dataset with none installed is left out.
+	Files map[string]FileStatus
 }
 
-type asnJobStatus struct {
-	lastAttempt, lastSuccess, next time.Time
-	failures                       int
+// JobStatus is one schedule's record.
+type JobStatus struct {
+	LastAttempt, LastSuccess, Next time.Time
+	// Failures counts the consecutive failed attempts.
+	Failures int
 }
 
-type asnFileStatus struct {
-	source    string
-	generated time.Time
+// FileStatus describes an installed file.
+type FileStatus struct {
+	// Source is the name of the file on the server, without its directory.
+	Source string
+	// Generated is when the data was made: the creation log's time for a
+	// prefix-to-AS file, the server's Last-Modified for the organizations
+	// file. Zero if not known.
+	Generated time.Time
+	// Seq is a prefix-to-AS file's sequence number in its creation log.
+	Seq int64
+	// SHA256 is the installed file's SHA-256, in hex.
+	SHA256 string
 }
 
-func (d *asnDownloader) status() asnDownloadStatus {
+// Status reports the schedules and the files installed.
+func (d *Downloader) Status() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := asnDownloadStatus{jobs: map[string]asnJobStatus{}, files: map[string]asnFileStatus{}}
+	s := Status{Jobs: map[string]JobStatus{}, Files: map[string]FileStatus{}}
 	for _, j := range d.jobs {
 		js := d.jobState(j)
-		s.jobs[j.name] = asnJobStatus{lastAttempt: js.LastAttempt, lastSuccess: js.LastSuccess, next: j.next, failures: j.fails}
+		s.Jobs[j.name] = JobStatus{LastAttempt: js.LastAttempt, LastSuccess: js.LastSuccess, Next: j.next, Failures: j.fails}
 		for _, ds := range j.sets {
-			fs := d.fileState(ds)
-			if fs.Source == "" {
-				continue
+			if fs := d.fileState(ds); fs.Source != "" {
+				s.Files[ds.key] = fs.status()
 			}
-			fst := asnFileStatus{source: path.Base(fs.Source)}
-			if fs.Generated > 0 {
-				fst.generated = time.Unix(fs.Generated, 0)
-			}
-			s.files[ds.key] = fst
 		}
 	}
 	return s
 }
 
-// asnReloader runs reloads after downloads, outside the downloader, so
-// that stopping a downloader never waits on a reload that waits on the
-// lock its stopper holds.
-type asnReloader struct {
-	ch chan struct{}
-}
-
-func newASNReloader() *asnReloader { return &asnReloader{ch: make(chan struct{}, 1)} }
-
-func (r *asnReloader) notify() {
-	select {
-	case r.ch <- struct{}{}:
-	default:
+func (fs *asnFileState) status() FileStatus {
+	f := FileStatus{Source: path.Base(fs.Source), Seq: fs.Seq, SHA256: fs.SHA256}
+	if fs.Generated > 0 {
+		f.Generated = time.Unix(fs.Generated, 0)
 	}
+	return f
 }
 
-func (r *asnReloader) run(ctx context.Context, reload func()) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-r.ch:
-			reload()
+// Installed reads the state file a Downloader keeps in dir and returns
+// what it says of the files installed there, by dataset. A file that was
+// replaced since (by hand, say) is still described: compare its SHA256
+// with the file's (File.SHA256 of a table loaded from it) to tell. A
+// directory with no state file has nothing installed.
+func Installed(dir string) (map[string]FileStatus, error) {
+	st, err := asnStore{dir: dir}.readState()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]FileStatus{}
+	for k, fs := range st.Files {
+		if fs != nil && fs.Source != "" {
+			out[k] = fs.status()
 		}
 	}
+	return out, nil
+}
+
+// PrefixFiles returns the prefix-to-AS files in a download directory to
+// load: the current IPv4 and IPv6 files, or for either one with no current
+// file its previous one. fallback is the same with the previous file in
+// place of every current one that has one, or nil if none has: what to
+// load when the current files do not.
+func PrefixFiles(dir string) (primary, fallback []string) {
+	return asnStore{dir: dir}.loadPaths(asnSetV4, asnSetV6)
+}
+
+// OrgFiles returns the AS organizations file in a download directory to
+// load, as PrefixFiles does.
+func OrgFiles(dir string) (primary, fallback []string) {
+	return asnStore{dir: dir}.loadPaths(asnSetOrg)
 }

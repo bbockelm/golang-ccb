@@ -1,6 +1,6 @@
 //go:build unix
 
-package ccbserver
+package asn
 
 import (
 	"errors"
@@ -30,8 +30,8 @@ func lockASNDir(dir string) (*os.File, error) {
 
 // checkASNDir refuses a download directory that is not a directory (a
 // symbolic link included), that this process's user does not own, or that
-// its group or others can write: whoever can write there chooses the
-// prefix-to-AS table the broker classifies sources by.
+// its group or others can write: whoever can write there chooses the data
+// the program's tables are built from.
 func checkASNDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	if err != nil {

@@ -1,4 +1,4 @@
-package ccbserver
+package asn
 
 import (
 	"fmt"
