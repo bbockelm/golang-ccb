@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -77,7 +78,8 @@ const (
 	// of the last successes have changed. A block learned, demoted or
 	// forgotten is saved at the next sweep.
 	trustSaveEvery = time.Hour
-	// maxTrustFileSize bounds the state file read at startup.
+	// maxTrustFileSize bounds the state file read at startup. A save never
+	// writes more than trustSaveBudget, below it.
 	maxTrustFileSize = 64 << 20
 	// trustFileVersion is the state file's format.
 	trustFileVersion = 1
@@ -147,6 +149,33 @@ func (st *blockState) advance(h int64) {
 		}
 	}
 	st.succHour = h
+}
+
+// savedSuccesses is the ring as the file keeps it: the hours of the last
+// trustDemoteWindow with successes, oldest first.
+func (st *blockState) savedSuccesses(now time.Time) []trustFileHour {
+	st.advance(unixHour(now))
+	var out []trustFileHour
+	for h := st.succHour - 23; h <= st.succHour; h++ {
+		if c := st.succ[((h%24)+24)%24]; c > 0 {
+			out = append(out, trustFileHour{Hour: h, Count: c})
+		}
+	}
+	return out
+}
+
+// loadSuccesses fills the ring from the file's hours: an hour in the future
+// counts as now's, and one more than a day old not at all.
+func (st *blockState) loadSuccesses(hours []trustFileHour, now time.Time) {
+	st.succ, st.succHour = [24]uint32{}, unixHour(now)
+	for _, e := range hours {
+		h := min(e.Hour, st.succHour)
+		if st.succHour-h >= 24 {
+			continue
+		}
+		i := ((h % 24) + 24) % 24
+		st.succ[i] = uint32(min(uint64(st.succ[i])+uint64(e.Count), math.MaxUint32))
+	}
 }
 
 // successes counts the successes in the last trustDemoteWindow.
@@ -628,6 +657,17 @@ func (t *trustStore) knownASNs() []string {
 }
 
 // The state file.
+//
+// It is JSON, unindented. Each block's lockouts of the last day are kept as
+// two arrays, "la" (Unix times) and "lf" (sources), and its successes as
+// "s": the Unix hour of the first count, then a count per hour up to the
+// last hour with any. Files written before kept them as "lockouts" and
+// "successes" lists of objects; those are still read. A broker that knows
+// neither ignores both and keeps the rest.
+
+// trustSaveBudget is the most a save writes: room under maxTrustFileSize
+// for what load reads. A var for tests.
+var trustSaveBudget = maxTrustFileSize - 4096
 
 type trustFile struct {
 	Version int              `json:"version"`
@@ -640,9 +680,53 @@ type trustFileBlock struct {
 	KnownSince  int64  `json:"known_since,omitempty"`
 	LastSuccess int64  `json:"last_success,omitempty"`
 	CooledUntil int64  `json:"cooled_until,omitempty"`
-	// Lockouts are the block's lockouts in the last day, for the rules
-	// that demote it and learn it again.
-	Lockouts []trustFileLockout `json:"lockouts,omitempty"`
+	// LockoutAt and LockoutFrom are the block's lockouts in the last day,
+	// for the rules that demote it and learn it again: when, and which
+	// source.
+	LockoutAt   []int64  `json:"la,omitempty"`
+	LockoutFrom []string `json:"lf,omitempty"`
+	// Successes are the block's authorizations of the last day, counted
+	// per hour, so a restart does not leave its lockouts unanswered: the
+	// Unix hour of the first count, then the counts.
+	Successes []int64 `json:"s,omitempty"`
+
+	// OldLockouts and OldSuccesses are the same as files written before
+	// kept them; read, never written.
+	OldLockouts  []trustFileLockout `json:"lockouts,omitempty"`
+	OldSuccesses []trustFileHour    `json:"successes,omitempty"`
+}
+
+// encodeHours packs the hours of a ring as Successes keeps them.
+func encodeHours(hours []trustFileHour) []int64 {
+	if len(hours) == 0 {
+		return nil
+	}
+	base := hours[0].Hour
+	out := make([]int64, 1+hours[len(hours)-1].Hour-base+1)
+	out[0] = base
+	for _, h := range hours {
+		out[1+h.Hour-base] = int64(h.Count)
+	}
+	return out
+}
+
+// decodeHours unpacks Successes; counts out of range are dropped.
+func decodeHours(s []int64) []trustFileHour {
+	if len(s) < 2 || len(s) > 1+24 {
+		return nil
+	}
+	var out []trustFileHour
+	for i, c := range s[1:] {
+		if c > 0 && c <= math.MaxUint32 {
+			out = append(out, trustFileHour{Hour: s[0] + int64(i), Count: uint32(c)})
+		}
+	}
+	return out
+}
+
+type trustFileHour struct {
+	Hour  int64  `json:"hour"` // Unix time / 3600
+	Count uint32 `json:"count"`
 }
 
 type trustFileLockout struct {
@@ -702,7 +786,11 @@ func (t *trustStore) load(path string) (int, error) {
 		if fb.CooledUntil != 0 {
 			st.cooledUntil = notAfter(time.Unix(fb.CooledUntil, 0), now.Add(trustCooldown))
 		}
-		for _, l := range fb.Lockouts {
+		lockouts := fb.OldLockouts
+		for i := range min(len(fb.LockoutAt), len(fb.LockoutFrom)) {
+			lockouts = append(lockouts, trustFileLockout{At: fb.LockoutAt[i], Source: fb.LockoutFrom[i]})
+		}
+		for _, l := range lockouts {
 			if len(st.lockouts) == maxLockoutNotes {
 				break
 			}
@@ -710,6 +798,7 @@ func (t *trustStore) load(path string) (int, error) {
 		}
 		sort.Slice(st.lockouts, func(i, j int) bool { return st.lockouts[i].at.Before(st.lockouts[j].at) })
 		st.pruneLockouts(now)
+		st.loadSuccesses(append(fb.OldSuccesses, decodeHours(fb.Successes)...), now)
 		if st.known && now.Sub(st.lastSuccess) > trustForgetAfter {
 			continue
 		}
@@ -744,7 +833,7 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 		t.mu.Unlock()
 		return
 	}
-	tf := trustFile{Version: trustFileVersion, Blocks: make([]trustFileBlock, 0, len(t.blocks))}
+	blocks := make([]trustFileBlock, 0, len(t.blocks))
 	for b, st := range t.blocks {
 		fb := trustFileBlock{Block: b.String(), Known: st.known, LastSuccess: st.lastSuccess.Unix()}
 		if !st.since.IsZero() {
@@ -755,15 +844,24 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 		}
 		st.pruneLockouts(now)
 		for _, n := range st.lockouts {
-			fb.Lockouts = append(fb.Lockouts, trustFileLockout{At: n.at.Unix(), Source: n.source})
+			fb.LockoutAt = append(fb.LockoutAt, n.at.Unix())
+			fb.LockoutFrom = append(fb.LockoutFrom, n.source)
 		}
-		tf.Blocks = append(tf.Blocks, fb)
+		fb.Successes = encodeHours(st.savedSuccesses(now))
+		blocks = append(blocks, fb)
 	}
 	path, log := t.path, t.log
 	t.dirty, t.touched, t.savedAt = false, false, now
 	t.mu.Unlock()
-	sort.Slice(tf.Blocks, func(i, j int) bool { return tf.Blocks[i].Block < tf.Blocks[j].Block })
-	if err := writeFileAtomic(path, tf); err != nil {
+	data, trimmed, dropped, err := encodeTrustFile(blocks, trustSaveBudget)
+	if err == nil {
+		err = writeFileAtomic(path, data)
+	}
+	if err == nil && (trimmed > 0 || dropped > 0) && log != nil {
+		log.Warn("the known address blocks did not all fit the trust file; the least recently active were saved without their last day's lockouts and successes, or left out",
+			"file", path, "trimmed", trimmed, "left_out", dropped, "limit", trustSaveBudget)
+	}
+	if err != nil {
 		t.mu.Lock()
 		// Try again at the next sweep; log at most hourly.
 		t.dirty = true
@@ -778,13 +876,63 @@ func (t *trustStore) saveIfDue(now time.Time, final bool) {
 	}
 }
 
-// writeFileAtomic writes v as JSON to path by way of a temporary file in the
-// same directory, renamed into place, so a reader never sees a partial file.
-func writeFileAtomic(path string, v any) error {
-	data, err := json.MarshalIndent(v, "", " ")
-	if err != nil {
-		return err
+// encodeTrustFile encodes blocks as the trust file, in at most budget
+// bytes. If they do not all fit, the blocks whose last success is oldest
+// are saved without their lockouts and successes (trimmed) and, if that is
+// not enough, left out (dropped), so the file is always one load reads.
+func encodeTrustFile(blocks []trustFileBlock, budget int) (data []byte, trimmed, dropped int, err error) {
+	// Most recently active first: the last to lose anything.
+	sort.Slice(blocks, func(i, j int) bool {
+		if blocks[i].LastSuccess != blocks[j].LastSuccess {
+			return blocks[i].LastSuccess > blocks[j].LastSuccess
+		}
+		return blocks[i].Block < blocks[j].Block
+	})
+	head := fmt.Sprintf(`{"version":%d,"blocks":[`, trustFileVersion)
+	const tail = "]}\n"
+	enc := make([][]byte, len(blocks))
+	total := len(head) + len(tail)
+	for i := range blocks {
+		if enc[i], err = json.Marshal(blocks[i]); err != nil {
+			return nil, 0, 0, err
+		}
+		total += len(enc[i]) + 1
 	}
+	for i := len(blocks) - 1; i >= 0 && total > budget; i-- {
+		bare := blocks[i]
+		bare.LockoutAt, bare.LockoutFrom, bare.Successes = nil, nil, nil
+		b, err := json.Marshal(bare)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if len(b) < len(enc[i]) {
+			total -= len(enc[i]) - len(b)
+			enc[i] = b
+			trimmed++
+		}
+	}
+	n := len(enc)
+	for n > 0 && total > budget {
+		n--
+		total -= len(enc[n]) + 1
+		dropped++
+	}
+	enc = enc[:n]
+	sort.Slice(enc, func(i, j int) bool { return string(enc[i]) < string(enc[j]) })
+	out := make([]byte, 0, total)
+	out = append(out, head...)
+	for i, b := range enc {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, b...)
+	}
+	return append(out, tail...), trimmed, dropped, nil
+}
+
+// writeFileAtomic writes data to path by way of a temporary file in the
+// same directory, renamed into place, so a reader never sees a partial file.
+func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+tempInfix+"*")
 	if err != nil {
@@ -798,7 +946,7 @@ func writeFileAtomic(path string, v any) error {
 			_ = os.Remove(name)
 		}
 	}()
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
