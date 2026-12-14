@@ -158,11 +158,11 @@ type asnDataset struct {
 var (
 	asnSetV4  = asnDataset{key: DatasetV4, file: "pfx2as-v4.gz"}
 	asnSetV6  = asnDataset{key: DatasetV6, file: "pfx2as-v6.gz"}
-	asnSetOrg = asnDataset{key: DatasetOrg, file: "as2org.gz", latest: "latest.as-org2info.txt.gz"}
+	asnSetOrg = asnDataset{key: DatasetOrg, file: "as2org.gz", latest: LatestOrgFile}
 )
 
 const (
-	asnCreationLog = "pfx2as-creation.log"
+	asnCreationLog = CreationLog
 	asnStateFile   = "state.json"
 	asnTempPattern = ".download-*.tmp"
 )
@@ -254,6 +254,18 @@ type asnFileState struct {
 	// stream was damaged. The same bytes damaged twice are the server's
 	// file, not the network: that file is refused.
 	DamagedSHA256 string `json:"damaged_sha256,omitempty"`
+
+	// Prev is the file kept as the previous copy, when it was the intact
+	// file installed before.
+	Prev *asnPrevState `json:"prev,omitempty"`
+}
+
+// asnPrevState describes the previous copy of a dataset's file.
+type asnPrevState struct {
+	Source    string `json:"source,omitempty"`
+	Seq       int64  `json:"seq,omitempty"`
+	Generated int64  `json:"generated,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 func (s asnStore) readState() (asnState, error) {
@@ -358,6 +370,14 @@ const (
 	JobOrgs = "orgs"
 )
 
+// The files of CAIDA's dataset directories a Downloader reads.
+const (
+	// CreationLog lists a prefix-to-AS directory's files.
+	CreationLog = "pfx2as-creation.log"
+	// LatestOrgFile is the newest file of the AS Organizations directory.
+	LatestOrgFile = "latest.as-org2info.txt.gz"
+)
+
 // The datasets a Downloader keeps, as Status and Installed name them.
 const (
 	DatasetV4  = "v4"
@@ -368,7 +388,7 @@ const (
 // userAgent names the software and nothing else: no site, host or user. It
 // is "<product>/<version> (+<url>)", the version being that of module in
 // the running binary's build information (the main module's when module
-// is ""), and left out when unknown.
+// is ""); the version is left out when unknown, and the URL when "".
 func userAgent(product, url, module string) string {
 	v := ""
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -381,10 +401,14 @@ func userAgent(product, url, module string) string {
 			}
 		}
 	}
-	if v == "" || v == "(devel)" {
-		return product + " (+" + url + ")"
+	ua := product
+	if v != "" && v != "(devel)" {
+		ua += "/" + v
 	}
-	return product + "/" + v + " (+" + url + ")"
+	if url != "" {
+		ua += " (+" + url + ")"
+	}
+	return ua
 }
 
 // newASNHTTPClient honours the proxy environment (HTTPS_PROXY, HTTP_PROXY,
@@ -407,44 +431,47 @@ func checkASNRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// asnHTTPError is a response other than 200 or 304.
-type asnHTTPError struct {
-	url        string
-	code       int
-	retryAfter time.Duration
+// HTTPError is a response other than 200 or 304. Sync and the log report
+// it; errors.As finds it in what Sync returns.
+type HTTPError struct {
+	URL        string
+	StatusCode int
+	// RetryAfter is the server's Retry-After, capped at a week; 0 if none.
+	RetryAfter time.Duration
 }
 
-func (e *asnHTTPError) Error() string {
-	s := strings.TrimSpace(fmt.Sprintf("GET %s: %d %s", e.url, e.code, http.StatusText(e.code)))
-	if e.retryAfter > 0 {
-		s += fmt.Sprintf(" (retry after %s)", e.retryAfter)
+func (e *HTTPError) Error() string {
+	s := strings.TrimSpace(fmt.Sprintf("GET %s: %d %s", e.URL, e.StatusCode, http.StatusText(e.StatusCode)))
+	if e.RetryAfter > 0 {
+		s += fmt.Sprintf(" (retry after %s)", e.RetryAfter)
 	}
 	return s
 }
 
-// asnContentError is a file the server sent that was refused. Fetching it
-// again would fetch the same file, so it waits for the next scheduled check.
-type asnContentError struct{ err error }
+// ContentError is a file the server sent that was refused: it did not
+// verify, or it is the file refused before. Fetching it again would fetch
+// the same file, so the next attempt waits for the next scheduled check.
+type ContentError struct{ Err error }
 
-func (e *asnContentError) Error() string { return e.err.Error() }
-func (e *asnContentError) Unwrap() error { return e.err }
+func (e *ContentError) Error() string { return e.Err.Error() }
+func (e *ContentError) Unwrap() error { return e.Err }
 
 // asnRetry says how to follow a failed attempt: retry with backoff (and
 // no sooner than after), or wait for the next scheduled check.
 func asnRetry(err error) (retry bool, after time.Duration) {
-	var he *asnHTTPError
+	var he *HTTPError
 	if errors.As(err, &he) {
 		switch {
-		case he.code == http.StatusRequestTimeout, he.code == http.StatusTooManyRequests, he.code >= 500:
-			return true, he.retryAfter
+		case he.StatusCode == http.StatusRequestTimeout, he.StatusCode == http.StatusTooManyRequests, he.StatusCode >= 500:
+			return true, he.RetryAfter
 		}
-		return false, he.retryAfter
+		return false, he.RetryAfter
 	}
-	var ce *asnContentError
+	var ce *ContentError
 	if errors.As(err, &ce) {
 		return false, 0
 	}
-	var de *asnDirError
+	var de *DirError
 	if errors.As(err, &de) {
 		return false, 0
 	}
@@ -452,17 +479,40 @@ func asnRetry(err error) (retry bool, after time.Duration) {
 	return true, 0
 }
 
-// asnDirError is a download directory the downloader will not write in: not a
+// DirError is a download directory the downloader will not write in: not a
 // directory, or one others can write. It stands until an administrator
-// fixes it, so it waits for the next scheduled check.
-type asnDirError struct{ err error }
+// fixes it, so the next attempt waits for the next scheduled check.
+type DirError struct{ Err error }
 
-func (e *asnDirError) Error() string { return "download directory: " + e.err.Error() }
-func (e *asnDirError) Unwrap() error { return e.err }
+func (e *DirError) Error() string { return "download directory: " + e.Err.Error() }
+func (e *DirError) Unwrap() error { return e.Err }
 
-// errASNDirBusy is a download directory another process is downloading
-// into.
-var errASNDirBusy = errors.New("another process is downloading into the directory")
+// Outcomes of a Sync that are not failures and installed nothing, for
+// errors.Is.
+var (
+	// ErrDirBusy: another process holds the download directory's lock and
+	// is downloading into it.
+	ErrDirBusy = errors.New("another process is downloading into the directory")
+	// ErrCheckedElsewhere: another process sharing the directory checked
+	// within half an interval; the files on disk are what it installed.
+	ErrCheckedElsewhere = errors.New("another process sharing the directory checked it recently")
+	// ErrNotDue: the job's files are fresh, or it is waiting out a backoff
+	// or a server's Retry-After, so it was not checked (see NotDueError).
+	ErrNotDue = errors.New("not due")
+)
+
+// NotDueError is a job Sync did not check, and when it may be checked.
+type NotDueError struct {
+	Job   string
+	Until time.Time
+}
+
+func (e *NotDueError) Error() string {
+	return fmt.Sprintf("%s: not due until %s", e.Job, e.Until.UTC().Format(time.RFC3339))
+}
+
+// Is makes errors.Is(err, ErrNotDue) true.
+func (e *NotDueError) Is(target error) bool { return target == ErrNotDue }
 
 // asnDamaged reports whether a downloaded file failed verification because
 // its compressed stream is damaged -- cut short, or corrupt -- rather than
@@ -512,6 +562,9 @@ type asnJob struct {
 	// starts, so that processes do not all check at once.
 	phase time.Duration
 	next  time.Time
+	// earliest is when Sync may next check j: next, less the few minutes
+	// a starting process waits before its first attempt.
+	earliest time.Time
 	// lastWarn is when a failure was last logged at warning level.
 	lastWarn time.Time
 	// fails counts consecutive failed attempts since the last success.
@@ -521,18 +574,22 @@ type asnJob struct {
 // Options are what a Downloader needs beyond its Config. The zero value
 // is usable.
 type Options struct {
-	// Product names the program in the User-Agent of every request, with
-	// ProductURL, a page about it, and the version of ProductModule in the
-	// running binary's build information (the main module's when "").
-	// The defaults name this package. Nothing else is sent: no site, host
-	// or user.
+	// Product names the program in the User-Agent of every request,
+	// "<Product>/<version> (+<ProductURL>)": the version is that of
+	// ProductModule in the running binary's build information (the main
+	// module's when ""), and the URL, a page about the program, is left out
+	// when "". With Product "", the User-Agent names this package. Nothing
+	// else is sent: no site, host or user.
 	Product, ProductURL, ProductModule string
 	// Logger receives the downloader's log lines; nil means slog.Default().
 	Logger *slog.Logger
 	// Client sends the requests; nil means a client that honours the
 	// proxy environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY), bounds the
-	// wait for a response's headers, and refuses a redirect from https to
-	// anything else.
+	// wait for a response's headers to a minute, and refuses a redirect
+	// from https to anything else. A client given here is copied, and the
+	// copy still refuses that redirect (and stops after five) before
+	// applying the client's own CheckRedirect; bounding the wait for
+	// headers is up to its Transport.
 	Client *http.Client
 	// Now is the clock; nil means time.Now. The schedule's timers run on
 	// the time package's clock, so a test that replaces Now runs in a
@@ -542,9 +599,11 @@ type Options struct {
 	// phase, jitter and backoff. nil means one from crypto/rand.
 	RandN func(n int64) int64
 	// OnInstall, if set, is called after the downloader installs a file,
-	// or finds that another process sharing the directory did: the files
-	// should be loaded again. It is called from the downloader's
-	// goroutine and must not block.
+	// or finds that another process sharing the directory did (or is
+	// downloading into it): the files should be loaded again. It runs on
+	// the goroutine of the attempt -- Start's, or the caller's of Sync --
+	// with no lock held, so it may call Status and Recheck; the next
+	// attempt waits for it to return.
 	OnInstall func()
 }
 
@@ -583,9 +642,6 @@ func NewDownloader(cfg Config, opts Options) *Downloader {
 	if product == "" {
 		product, url, module = defaultProduct, defaultProductURL, defaultProductModule
 	}
-	if url == "" {
-		url = defaultProductURL
-	}
 	d := &Downloader{
 		cfg:     cfg,
 		store:   asnStore{dir: cfg.Dir},
@@ -599,6 +655,19 @@ func NewDownloader(cfg Config, opts Options) *Downloader {
 	}
 	if d.client == nil {
 		d.client = newASNHTTPClient()
+	} else {
+		c := *d.client
+		own := c.CheckRedirect
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := checkASNRedirect(req, via); err != nil {
+				return err
+			}
+			if own != nil {
+				return own(req, via)
+			}
+			return nil
+		}
+		d.client = &c
 	}
 	if d.log == nil {
 		d.log = slog.Default()
@@ -635,7 +704,7 @@ func NewDownloader(cfg Config, opts Options) *Downloader {
 	for _, j := range d.jobs {
 		j.phase = time.Duration(d.randN(int64(j.interval)))
 		j.fails = d.jobState(j).Failures
-		j.next = d.firstAttempt(j, now)
+		j.next, j.earliest = d.firstAttempt(j, now)
 	}
 	return d
 }
@@ -719,28 +788,32 @@ func (d *Downloader) backoff(n int) time.Duration {
 // next scheduled check; otherwise the first attempt is a few
 // minutes after startup, and no sooner than a backoff after the last failed
 // attempt, so that a process restarting in a loop does not fetch in a loop.
-func (d *Downloader) firstAttempt(j *asnJob, now time.Time) time.Time {
+//
+// earliest is the same without the startup wait: when Sync may check j.
+func (d *Downloader) firstAttempt(j *asnJob, now time.Time) (next, earliest time.Time) {
 	js := d.jobState(j)
 	fresh := !js.LastSuccess.IsZero() && !js.LastSuccess.After(now) && now.Sub(js.LastSuccess) < j.interval
 	for _, ds := range j.sets {
 		fresh = fresh && d.installedOK(ds, d.fileState(ds))
 	}
-	var next time.Time
 	if fresh {
 		next = d.slot(j, maxTime(now, js.LastSuccess.Add(j.interval/2)))
+		earliest = next
 	} else {
 		next = now.Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
 		if js.Failures > 0 && !js.LastAttempt.IsZero() && !js.LastAttempt.After(now) {
-			next = maxTime(next, js.LastAttempt.Add(d.backoff(js.Failures)))
+			earliest = js.LastAttempt.Add(d.backoff(js.Failures))
+			next = maxTime(next, earliest)
 		}
 	}
 	// A wait the last attempt was told to keep (a Retry-After, or the
 	// next scheduled check) outlives a restart. One implausibly far off --
 	// a clock that was wrong when it was written -- is ignored.
-	if nb := js.NotBefore; nb.After(next) && nb.Sub(now) <= 2*j.interval {
-		next = nb
+	if nb := js.NotBefore; nb.Sub(now) <= 2*j.interval {
+		earliest = maxTime(earliest, nb)
+		next = maxTime(next, nb)
 	}
-	return next
+	return next, earliest
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -767,7 +840,6 @@ func (d *Downloader) Start(ctx context.Context) (stop func()) {
 }
 
 func (d *Downloader) run(ctx context.Context) {
-	d.removeTemps()
 	for {
 		d.mu.Lock()
 		var j *asnJob
@@ -803,9 +875,13 @@ func (d *Downloader) Recheck(job string) {
 		if j.name != job || j.fails > 0 {
 			continue
 		}
-		soon := d.now().Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
+		now := d.now()
+		soon := now.Add(asnStartupMin + time.Duration(d.randN(int64(asnStartupSpread))))
 		if soon.Before(j.next) {
 			j.next = soon
+		}
+		if now.Before(j.earliest) {
+			j.earliest = now
 		}
 	}
 	d.mu.Unlock()
@@ -815,16 +891,38 @@ func (d *Downloader) Recheck(job string) {
 	}
 }
 
-// Sync runs one attempt of each job now, in turn, as its schedule would,
-// and returns their errors joined; each job's next attempt is scheduled
-// from its outcome. Another process checking within half an interval, or
-// downloading into the directory now, counts as success. Use it before
-// Start, or without Start (to fetch the data once); not while Start's
-// schedule runs.
-func (d *Downloader) Sync(ctx context.Context) error {
-	d.removeTemps()
+// SyncOptions change what Sync does.
+type SyncOptions struct {
+	// Force checks every job now, even one whose files are fresh or that is
+	// waiting out a backoff or a server's Retry-After. Use it sparingly: it
+	// is what the schedule exists to avoid.
+	Force bool
+}
+
+// Sync runs one attempt of each job that is due, in turn, as its schedule
+// would; each job's next attempt is scheduled from its outcome. A job is
+// not due while its files are fresh (checked within the interval, and
+// intact), or while it waits out a backoff after failures or a server's
+// Retry-After, all of which outlive a restart: so a process that restarts
+// in a loop, or runs Sync from cron, sends no more requests than one that
+// keeps running. Use it before Start, or without Start (to fetch the data
+// once); not while Start's schedule runs.
+//
+// It returns nil when every job was checked and its files are current
+// (downloaded now, or already up to date). Otherwise it returns each other
+// job's outcome, joined: ErrNotDue (a *NotDueError says until when),
+// ErrDirBusy, ErrCheckedElsewhere, or why the attempt failed (an
+// *HTTPError, a *ContentError, a *DirError, or a network or disk error).
+func (d *Downloader) Sync(ctx context.Context, opts SyncOptions) error {
 	var errs []error
 	for _, j := range d.jobs {
+		d.mu.Lock()
+		earliest := j.earliest
+		d.mu.Unlock()
+		if !opts.Force && d.now().Before(earliest) {
+			errs = append(errs, &NotDueError{Job: j.name, Until: earliest})
+			continue
+		}
 		if err := d.try(ctx, j); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", j.what, err))
 		}
@@ -832,7 +930,9 @@ func (d *Downloader) Sync(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// removeTemps clears temporary files an interrupted attempt left.
+// removeTemps clears temporary files an interrupted attempt left. The
+// caller holds the directory's lock: only its holder writes temporary
+// files, so any there are left over.
 func (d *Downloader) removeTemps() {
 	m, _ := filepath.Glob(filepath.Join(d.store.dir, asnTempPattern))
 	for _, p := range m {
@@ -853,18 +953,19 @@ func (d *Downloader) try(ctx context.Context, j *asnJob) error {
 		return err
 	}
 	lock, err := lockASNDir(d.store.dir)
-	if errors.Is(err, errASNDirBusy) {
+	if errors.Is(err, ErrDirBusy) {
 		d.skipBusy(j)
-		return nil
+		return ErrDirBusy
 	}
 	if err != nil {
-		err = &asnDirError{err}
+		err = &DirError{err}
 		d.finish(j, err)
 		return err
 	}
 	defer func() { _ = lock.Close() }()
+	d.removeTemps()
 	if d.checkedElsewhere(j) {
-		return nil
+		return ErrCheckedElsewhere
 	}
 
 	// The attempt counts as failed until it finishes, on disk: a process
@@ -935,6 +1036,7 @@ func (d *Downloader) finish(j *asnJob, err error) {
 		}
 	}
 	js.Failures = j.fails
+	j.earliest = j.next
 	st := d.cloneStateLocked()
 	d.mu.Unlock()
 	if serr := d.store.writeState(st); serr != nil {
@@ -956,7 +1058,7 @@ func (d *Downloader) prepareDir() error {
 		return fmt.Errorf("creating the download directory: %w", err)
 	}
 	if err := checkASNDir(dir); err != nil {
-		return &asnDirError{err}
+		return &DirError{err}
 	}
 	return nil
 }
@@ -969,6 +1071,7 @@ func (d *Downloader) skipBusy(j *asnJob) {
 	logged := d.busyLogged
 	d.busyLogged = true
 	j.next = d.slot(j, d.now().Add(j.interval/2))
+	j.earliest = j.next
 	d.mu.Unlock()
 	msg := "another process is downloading the ASN data into this directory; this process loads what it downloads"
 	if logged {
@@ -992,24 +1095,24 @@ func (d *Downloader) checkedElsewhere(j *asnJob) bool {
 	}
 	now := d.now()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	mine := d.jobState(j).LastSuccess
+	elsewhere := false
 	if disk.Jobs != nil {
 		if theirs := disk.Jobs[j.name]; theirs != nil && theirs.LastSuccess.After(mine) &&
 			!theirs.LastSuccess.After(now) && now.Sub(theirs.LastSuccess) < j.interval/2 {
-			d.adoptLocked(disk)
+			elsewhere = true
 			j.fails = 0
 			j.next = d.slot(j, theirs.LastSuccess.Add(j.interval/2))
-			if d.updated != nil {
-				d.updated() // does not block
-			}
-			return true
+			j.earliest = j.next
 		}
 	}
-	if d.adoptLocked(disk) && d.updated != nil {
-		d.updated() // does not block
+	changed := d.adoptLocked(disk)
+	d.mu.Unlock()
+	// Outside the lock: the callback may call Status or Recheck.
+	if (elsewhere || changed) && d.updated != nil {
+		d.updated()
 	}
-	return false
+	return elsewhere
 }
 
 // adoptLocked takes the state file's record of the files, which is what is
@@ -1078,7 +1181,7 @@ func (d *Downloader) sync(ctx context.Context, j *asnJob) (changed bool, err err
 	return changed, errs[0]
 }
 
-// get sends a GET. A response other than 200 or 304 is an *asnHTTPError,
+// get sends a GET. A response other than 200 or 304 is an *HTTPError,
 // its body drained.
 func (d *Downloader) get(ctx context.Context, u string, hdr http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -1098,8 +1201,8 @@ func (d *Downloader) get(ctx context.Context, u string, hdr http.Header) (*http.
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
-	return nil, &asnHTTPError{url: u, code: resp.StatusCode,
-		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), d.now())}
+	return nil, &HTTPError{URL: u, StatusCode: resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), d.now())}
 }
 
 // logEntry is one line of a pfx2as-creation.log.
@@ -1185,11 +1288,11 @@ func (d *Downloader) syncIndexed(ctx context.Context, ds asnDataset, base string
 			return false, fmt.Errorf("GET %s: %w", logURL, err)
 		}
 		if len(body) > maxASNLogBytes {
-			return false, &asnContentError{fmt.Errorf("GET %s: larger than %d bytes", logURL, maxASNLogBytes)}
+			return false, &ContentError{fmt.Errorf("GET %s: larger than %d bytes", logURL, maxASNLogBytes)}
 		}
 		e, err = newestLogEntry(body, d.now())
 		if err != nil {
-			return false, &asnContentError{fmt.Errorf("GET %s: %w", logURL, err)}
+			return false, &ContentError{fmt.Errorf("GET %s: %w", logURL, err)}
 		}
 		fs.URL, fs.LogETag, fs.LogLastModified = base, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")
 		fs.NewestPath, fs.NewestSeq, fs.NewestTime = e.path, e.seq, e.time
@@ -1212,7 +1315,7 @@ func (d *Downloader) syncIndexed(ctx context.Context, ds asnDataset, base string
 		return false, nil
 	case e.path == fs.Rejected:
 		// Still a failure: the data is not current.
-		return false, &asnContentError{fmt.Errorf("the newest IP%s file, %s, was refused; waiting for a newer one",
+		return false, &ContentError{fmt.Errorf("the newest IP%s file, %s, was refused; waiting for a newer one",
 			ds.key, e.path)}
 	}
 
@@ -1238,7 +1341,7 @@ func (d *Downloader) syncIndexed(ctx context.Context, ds asnDataset, base string
 		fs.Rejected = e.path
 		d.saveFileState(ds, fs)
 		d.log.Warn(asnDescribePrefixes+" file refused", "url", fileURL, "error", err)
-		return false, &asnContentError{fmt.Errorf("%s: %w", fileURL, err)}
+		return false, &ContentError{fmt.Errorf("%s: %w", fileURL, err)}
 	}
 	mtime := time.Unix(e.time, 0)
 	if lm, err := http.ParseTime(got.header.Get("Last-Modified")); err == nil {
@@ -1246,6 +1349,9 @@ func (d *Downloader) syncIndexed(ctx context.Context, ds asnDataset, base string
 	}
 	if err := d.install(ds, got, ok, mtime); err != nil {
 		return false, err
+	}
+	if ok {
+		fs.Prev = &asnPrevState{Source: fs.Source, Seq: fs.Seq, Generated: fs.Generated, SHA256: fs.SHA256}
 	}
 	fs.Source, fs.SourceURL, fs.Seq, fs.Generated = e.path, base, e.seq, e.time
 	fs.ETag, fs.LastModified = got.header.Get("ETag"), got.header.Get("Last-Modified")
@@ -1288,7 +1394,7 @@ func (d *Downloader) syncLatest(ctx context.Context, ds asnDataset, base string)
 	defer got.discard()
 	if got.notModified && rejected {
 		// Still a failure: the data is not current.
-		return false, &asnContentError{fmt.Errorf("%s is still the file refused; waiting for a newer one", fileURL)}
+		return false, &ContentError{fmt.Errorf("%s is still the file refused; waiting for a newer one", fileURL)}
 	}
 	if got.notModified {
 		d.log.Debug(asnDescribeOrgs + " is up to date")
@@ -1316,7 +1422,7 @@ func (d *Downloader) syncLatest(ctx context.Context, ds asnDataset, base string)
 		fs.URL, fs.RejectedETag = base, etag
 		d.saveFileState(ds, fs)
 		d.log.Warn(asnDescribeOrgs+" file refused", "url", fileURL, "error", err)
-		return false, &asnContentError{fmt.Errorf("%s: %w", fileURL, err)}
+		return false, &ContentError{fmt.Errorf("%s: %w", fileURL, err)}
 	}
 	mtime := d.now()
 	if t, err := http.ParseTime(lm); err == nil {
@@ -1324,6 +1430,9 @@ func (d *Downloader) syncLatest(ctx context.Context, ds asnDataset, base string)
 	}
 	if err := d.install(ds, got, ok, mtime); err != nil {
 		return false, err
+	}
+	if ok {
+		fs.Prev = &asnPrevState{Source: fs.Source, Seq: fs.Seq, Generated: fs.Generated, SHA256: fs.SHA256}
 	}
 	fs.URL, fs.Source, fs.SourceURL, fs.Generated = base, ds.latest, base, mtime.Unix()
 	fs.ETag, fs.LastModified, fs.RejectedETag = etag, lm, ""
@@ -1378,7 +1487,7 @@ func (d *Downloader) fetchFile(ctx context.Context, u string, hdr http.Header) (
 		return &fetched{notModified: true, header: resp.Header}, nil
 	}
 	if resp.ContentLength > maxASNFileBytes {
-		return nil, &asnContentError{fmt.Errorf("GET %s: %d bytes, more than the %d allowed", u, resp.ContentLength, maxASNFileBytes)}
+		return nil, &ContentError{fmt.Errorf("GET %s: %d bytes, more than the %d allowed", u, resp.ContentLength, maxASNFileBytes)}
 	}
 	f, err := os.CreateTemp(d.store.dir, asnTempPattern)
 	if err != nil {
@@ -1388,7 +1497,7 @@ func (d *Downloader) fetchFile(ctx context.Context, u string, hdr http.Header) (
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxASNFileBytes+1))
 	if err == nil && n > maxASNFileBytes {
-		err = &asnContentError{fmt.Errorf("larger than the %d bytes allowed", maxASNFileBytes)}
+		err = &ContentError{fmt.Errorf("larger than the %d bytes allowed", maxASNFileBytes)}
 	}
 	if err == nil && resp.ContentLength >= 0 && n != resp.ContentLength {
 		err = fmt.Errorf("received %d of %d bytes", n, resp.ContentLength)
@@ -1572,6 +1681,8 @@ func verifyOrgFile(p string) (int, error) {
 
 // Status is what a Downloader has done and will do.
 type Status struct {
+	// Dir is the download directory.
+	Dir string
 	// Jobs are the schedules, by job name (JobPrefixes, JobOrgs).
 	Jobs map[string]JobStatus
 	// Files are the files installed, by dataset (DatasetV4, DatasetV6,
@@ -1598,13 +1709,16 @@ type FileStatus struct {
 	Seq int64
 	// SHA256 is the installed file's SHA-256, in hex.
 	SHA256 string
+	// Previous describes the file kept as the previous copy, when it is
+	// the one installed before this one; nil if not known.
+	Previous *FileStatus
 }
 
 // Status reports the schedules and the files installed.
 func (d *Downloader) Status() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := Status{Jobs: map[string]JobStatus{}, Files: map[string]FileStatus{}}
+	s := Status{Dir: d.store.dir, Jobs: map[string]JobStatus{}, Files: map[string]FileStatus{}}
 	for _, j := range d.jobs {
 		js := d.jobState(j)
 		s.Jobs[j.name] = JobStatus{LastAttempt: js.LastAttempt, LastSuccess: js.LastSuccess, Next: j.next, Failures: j.fails}
@@ -1618,9 +1732,18 @@ func (d *Downloader) Status() Status {
 }
 
 func (fs *asnFileState) status() FileStatus {
-	f := FileStatus{Source: path.Base(fs.Source), Seq: fs.Seq, SHA256: fs.SHA256}
-	if fs.Generated > 0 {
-		f.Generated = time.Unix(fs.Generated, 0)
+	f := fileStatus(fs.Source, fs.Seq, fs.Generated, fs.SHA256)
+	if p := fs.Prev; p != nil && p.SHA256 != "" {
+		prev := fileStatus(p.Source, p.Seq, p.Generated, p.SHA256)
+		f.Previous = &prev
+	}
+	return f
+}
+
+func fileStatus(source string, seq, generated int64, sum string) FileStatus {
+	f := FileStatus{Source: path.Base(source), Seq: seq, SHA256: sum}
+	if generated > 0 {
+		f.Generated = time.Unix(generated, 0)
 	}
 	return f
 }

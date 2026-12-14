@@ -20,7 +20,9 @@ import (
 	"time"
 )
 
-// The names CAIDA's dataset directories use.
+// The names CAIDA's dataset directories use. They are package asn's own
+// (CreationLog, LatestOrgFile), repeated here because asn's tests import
+// this package; a test in asn checks that they agree.
 const (
 	// CreationLog lists a prefix-to-AS directory's files.
 	CreationLog = "pfx2as-creation.log"
@@ -199,15 +201,23 @@ func OrgData(first uint32, n int) string {
 // Gzip compresses s.
 func Gzip(tb testing.TB, s string) []byte {
 	tb.Helper()
+	b, err := gzipBytes(s)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b
+}
+
+func gzipBytes(s string) ([]byte, error) {
 	var b bytes.Buffer
 	w := gzip.NewWriter(&b)
 	if _, err := w.Write([]byte(s)); err != nil {
-		tb.Fatal(err)
+		return nil, err
 	}
 	if err := w.Close(); err != nil {
-		tb.Fatal(err)
+		return nil, err
 	}
-	return b.Bytes()
+	return b.Bytes(), nil
 }
 
 // Synthetic prefix-to-AS data the size of the full routing tables: about a
@@ -224,6 +234,7 @@ const (
 var (
 	fullOnce       sync.Once
 	fullV4, fullV6 []byte
+	fullErr        error
 	fullGlobalV6   = netip.MustParsePrefix("2000::/3")
 	fullUnicastV4  = netip.MustParsePrefix("0.0.0.0/0")
 )
@@ -277,8 +288,13 @@ func FullSizeTables(tb testing.TB) (v4, v6 []byte) {
 			seen[p] = true
 			fmt.Fprintf(&v6, "%s\t%d\t%s\n", p.Addr(), p.Bits(), benchOrigin(rng))
 		}
-		fullV4, fullV6 = Gzip(tb, v4.String()), Gzip(tb, v6.String())
+		if fullV4, fullErr = gzipBytes(v4.String()); fullErr == nil {
+			fullV6, fullErr = gzipBytes(v6.String())
+		}
 	})
+	if fullErr != nil {
+		tb.Fatal(fullErr)
+	}
 	return fullV4, fullV6
 }
 

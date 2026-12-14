@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -41,7 +42,7 @@ func TestSyncAndInstalled(t *testing.T) {
 	d := NewDownloader(f.cfg(), Options{Product: "htcondor-auditd", ProductURL: "https://example.org/auditd",
 		Logger: slog.New(f.lc), Now: func() time.Time { return clock }, RandN: maxRand,
 		OnInstall: func() { installs.Add(1) }})
-	if err := d.Sync(context.Background()); err != nil {
+	if err := d.Sync(context.Background(), SyncOptions{}); err != nil {
 		t.Fatalf("Sync: %v; %q", err, f.lc.lines)
 	}
 	if installs.Load() != 2 {
@@ -88,7 +89,7 @@ func checkInstalledFiles(t *testing.T, dir, source4 string, st Status, clock tim
 	}
 	for i, ds := range []string{DatasetV4, DatasetV6} {
 		file := tbl.Info().Files[i]
-		if file.SHA256 != fileSum(t, file.Path) || inst[ds].SHA256 != file.SHA256 || st.Files[ds] != inst[ds] {
+		if file.SHA256 != fileSum(t, file.Path) || inst[ds].SHA256 != file.SHA256 || !reflect.DeepEqual(st.Files[ds], inst[ds]) {
 			t.Errorf("%s: table file %+v, installed %+v, status %+v", ds, file, inst[ds], st.Files[ds])
 		}
 	}
@@ -127,7 +128,7 @@ func TestSyncReportsFailures(t *testing.T) {
 	f := newDLFixture(t)
 	net := &failTransport{}
 	d := NewDownloader(f.cfg(), Options{Client: &http.Client{Transport: net}, Logger: slog.New(f.lc), RandN: maxRand})
-	err := d.Sync(context.Background())
+	err := d.Sync(context.Background(), SyncOptions{})
 	if err == nil || !strings.Contains(err.Error(), asnDescribePrefixes) || !strings.Contains(err.Error(), asnDescribeOrgs) {
 		t.Fatalf("Sync: %v; want both jobs' errors", err)
 	}
@@ -154,21 +155,94 @@ func TestSyncReportsFailures(t *testing.T) {
 // has only the empty set.
 func TestOriginSetIndex(t *testing.T) {
 	tbl := parseTable(t, "192.0.2.0\t24\t64500\n192.0.2.128\t25\t64501_64502\n2001:db8::\t32\t64500\n")
-	if n := tbl.OriginSets(); n != 3 {
-		t.Fatalf("OriginSets %d; want the empty set and two", n)
+	if n := tbl.OriginSets(); n != 2 || n != tbl.Info().OriginSets {
+		t.Fatalf("OriginSets %d, Info().OriginSets %d; want two", n, tbl.Info().OriginSets)
 	}
 	for _, a := range []string{"192.0.2.1", "192.0.2.200", "2001:db8::1", "198.51.100.1", "::ffff:192.0.2.1"} {
 		addr := netip.MustParseAddr(a)
 		i := tbl.OriginSetOf(addr)
-		if int(i) >= tbl.OriginSets() || !slices.Equal(tbl.OriginSet(i), tbl.Origins(addr)) {
+		if int(i) > tbl.OriginSets() || !slices.Equal(tbl.OriginSet(i), tbl.Origins(addr)) {
 			t.Errorf("%s: set %d is %v, Origins %v", a, i, tbl.OriginSet(i), tbl.Origins(addr))
 		}
 	}
 	if tbl.OriginSetOf(netip.MustParseAddr("198.51.100.1")) != 0 || tbl.OriginSet(0) != nil {
 		t.Error("an address no prefix covers is not in the empty set 0")
 	}
+	if tbl.OriginSet(3) != nil || tbl.OriginSet(1<<31) != nil {
+		t.Error("an index past OriginSets is a set")
+	}
 	var none *Table
-	if none.OriginSets() != 1 || none.OriginSet(0) != nil || none.OriginSetOf(netip.MustParseAddr("192.0.2.1")) != 0 {
+	if none.OriginSets() != 0 || none.OriginSet(0) != nil || none.OriginSetOf(netip.MustParseAddr("192.0.2.1")) != 0 {
 		t.Error("a nil table has more than the empty set")
+	}
+}
+
+// TestOptionsUserAgentAndClient: a product with no URL sends none (not
+// this package's), a caller's client still refuses a redirect from https to
+// http, and Status names the directory.
+func TestOptionsUserAgentAndClient(t *testing.T) {
+	if ua := userAgent("prog", "", ""); ua != "prog" {
+		t.Errorf("User-Agent %q; want the product alone", ua)
+	}
+	f := newDLFixture(t)
+	called := false
+	own := &http.Client{Transport: &failTransport{}, CheckRedirect: func(*http.Request, []*http.Request) error {
+		called = true
+		return nil
+	}}
+	d := NewDownloader(f.cfg(), Options{Product: "prog", Client: own})
+	if own.CheckRedirect == nil || d.client == own {
+		t.Fatal("the caller's client was changed rather than copied")
+	}
+	from, _ := http.NewRequest(http.MethodGet, "https://a.example/x", nil)
+	to, _ := http.NewRequest(http.MethodGet, "http://a.example/x", nil)
+	if err := d.client.CheckRedirect(to, []*http.Request{from}); err == nil || called {
+		t.Errorf("https to http: %v (the client's own check called: %t)", err, called)
+	}
+	same, _ := http.NewRequest(http.MethodGet, "https://b.example/x", nil)
+	if err := d.client.CheckRedirect(same, []*http.Request{from}); err != nil || !called {
+		t.Errorf("https to https: %v (the client's own check called: %t)", err, called)
+	}
+	if d.Status().Dir != f.dir {
+		t.Errorf("Status().Dir %q", d.Status().Dir)
+	}
+}
+
+// TestPreviousFileNamed: after a newer file replaces an intact one, Status
+// and Installed name the previous copy kept beside it.
+func TestPreviousFileNamed(t *testing.T) {
+	f := newDLFixture(t)
+	f.caida.Publish("v4", 1, "rv2-a.pfx2as.gz", gz(t, asntest.PrefixData("v4", 10, 64500)), t0)
+	f.caida.Publish("v6", 1, "rv6-a.pfx2as.gz", gz(t, asntest.PrefixData("v6", 10, 64500)), t0)
+	cfg := f.cfg()
+	cfg.Orgs = false
+	d := NewDownloader(cfg, Options{Logger: slog.New(f.lc), RandN: maxRand})
+	if err := d.Sync(context.Background(), SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	first := d.Status().Files[DatasetV4]
+	if first.Previous != nil {
+		t.Errorf("a first download has a previous file: %+v", first.Previous)
+	}
+	f.caida.Publish("v4", 2, "rv2-b.pfx2as.gz", gz(t, asntest.PrefixData("v4", 12, 64501)), t0.Add(24*time.Hour))
+	if err := d.Sync(context.Background(), SyncOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := Installed(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := inst[DatasetV4]
+	prev := filepath.Join(f.dir, "pfx2as-v4.prev.gz")
+	if v4.Source != "rv2-b.pfx2as.gz" || v4.Previous == nil || v4.Previous.Source != "rv2-a.pfx2as.gz" ||
+		v4.Previous.Seq != 1 || v4.Previous.SHA256 != fileSum(t, prev) || v4.Previous.SHA256 != first.SHA256 ||
+		!v4.Previous.Generated.Equal(t0) {
+		t.Errorf("installed %+v, previous %+v", v4, v4.Previous)
+	}
+	if !reflect.DeepEqual(d.Status().Files[DatasetV4], v4) {
+		t.Errorf("Status %+v, Installed %+v", d.Status().Files[DatasetV4], v4)
+	}
+	if inst[DatasetV6].Previous != nil {
+		t.Error("an unchanged file has a previous one")
 	}
 }

@@ -540,3 +540,82 @@ func TestChunkedKeepsEveryValue(t *testing.T) {
 		t.Error("all did not empty the collection")
 	}
 }
+
+// refOriginsWithin is OriginsWithin done the slow way: the origins of every
+// address of q where the longest match can change -- q's first address, and
+// each prefix's first address and the one after its last that fall in q.
+func refOriginsWithin(prefixes []refPrefix, q netip.Prefix) []uint32 {
+	points := []netip.Addr{q.Addr()}
+	for _, r := range prefixes {
+		if r.p.Addr().Is4() != q.Addr().Is4() {
+			continue
+		}
+		points = append(points, r.p.Addr())
+		if n := lastAddr(r.p).Next(); n.IsValid() {
+			points = append(points, n)
+		}
+	}
+	var out []uint32
+	for _, a := range points {
+		if q.Contains(a) {
+			out = append(out, refOrigins(prefixes, a)...)
+		}
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// TestOriginsWithinMatchesBruteForce: the origins of a prefix are those of
+// every part of it, on random nested prefixes, asked about prefixes of every
+// length (the table's own among them).
+func TestOriginsWithinMatchesBruteForce(t *testing.T) {
+	for seed := range uint64(10) {
+		for _, c := range []struct {
+			base    netip.Prefix
+			maxBits int
+		}{
+			{netip.MustParsePrefix("10.0.0.0/12"), 32},
+			{netip.MustParsePrefix("0.0.0.0/0"), 8},
+			{netip.MustParsePrefix("2001:db8::/32"), 128},
+			{netip.MustParsePrefix("2001:db8::/56"), 72},
+		} {
+			rng := rand.New(rand.NewPCG(seed, 1))
+			prefixes := randomPrefixes(rng, c.base, c.maxBits, 200)
+			tbl := parseTable(t, prefixFile(prefixes))
+			queries := []netip.Prefix{c.base}
+			for _, r := range prefixes[:50] {
+				queries = append(queries, r.p)
+			}
+			for _, r := range randomPrefixes(rng, c.base, c.base.Addr().BitLen(), 100) {
+				queries = append(queries, r.p)
+			}
+			for _, q := range queries {
+				if got, want := tbl.OriginsWithin(q), refOriginsWithin(prefixes, q); !slices.Equal(got, want) {
+					t.Fatalf("seed %d: OriginsWithin(%s) = %v, want %v", seed, q, got, want)
+				}
+			}
+		}
+	}
+	tbl := parseTable(t, "192.0.2.0\t25\t64496\n192.0.2.128\t25\t64497\n198.51.100.255\t32\t64499\n")
+	for q, want := range map[string][]uint32{
+		"192.0.2.0/24":         {64496, 64497},
+		"198.51.100.0/24":      {64499}, // a range starting at the prefix's last address
+		"198.51.100.255/32":    {64499},
+		"::ffff:192.0.2.0/120": {64496, 64497},
+		"192.0.2.0/26":         {64496},
+		"198.51.101.0/24":      nil,
+		"192.0.2.77/24":        {64496, 64497}, // not masked: the /24 it names
+	} {
+		if got := tbl.OriginsWithin(netip.MustParsePrefix(q)); !slices.Equal(got, want) {
+			t.Errorf("OriginsWithin(%s) = %v, want %v", q, got, want)
+		}
+	}
+	var none *Table
+	if none.OriginsWithin(netip.MustParsePrefix("192.0.2.0/24")) != nil || tbl.OriginsWithin(netip.Prefix{}) != nil {
+		t.Error("a nil table or an invalid prefix has origins")
+	}
+}

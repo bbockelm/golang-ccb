@@ -114,6 +114,36 @@ func (t *Table) Origins(a netip.Addr) []uint32 {
 	return t.set(t.setOf(a))
 }
 
+// OriginsWithin returns the AS numbers that originate any address in p --
+// the union of the origin sets of every part of it, ascending -- or nil if
+// no prefix in the table covers any of it. An IPv4-mapped IPv6 prefix of at
+// least /96 is the IPv4 prefix it maps. The result is the caller's.
+func (t *Table) OriginsWithin(p netip.Prefix) []uint32 {
+	if t == nil || !p.IsValid() {
+		return nil
+	}
+	p = p.Masked()
+	a, bits := p.Addr().WithZone(""), p.Bits()
+	if a.Is4In6() && bits >= 96 {
+		a, bits = a.Unmap(), bits-96
+	}
+	var sets []uint32
+	if a.Is4() {
+		start := v4keyOf(a)
+		sets = t.v4.within(start, start|v4key(hostMask32(bits)))
+	} else {
+		start := v6keyOf(a)
+		mhi, mlo := hostMask128(bits)
+		sets = t.v6.within(start, v6key{start.hi | mhi, start.lo | mlo})
+	}
+	var out []uint32
+	for _, i := range sets {
+		out = append(out, t.set(i)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // set returns origin set i.
 func (t *Table) set(i uint32) []uint32 {
 	s := t.setASN[t.setOff[i]:t.setOff[i+1]:t.setOff[i+1]]
@@ -126,21 +156,23 @@ func (t *Table) set(i uint32) []uint32 {
 // numSets is how many origin sets there are, the empty one included.
 func (t *Table) numSets() int { return len(t.setOff) - 1 }
 
-// OriginSets is how many distinct origin sets the table has, the empty one
-// included: the indices OriginSetOf returns are below it. A caller that
-// maps each set to something (a class, say) once can then look addresses
-// up by index without comparing sets.
+// OriginSets is how many distinct non-empty origin sets the table has, as
+// TableInfo.OriginSets counts them. OriginSetOf returns an index from 0
+// (the empty set: no prefix covers the address) to OriginSets, inclusive.
+// A caller that maps each set to something (a class, say) once can then
+// look addresses up by index without comparing sets.
 func (t *Table) OriginSets() int {
 	if t == nil {
-		return 1
+		return 0
 	}
-	return t.numSets()
+	return t.numSets() - 1
 }
 
 // OriginSet returns origin set i, as Origins does; nil for the empty set
-// (index 0). The caller must not modify the result.
+// (index 0) and for an index past OriginSets. The caller must not modify
+// the result.
 func (t *Table) OriginSet(i uint32) []uint32 {
-	if t == nil {
+	if t == nil || int(i) >= t.numSets() {
 		return nil
 	}
 	return t.set(i)
@@ -245,6 +277,31 @@ type rangeTable[K rangeKey[K]] struct {
 // indexBuckets is the number of index entries: one per value of an
 // address's top 16 bits.
 const indexBuckets = 1 << 16
+
+// within returns the origin sets of the ranges that hold any key from lo
+// to hi, inclusive, the empty set left out.
+func (t *rangeTable[K]) within(lo, hi K) []uint32 {
+	var out []uint32
+	if v := t.lookup(lo); v != 0 {
+		out = append(out, v)
+	}
+	if len(t.starts) == 0 {
+		return out
+	}
+	// The ranges that start after lo and no later than hi.
+	i, _ := slices.BinarySearchFunc(t.starts, lo, func(s, k K) int {
+		if s.less(k) || s == k {
+			return -1
+		}
+		return 1
+	})
+	for ; i < len(t.starts) && !hi.less(t.starts[i]); i++ {
+		if v := t.vals[i]; v != 0 && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
 
 // lookup returns the origin set of the range containing k.
 func (t *rangeTable[K]) lookup(k K) uint32 {
@@ -733,8 +790,6 @@ func (l *Loader) Load(paths []string) (*Table, error) {
 			return l.table, err
 		}
 		contents[i] = data
-		fileSum := sha256.Sum256(data)
-		sums[i] = hex.EncodeToString(fileSum[:])
 		_, _ = fmt.Fprintf(h, "%d:%s\x00%d\x00", len(p), p, len(data))
 		_, _ = h.Write(data)
 	}
@@ -747,6 +802,8 @@ func (l *Loader) Load(paths []string) (*Table, error) {
 	readers := make([]io.Reader, len(contents))
 	for i, c := range contents {
 		readers[i] = bytes.NewReader(c)
+		fileSum := sha256.Sum256(c)
+		sums[i] = hex.EncodeToString(fileSum[:])
 	}
 	t, err := ParseTable(paths, readers)
 	if err != nil {

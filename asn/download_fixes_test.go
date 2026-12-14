@@ -343,7 +343,7 @@ func TestASNDownloadDirSafety(t *testing.T) {
 		d := f.downloader()
 		j := d.job(JobPrefixes)
 		d.attempt(context.Background(), j)
-		var de *asnDirError
+		var de *DirError
 		if n := len(f.caida.Requests()); n != 0 || j.fails != 1 || time.Until(j.next) < 12*time.Hour {
 			t.Errorf("%s: %d requests, %d failures, next in %v", filepath.Base(dir), n, j.fails, time.Until(j.next))
 		}

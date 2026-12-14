@@ -212,7 +212,7 @@ func compilePolicy(l Limits) (*policy, error) {
 	// Downloading, with no table yet: classes with ASNs match no source
 	// until the first download.
 	if len(byASN) > 0 && p.asn != nil {
-		p.setClass = make([]*compiledClass, p.asn.OriginSets())
+		p.setClass = make([]*compiledClass, p.asn.OriginSets()+1)
 		for i := range p.setClass {
 			set := p.asn.OriginSet(uint32(i))
 			// An address whose origins are in several classes belongs to

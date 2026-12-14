@@ -121,7 +121,7 @@ func installFresh(t *testing.T, f *dlFixture) {
 	f.caida.Publish("v6", 1, "a6.pfx2as.gz", gz(t, asntest.PrefixData("v6", 10, 64500)), t0)
 	f.caida.SetOrg(gz(t, orgTestData), t0)
 	d := asn.NewDownloader(f.cfg(), asn.Options{Logger: slog.New(f.lc), RandN: maxRand})
-	if err := d.Sync(context.Background()); err != nil {
+	if err := d.Sync(context.Background(), asn.SyncOptions{}); err != nil {
 		t.Fatalf("setup download failed: %v; %q", err, f.lc.lines)
 	}
 	f.caida.Requests()
@@ -303,6 +303,16 @@ func TestServerReloadsAfterDownload(t *testing.T) {
 		}
 		if o := srv.limits.rep.orgs.Load(); o == nil {
 			t.Fatal("the organizations file was not loaded")
+		}
+		// The broker's downloads name htc-ccb, and nothing about the site.
+		reqs := caida.Requests()
+		if len(reqs) == 0 {
+			t.Fatal("no requests")
+		}
+		for _, r := range reqs {
+			if !strings.HasPrefix(r.UserAgent, "htc-ccb") || !strings.HasSuffix(r.UserAgent, " (+https://github.com/bbockelm/golang-ccb)") {
+				t.Errorf("User-Agent %q", r.UserAgent)
+			}
 		}
 
 		feed(srv.limits, authFail("10.0.0.9"), 30)
