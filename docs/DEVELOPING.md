@@ -12,11 +12,18 @@ broker: the root package (`ccbserver`), and the command, a thin wrapper that
 reads HTCondor configuration and wires it up. `github.com/bbockelm/golang-ccb/asn`,
 in `asn/`, is the prefix-to-AS data, standard library only, so that other
 programs can use it without the broker's dependencies. The root module requires
-it at a published version: a change to `asn/` that the broker needs is
-published (merged and tagged, or pinned at its commit) before the root module
-moves to it, and CI (`scripts/check-asn-pin.sh`) fails while the module the root
-requires differs from `./asn`. CI tests each module on its own (the root module's
-`./...` does not reach into `asn/`).
+a released asn module (`asn/vX.Y.Z`), what anyone importing the broker builds
+with; there is no `replace`.
+
+A change to `asn/` goes: change it in a pull request; merge; release; then, in a
+follow-up, move the root module's requirement to the new `asn/vX.Y.Z`, with any
+change to the broker that uses what is new (the Test job builds the broker
+against the required version, so it cannot use it sooner). CI tests the broker both ways: against the asn module
+its `go.mod` requires (the Test job), and against `asn/` in the tree through a
+workspace it makes (`go work init . ./asn`; the "in-tree asn" job), which also
+notes when the two differ. Locally, `go work init . ./asn` does the same; do not
+commit the `go.work`. The asn module has its own CI job, as the root module's
+`./...` does not reach into it.
 
 A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 "Tag submodules on release" workflow then tags the same commit `asn/vX.Y.Z`.
