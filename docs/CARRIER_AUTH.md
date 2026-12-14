@@ -343,10 +343,11 @@ seconds is far beyond any legitimate header write and short enough that holding
 a slot costs an attacker a connection per ten seconds. Applied in **both**
 modes — this is a bug fix, not a new-mode control.
 
-**Maximum concurrent carrier pipes.** Default 1024. One pipe per inside broker,
-so the cap is a node count: a site tunnelling more than 1024 nodes through one
-outside broker must raise it, and the error says so. This is a backstop against
-unbounded accept, not a precision instrument.
+**Maximum concurrent carrier pipes.** Default 32768, of which at most 512 may
+be HTTPS carrier sessions (`CCB_CARRIER_HTTPS_MAX_SESSIONS`). One pipe per
+inside broker, so the cap is a node count: enough for a few sites of 10,000
+nodes through one outside broker. This is a backstop against unbounded
+accept, not a precision instrument.
 
 **Per-source limits — deliberately off by default.** The obvious control is a
 per-source-IP connection cap and rate limit. It is the wrong default *here*,
@@ -357,15 +358,22 @@ the deployment this work targets. Offered as a knob, defaulting to off, with
 that caveat documented. An operator whose brokers are reached directly should
 turn it on.
 
-**Pipe probation.** A carrier pipe that opens no yamux stream within 60s is
-closed. A legitimate inside broker registers immediately, so this is invisible
-to real traffic while bounding the cost of an idle anonymous pipe to one minute.
+**Pipe probation.** Without a token, a carrier pipe is closed unless, within
+60s, a command over it is authorized at `DAEMON` or an `ADVERTISE_*` level for
+a peer that authenticated -- `CCB_REGISTER` or `CCB_PROXY_CONNECT`. Opening a
+stream is not enough, and nor is a `READ`-level `CCB_REQUEST`. A legitimate
+inside broker registers immediately, so this is invisible to real traffic while
+bounding the cost of an idle anonymous pipe to one minute. With a token the
+pipe needs only to open a stream in that time.
 This is the control that most directly replaces the token: it keeps the
 unauthenticated endpoint from being a place to park connections.
 
-**Bounded WebSocket read limit.** 1 MiB when the upgrade is unauthenticated
-(unchanged — unlimited — when a token is required, preserving today's
-behavior). yamux's default `MaxStreamWindowSize` is 256 KiB, and a frame
+**Bounded WebSocket read limit.** 1 MiB when the upgrade is unauthenticated,
+until the pipe's peer is authorized as above; then, and from the start when a
+token is required, unlimited. The HTTPS carrier does the same with its window
+(1 MiB, then 8 MiB) and request bodies (1 MiB, then 4 MiB). Pipes not yet
+authorized have a limit of their own, `CCB_CARRIER_MAX_UNAUTHORIZED` (default
+1024). yamux's default `MaxStreamWindowSize` is 256 KiB, and a frame
 payload cannot exceed the receive window, so 1 MiB is ~4x headroom over the
 largest legitimate message while bounding per-connection buffer growth.
 
@@ -431,9 +439,18 @@ Then check two things:
 
 | Knob | Default | What it does |
 |---|---|---|
-| `CCB_CARRIER_MAX_SESSIONS` | 1024 | Concurrent carrier pipes. One per inside broker, so this is a node count — raise it if you tunnel more nodes than this through one broker. |
+| `CCB_CARRIER_MAX_SESSIONS` | 32768 | Concurrent carrier pipes. One per inside broker, so this is a node count. |
+| `CCB_CARRIER_HTTPS_MAX_SESSIONS` | 512 | Concurrent HTTPS carrier sessions, within `CCB_CARRIER_MAX_SESSIONS`. |
+| `CCB_CARRIER_MAX_UNAUTHORIZED` | 1024 | Without a token, concurrent pipes whose peers are not yet authorized. |
 | `CCB_CARRIER_MAX_PER_SOURCE` | 0 (off) | Concurrent pipes from one address. **Leave this off behind an intercepting proxy**, where every node arrives from the proxy's address and this limit would fall on the one source that must not be limited. Useful only for brokers reached directly. |
-| `CCB_CARRIER_PIPE_PROBATION` | 60 (seconds) | Closes a pipe that opens no connection in this long. A real inside broker registers immediately, so this is invisible to working traffic. Set it to `0` to turn the check off. |
+| `CCB_CARRIER_PIPE_PROBATION` | 60 (seconds) | Without a token, closes a pipe whose peer is not authorized (an authenticated `CCB_REGISTER` or `CCB_PROXY_CONNECT`) in this long; with one, a pipe that opens no connection. A real inside broker registers immediately, so this is invisible to working traffic. Set it to `0` to turn the check off. |
+| `CCB_CARRIER_PIPE_FIRST_BYTES` | 15 (seconds) | Without a token, closes a pipe over which the broker has not received the start of a command in this long. A real inside broker opens its first connection, and starts CEDAR on it, within a round trip of getting its pipe. Set it to `0` to turn the check off. |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` | 4 | Streams a pipe not yet authorized may hold open at once. A stream past it is closed as it arrives; the cap lifts once the pipe is authorized. `0` removes it, as does `CCB_CARRIER_PIPE_PROBATION = 0` unless this is set. |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | 0 (off) | Concurrent pipes not yet authorized from one source: an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6`. Leave it off behind an intercepting proxy, as `CCB_CARRIER_MAX_PER_SOURCE`. |
+
+WebSocket and HTTPS carrier pipes are also admitted by the broker's rate
+limits and source lockouts, by the address the request came from; see
+RATE_LIMITS.md, "Carrier pipes".
 
 The first three apply to a `tcp://` carrier too, which has no credential of any
 kind and so is always an open endpoint in this sense. The HTTP timeouts below

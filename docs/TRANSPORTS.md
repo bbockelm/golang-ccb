@@ -165,8 +165,11 @@ not a requirement.
   Two consequences of removing the upgrade check, both covered by §6 and §8.4
   of CARRIER_AUTH.md: the endpoint is open, so the accept path carries explicit
   limits (`CCB_CARRIER_MAX_SESSIONS`, `CCB_CARRIER_MAX_PER_SOURCE`,
-  `CCB_CARRIER_PIPE_PROBATION`, plus HTTP read timeouts that apply in both
-  modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
+  `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE`, `CCB_CARRIER_PIPE_PROBATION`,
+  `CCB_CARRIER_PIPE_FIRST_BYTES`, `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS`,
+  the broker's per-source rate limits and
+  lockouts as RATE_LIMITS.md "Carrier pipes" describes, plus HTTP read
+  timeouts that apply in both modes); and a credential that is wrong now fails at `CCB_REGISTER` rather
   than at the dial, so the symptom of a misconfiguration moves from a 401 to a
   carrier that comes up but never registers.
 
@@ -204,7 +207,10 @@ not a requirement.
   connection each time it goes quiet. The message read limit is lifted when a
   token is required (authenticated peer; yamux bounds its own windows) and
   bounded at 1 MiB when it is not — yamux's default stream window is 256 KiB,
-  so that is ample headroom while still bounding per-connection buffers.
+  so that is ample headroom while still bounding per-connection buffers —
+  until the pipe's peer is authorized: a `CCB_REGISTER` or `CCB_PROXY_CONNECT`
+  over it authorized at `DAEMON` or an `ADVERTISE_*` level for a peer that
+  authenticated. Then it is lifted as with a token.
 - **TLS**: `wss://` requires a server `CarrierTLS` and (client) `CarrierClientTLS`
   for CA roots; `ws://` is plaintext, for test/dev only.
 
@@ -328,7 +334,8 @@ of `wss://`. Nothing changes on the outside broker: the `CCB_CARRIER_LISTEN`
 listener serves both. A `GET` with `Upgrade` goes to the WebSocket handler; a
 `POST` to the carrier path, or to anything below it, goes to the HTTPS carrier.
 Both share the port, the auth mode, the bearer token check, `CCB_CARRIER_MAX_SESSIONS`,
-`CCB_CARRIER_MAX_PER_SOURCE`, pipe probation and the HTTP timeouts.
+`CCB_CARRIER_MAX_PER_SOURCE`, the per-source admission of RATE_LIMITS.md
+"Carrier pipes", pipe probation, the first-bytes deadline and the HTTP timeouts.
 `CCB_CARRIER_LISTEN` may itself be spelled `https://` (or `http://`); it means the
 same listener as `wss://` (or `ws://`).
 
@@ -371,13 +378,16 @@ whose codec lives in `transport/frame`, plus two frame types:
 |---|---|---|
 | `POLL` | hold time (ms), the client's received offset and receive limit, the `HEARTBEAT` interval it wants (ms); flag: buffered mode | asks for downstream data |
 | `KEY` | the session's key | leads the body of every request after the `SYN` |
-| `SYN` | version, window, the broker's largest request body, the session ID and key | opens a session |
+| `SYN` | version, window, the broker's largest request body, the session ID (with its expiry) and key | opens a session |
 | `ACK` | the sender's received offset and receive limit | flow control and retransmit |
 
 `DATA`, `FIN`, `ERROR` and `HEARTBEAT` are as in §4.3; `ROLL` is not used.
-Control data is in frames, not query strings. The session ID is 128 random bits
-in the path, `/ccb/tunnel/<id>`, which is what a load balancer can route on. Each
-session also has a key, 256 random bits from the `SYN`'s answer, sent with every
+Control data is in frames, not query strings. The session ID is in the path,
+`/ccb/tunnel/<id>`, which is what a load balancer can route on: 128 random bits,
+then the ID's expiry, the latest its first request may arrive, in lowercase hex
+exactly as issued. Each session also
+has a key, 256 bits from the `SYN`'s answer that the broker derives from the ID
+with a secret of its own, sent with every
 later request both in the `X-HTC-CCB-Key` header and in a `KEY` frame leading the
 body (for a proxy that passes only the headers it knows); a request with neither
 is answered `404`, as for a session that does not exist. Without the key in the
@@ -402,7 +412,9 @@ every request safe to repeat.
 - A poll arriving while another is held ends the held one, which covers a client
   that gave up on a poll a proxy was still holding.
 - Each direction has a window, 8 MiB (unauthenticated sessions use the same
-  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`), and
+  1 MiB buffer as a WebSocket carrier with `CCB_CARRIER_AUTH = none`, until
+  their peer is authorized as the WebSocket carrier's is; then 8 MiB, which the
+  broker announces in its next `ACK`, and the client follows), and
   `Write` blocks while it is full. Each
   `ACK` and `POLL` carries the receiver's limit (bytes consumed plus window); data
   past it is not sent. The window bounds the retransmit buffer on both sides.
@@ -450,27 +462,59 @@ that stops reading does not hold its session. A quiet tunnel costs one request
 per H, plus one sender request per yamux keepalive.
 
 **Sessions.** The `SYN` carries the bearer token in `token` mode; after that the
-session ID stands for it. A session reaches `Accept` with its first request after
-the `SYN`. One never used (its `SYN` answer lost) is reclaimed after 10 s.
-Sessions opened with a verified token are bounded only by
-`CCB_CARRIER_MAX_SESSIONS`. Sessions opened without one have a limit of their
-own while not yet in use, a quarter of `CCB_CARRIER_MAX_SESSIONS` (at least 64),
-each still holding a shared slot. There is no built-in limit per address, since
-behind a site proxy or an ingress every node arrives from one;
-`CCB_CARRIER_MAX_PER_SOURCE`, when set, counts sessions not yet in use like any
-other. A `SYN` past a limit is answered `503` with `Retry-After`, and the client
-retries it after that long, with jitter, for up to 10 s before the dial fails, so
-a burst of nodes redialling after a broker restart gets in within seconds. A
+session ID stands for it.
+
+The broker keeps no state for a session until its first request. The `SYN` is
+answered with an ID and key and nothing more; a `SYN` that is never followed
+costs nothing after its answer. The first request presenting a valid ID and key
+before the ID's expiry (30 s) is admitted by the broker's per-source limits
+and lockouts (RATE_LIMITS.md "Carrier pipes"), takes a slot --
+`CCB_CARRIER_MAX_SESSIONS`, and `CCB_CARRIER_MAX_PER_SOURCE` when set -- makes
+the session and hands it to `Accept`. Later requests of the session are not
+admitted again. A `SYN` from a locked-out source is answered `503` with
+`Retry-After`. An ID starts one session: once used it is remembered until its expiry.
+The broker remembers up to 64 used IDs per `CCB_CARRIER_MAX_SESSIONS` slot (at
+least 100,000); at that limit new sessions wait until some expire. A first
+request that finds no slot free, or the limit reached, is answered `503` with
+`Retry-After`; nothing has been made, so the client retries it after that long,
+or, if that is longer than what is left of its grace, fails the pipe at once. A
+`SYN` that finds the broker full is answered the same way, and the client
+retries the `SYN` after that long, with jitter, for up to 10 s before the dial
+fails; a `Retry-After` longer than what is left of the 10 s fails the dial at
+once. The client treats every `Retry-After` from the broker as a minimum: its
+jitter adds up to a tenth again, at most 30 s, never less.
+
+**Reconnect pacing.** After the broker refuses a pipe with a `Retry-After` --
+a WebSocket upgrade answered `503`, an HTTPS `SYN` or first request answered
+`503` -- the inside broker opens no new pipe until that long after the
+refusal has passed, plus up to a tenth again (at most 30 s), whichever carrier
+it uses; a caller whose deadline falls before then is told at once. When a
+WebSocket dial fell back to the HTTPS carrier, the longer of the two
+refusals' `Retry-After` counts. A `503` without the broker's `X-HTC-CCB`
+header came from something in the path and does not count. The broker's
+`Retry-After` is the time left on a lockout; the time until a rate limit
+admits, spread at the rate for one a class or the broker shares; when the
+used-ID set is full, the time the next place in it frees, after those
+already promised to earlier refusals; or, for a full limit (sessions, pipes
+not yet authorized, and a source's own `CCB_CARRIER_MAX_PER_SOURCE`, pending
+and not-yet-authorized caps), a time on that limit's schedule, at most ten
+seconds away, as RATE_LIMITS.md "Carrier pipes" describes. `Retry-After` is read in seconds
+or as an HTTP date. A broker that
+restarts no longer recognises the IDs it handed out: their requests are answered
+`404`, and the client dials again. A
 session with no request for 2H + 30 s expires, and its pipe fails as a dropped
 WebSocket's does. `FIN` in both directions ends it at once. Request bodies are
-capped at 1 MiB unauthenticated and 4 MiB with a token. Sessions are per process:
+capped at 1 MiB unauthenticated and 4 MiB with a token, or once the peer is
+authorized; every `ACK` from the broker carries its current limit in an optional
+trailing field, which an older peer ignores. Sessions are per process:
 a load balancer in front of several brokers must route by the session path.
 
 **Throughput.** Upstream is one request of up to the body cap in flight, so about
 20 MiB/s at a 50 ms round trip through a proxy. Downstream, a streamed poll is
 limited only by the 4 MiB response cap; buffered mode moves up to 4 MiB per round
-trip. Unauthenticated, the 1 MiB window bounds both directions: about 10 MiB/s
-each way with 50 ms added per exchange on loopback.
+trip. Unauthenticated and not yet authorized, the 1 MiB window bounds both
+directions: about 10 MiB/s each way with 50 ms added per exchange on loopback,
+against about 35 MiB/s from the node and 65 MiB/s to it once authorized.
 
 **Redirects** are not followed. A carrier request answered with one fails, naming
 where it pointed; the health check's `session` stage says so.

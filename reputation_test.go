@@ -36,6 +36,18 @@ func (f *fakeJournal) all() []htaudit.AppEvent {
 	return append([]htaudit.AppEvent(nil), f.recs...)
 }
 
+// lockouts is the lockout records, leaving out the others -- a block
+// becoming known, say -- that the same journal receives.
+func (f *fakeJournal) lockouts() []htaudit.AppEvent {
+	var out []htaudit.AppEvent
+	for _, e := range f.all() {
+		if strings.HasPrefix(e.Type, "app.ccb.lockout.") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (f *fakeJournal) of(typ string) []htaudit.AppEvent {
 	var out []htaudit.AppEvent
 	for _, e := range f.all() {
@@ -182,6 +194,11 @@ func TestPenaltyTable(t *testing.T) {
 		{"TLS", opening(audit.ReasonProtocol, []byte{0x16, 0x03, 0x01, 0, 0xf8, 1, 0, 0}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "tls"}},
 		{"SSH", opening(audit.ReasonProtocol, []byte("SSH-2.0-")), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "ssh"}},
 		{"garbage", opening(audit.ReasonProtocol, []byte{0xff, 0xfe, 0, 1}), penalty{track: trackProbe, reason: reasonNonCEDAR, weight: 5, detail: "other"}},
+		{"command over the pending limit", opening(audit.ReasonMessageTooLarge, []byte{1, 0, 4, 0, 1}), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"handshake message over the pending limit", hf(audit.StageAuthenticate, audit.ReasonMessageTooLarge), penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"resume message over the pending limit", audit.Event{Type: audit.SessionResumeFailed, Reason: audit.ReasonMessageTooLarge}, penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}},
+		{"buffer refused for the command", opening(audit.ReasonBufferRefused, []byte{1, 0, 4, 0, 1}), none},
+		{"buffer refused mid-handshake", hf(audit.StageAuthenticate, audit.ReasonBufferRefused), none},
 	} {
 		got, ok := penaltyFor(tc.e)
 		if ok != (tc.want != none) {
@@ -701,7 +718,7 @@ func TestBrokerSaturationSuppressesCutOffHandshakes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lm, _, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
 		busy := true
-		lm.rep.setSaturated(func() bool { return busy })
+		lm.rep.setSaturated(func(endpoint) bool { return busy })
 		p := penalty{track: trackAuth, reason: reasonWentAway, weight: 1, saturable: true}
 		for range 100 {
 			lm.rep.score(ep("203.0.113.1"), p)
@@ -1062,7 +1079,7 @@ func TestBanDurationSaturates(t *testing.T) {
 func TestUnknownReverseConnectIsSaturable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lm, _, _ := newRepLimiter(t, lockoutLimits(BanEnforce))
-		lm.rep.setSaturated(func() bool { return true })
+		lm.rep.setSaturated(func(endpoint) bool { return true })
 		for range 100 {
 			lm.rep.score(ep("203.0.113.1"), unknownReversePenalty)
 		}

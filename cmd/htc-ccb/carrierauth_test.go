@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/golang-htcondor/logging"
 
 	ccbserver "github.com/bbockelm/golang-ccb"
 )
@@ -174,5 +175,151 @@ func TestCarrierTokenFromConfiguredTokenDirectory(t *testing.T) {
 	}
 	if tok != "configured-dir-token" {
 		t.Fatalf("token source returned %q, not the token in the configured SEC_TOKEN_DIRECTORY", tok)
+	}
+}
+
+// TestCarrierAdmissionKnobsFromConfig: the first-bytes deadline and the
+// per-source cap on unauthorized pipes reach the settings; unset, they leave
+// the defaults (15 s, no cap), and an explicit 0 turns the deadline off.
+func TestCarrierAdmissionKnobsFromConfig(t *testing.T) {
+	cc, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_PIPE_FIRST_BYTES = 7
+CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE = 12
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.firstBytes != 7*time.Second || cc.firstBytesOff {
+		t.Fatalf("first bytes = %v off=%v, want 7s", cc.firstBytes, cc.firstBytesOff)
+	}
+	if cc.maxUnauthPerSource != 12 {
+		t.Fatalf("unauthorized per source = %d, want 12", cc.maxUnauthPerSource)
+	}
+
+	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.firstBytes != 0 || bare.firstBytesOff || bare.maxUnauthPerSource != 0 {
+		t.Fatalf("unset knobs should stay zero, got %v off=%v cap=%d", bare.firstBytes, bare.firstBytesOff, bare.maxUnauthPerSource)
+	}
+
+	off, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_PIPE_FIRST_BYTES = 0
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !off.firstBytesOff {
+		t.Fatal("CCB_CARRIER_PIPE_FIRST_BYTES = 0 did not turn the deadline off")
+	}
+}
+
+// The stream cap reaches the settings; unset it stays zero for the default,
+// and an explicit 0 turns it off.
+func TestCarrierStreamKnobFromConfig(t *testing.T) {
+	cc, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS = 6
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.unauthStreams != 6 || cc.unauthStreamsOff {
+		t.Fatalf("settings %d/%v", cc.unauthStreams, cc.unauthStreamsOff)
+	}
+	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.unauthStreams != 0 || bare.unauthStreamsOff {
+		t.Fatal("unset knobs should stay zero so the defaults apply")
+	}
+	off, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS = 0
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !off.unauthStreamsOff {
+		t.Fatal("an explicit 0 did not turn the stream cap off")
+	}
+}
+
+// The HTTPS carrier's session limit and the limit on pipes not yet
+// authorized reach the settings; unset, they stay zero for the defaults.
+func TestCarrierSessionKnobsFromConfig(t *testing.T) {
+	cc, err := buildSettings(t, `
+CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel
+CCB_CARRIER_HTTPS_MAX_SESSIONS = 64
+CCB_CARRIER_MAX_UNAUTHORIZED = 2048
+`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.httpsMaxSessions != 64 || cc.maxUnauthorized != 2048 {
+		t.Fatalf("settings %d/%d, want 64/2048", cc.httpsMaxSessions, cc.maxUnauthorized)
+	}
+	bare, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.httpsMaxSessions != 0 || bare.maxUnauthorized != 0 {
+		t.Fatal("unset knobs should stay zero so the defaults apply")
+	}
+}
+
+// CCB_CARRIER_HTTPS_AUTHORIZED_BYTES: unset leaves the default, a size sets
+// it, and 0 turns it off.
+func TestCarrierHTTPSAuthorizedBytes(t *testing.T) {
+	for text, want := range map[string]int64{
+		"": 0,
+		"CCB_CARRIER_HTTPS_AUTHORIZED_BYTES = 512M": 512 << 20,
+		"CCB_CARRIER_HTTPS_AUTHORIZED_BYTES = 0":    -1,
+	} {
+		cc, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\n"+text+"\n", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cc.httpsAuthorizedBytes != want {
+			t.Errorf("%q: %d, want %d", text, cc.httpsAuthorizedBytes, want)
+		}
+	}
+	if _, err := buildSettings(t, "CCB_CARRIER_LISTEN = ws://127.0.0.1:18080/ccb/tunnel\nCCB_CARRIER_HTTPS_AUTHORIZED_BYTES = lots\n", "", nil); err == nil {
+		t.Error("a bad size was accepted")
+	}
+}
+
+// The trust file defaults to $(SPOOL), CCB_TRUST_FILE moves it, and the
+// broker warns when condor_preen would delete it.
+func TestTrustFileAndPreen(t *testing.T) {
+	cfg := testConfig(t, "SPOOL = /var/lib/condor/spool\n")
+	if got := trustFilePath(cfg); got != "/var/lib/condor/spool/htc-ccb-trust.json" {
+		t.Fatalf("default %q", got)
+	}
+	cfg = testConfig(t, "SPOOL = /var/lib/condor/spool\nCCB_TRUST_FILE = /srv/ccb/trust.json\n")
+	if got := trustFilePath(cfg); got != "/srv/ccb/trust.json" {
+		t.Fatalf("CCB_TRUST_FILE gave %q", got)
+	}
+
+	log, err := logging.New(&logging.Config{OutputPath: filepath.Join(t.TempDir(), "log")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warned := func(text string) bool {
+		c := testConfig(t, text)
+		return warnTrustFilePreen(log, c, trustFilePath(c))
+	}
+	if !warned("SPOOL = /var/lib/condor/spool\n") {
+		t.Error("no warning with VALID_SPOOL_FILES unset")
+	}
+	if warned("SPOOL = /var/lib/condor/spool\nVALID_SPOOL_FILES = job_queue.log htc-ccb-trust.json*\n") {
+		t.Error("a warning with the file named")
+	}
+	if warned("SPOOL = /var/lib/condor/spool\nCCB_TRUST_FILE = /srv/ccb/trust.json\n") {
+		t.Error("a warning for a file outside SPOOL")
 	}
 }

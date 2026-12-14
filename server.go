@@ -32,6 +32,7 @@ import (
 	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
+	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 )
 
 // Config configures a CCB Server.
@@ -182,6 +183,21 @@ type Config struct {
 	// inside CCB). <= 0 ⇒ wscarrier.DefaultMaxSessions.
 	CarrierMaxSessions int
 
+	// CarrierHTTPSMaxSessions caps the HTTPS carrier sessions held at once,
+	// within CarrierMaxSessions. <= 0 ⇒ httpcarrier.DefaultMaxSessions.
+	CarrierHTTPSMaxSessions int
+
+	// CarrierMaxUnauthorized caps the WebSocket and HTTPS carrier pipes whose
+	// peers are not yet authorized, when serving without a token. <= 0 ⇒
+	// wscarrier.UnauthorizedLimit(CarrierMaxSessions).
+	CarrierMaxUnauthorized int
+
+	// CarrierHTTPSAuthorizedBytes is what HTTPS carrier sessions whose peers
+	// are authorized may hold together in their buffers before the windows
+	// they advertise shrink (httpcarrier.ServerConfig.AuthorizedBudget). 0
+	// means httpcarrier.DefaultAuthorizedBudget; negative turns it off.
+	CarrierHTTPSAuthorizedBytes int64
+
 	// CarrierMaxPerSource caps concurrent carrier pipes from one peer address.
 	// 0 disables it, the default: where a site intercepts TLS every node
 	// arrives from the proxy's one address, so this limit would fall on the
@@ -195,6 +211,27 @@ type Config struct {
 
 	// CarrierPipeProbationOff disables the probation timer outright.
 	CarrierPipeProbationOff bool
+
+	// CarrierPipeFirstBytes closes a WebSocket or HTTPS carrier pipe whose
+	// peer is not authorized on arrival unless the broker reads the first
+	// bytes of a command over it within the interval. <= 0 ⇒
+	// carrier.DefaultFirstBytesTimeout; CarrierPipeFirstBytesOff disables it.
+	CarrierPipeFirstBytes time.Duration
+
+	// CarrierPipeFirstBytesOff disables the first-bytes deadline outright.
+	CarrierPipeFirstBytesOff bool
+
+	// CarrierMaxUnauthorizedStreams caps the streams a WebSocket or HTTPS
+	// carrier pipe whose peer is not yet authorized may hold open at once.
+	// <= 0 ⇒ carrier.DefaultUnauthorizedStreams; CarrierMaxUnauthorizedStreamsOff
+	// removes the cap.
+	CarrierMaxUnauthorizedStreams    int
+	CarrierMaxUnauthorizedStreamsOff bool
+
+	// CarrierMaxUnauthorizedPerSource caps the WebSocket and HTTPS carrier
+	// pipes from one source (an address masked to its class's source prefix)
+	// whose peers are not yet authorized. 0 disables it, the default.
+	CarrierMaxUnauthorizedPerSource int
 
 	// CarrierClientTLS is the client TLS config used when THIS (inside) CCB dials
 	// a wss:// upstream/next-hop (CA roots, etc.).
@@ -287,9 +324,17 @@ type Config struct {
 	Limits Limits
 
 	// LockoutJournal, if set, records each source lockout (app.ccb.lockout.*
-	// application events). A daemon passes its audit journal; a nil
-	// *audit.Journal records nothing.
+	// application events), each address block becoming known or ceasing to
+	// be (app.ccb.trust.*), and summaries of refusals by the admission
+	// priorities (app.ccb.admission.limited). A daemon passes its audit
+	// journal; a nil *audit.Journal records nothing.
 	LockoutJournal audit.AppRecorder
+
+	// TrustFile, if set, is where the address blocks known to authorize are
+	// kept across restarts (trust.go): read at startup, and replaced
+	// atomically as they change. htc-ccb uses $(SPOOL)/htc-ccb-trust.json.
+	// Empty keeps them for the process's lifetime only.
+	TrustFile string
 
 	// AuditJournal, if set, records the registrations and requests
 	// AuditEvents selects (app.ccb.register and app.ccb.request
@@ -315,6 +360,11 @@ type Config struct {
 
 	// Logger is used for operational logging (default slog.Default()).
 	Logger *slog.Logger
+
+	// anyIdentityVouches, for tests, lets a registration or an authorized
+	// carrier pipe vouch for its source whatever identity authenticated,
+	// or none: the test harness has no real credentials.
+	anyIdentityVouches bool
 
 	// asnHooks replace the ASN downloader's HTTP client and randomness in
 	// tests.
@@ -429,6 +479,16 @@ type Server struct {
 	carriers   carrierSet                  // live carrier ids (see carrier_target.go)
 
 	limits *limiter // rate limits and caps (see limiter.go)
+	// pipes admits the HTTP carrier listener's pipes (carrier_admission.go).
+	pipes *pipeAdmitter
+	// httpsCarrier is the HTTPS carrier mounted on the carrier listener, once
+	// it is, for its statistics.
+	httpsCarrier atomic.Pointer[httpcarrier.Server]
+	// knownLogged is when the known ASNs were last logged.
+	knownLogged atomic.Int64
+	// afterRegisterReply, if set, runs once a registration has been
+	// answered. For tests.
+	afterRegisterReply func()
 
 	stats *brokerStats // published by PublishStats (see stats.go)
 
@@ -501,7 +561,8 @@ type Server struct {
 	carrierExhausted     chan struct{}
 	carrierExhaustedOnce sync.Once
 
-	bgOnce sync.Once // StartBackground
+	bgOnce    sync.Once // StartBackground
+	bgStarted atomic.Bool
 }
 
 // target is a registered daemon holding a persistent connection.
@@ -582,15 +643,17 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.LockoutJournal != nil {
-		lim.rep.setJournal(cfg.LockoutJournal)
+		lim.setJournal(cfg.LockoutJournal)
 	}
 	st := newBrokerStats(cfg.StatsWindow, cfg.StatsQuantum, nil)
 	lim.setStats(st)
+	loadTrust(lim, cfg.TrustFile, cfg.Logger)
 	s := &Server{
 		asn:              asn,
 		configured:       configured,
 		asnReload:        newASNReloader(),
 		limits:           lim,
+		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource, !cfg.CarrierPipeProbationOff),
 		stats:            st,
 		cfg:              cfg,
 		log:              cfg.Logger,
@@ -602,9 +665,14 @@ func New(cfg Config) (*Server, error) {
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
 	}
+	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
+	if s.pipes.holdPending {
+		s.pipes.churnWindow = s.pipeProbation() + churnSlack
+	}
 	s.reportASN(asnLoad)
 	s.loadOrgs(cfg.Limits.ASNDownload)
 	s.configureASNDownload(cfg.Limits.ASNDownload)
+	s.logKnownASNs(true)
 	s.SetAuditEvents(cfg.AuditEvents)
 	for _, a := range cfg.nextHops() {
 		if err := checkBrokerAddr(a); err != nil {
@@ -666,13 +734,27 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
-	lim.rep.setSaturated(pendingSaturated(s.srv))
+	pending := pendingSaturated(s.srv)
+	lim.rep.setSaturated(func(ep endpoint) bool { return pending() || lim.pendingBytesExcused(ep) })
+	// A pending connection's CEDAR frame buffers count against its source's
+	// pending bytes (pending_bytes.go).
+	s.srv.ReceiveBudget = func(c net.Conn) stream.ReceiveBudget { return s.limits.receiveBudget(c) }
 	if cfg.Tracing != nil && cfg.Tracing.Command != nil {
 		s.srv.TraceCommand = cfg.Tracing.Command
 	}
 	s.RegisterOn(s.srv)
 	built = true
 	return s, nil
+}
+
+// loadTrust reads the known address blocks from file into lim, logging how
+// it went.
+func loadTrust(lim *limiter, file string, log *slog.Logger) {
+	if n, err := lim.blocks.load(file); err != nil {
+		log.Warn("could not read the known address blocks; starting with none", "file", file, "error", err)
+	} else if file != "" {
+		log.Info("known address blocks loaded", "file", file, "blocks", n)
+	}
 }
 
 // RegisterOn registers the CCB command handlers onto an existing cedar
@@ -732,7 +814,28 @@ func (s *Server) CommandServer() *cedarserver.Server {
 // must call it explicitly. Only the first call has an effect, so Serve may run on
 // several listeners.
 func (s *Server) StartBackground(ctx context.Context) {
-	s.bgOnce.Do(func() { s.startBackground(ctx) })
+	s.bgOnce.Do(func() {
+		s.bgStarted.Store(true)
+		s.startBackground(ctx)
+	})
+}
+
+// WaitBackground waits, up to d, for the background work started by
+// StartBackground to finish its last chores once its context has ended --
+// saving the known address blocks (TrustFile) -- and reports whether it did.
+// It returns true at once if the background work was never started.
+func (s *Server) WaitBackground(d time.Duration) bool {
+	if !s.bgStarted.Load() {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.limits.runDone:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func (s *Server) startBackground(ctx context.Context) {
@@ -863,6 +966,38 @@ func (s *Server) authorize(c *cedarserver.Conn, command int) error {
 	return fmt.Errorf("authorization denied for command %d from %s (user %q)", command, c.RemoteAddr, user)
 }
 
+// notePipeAuthorized records, for a command that arrived over a carrier pipe,
+// that the pipe's peer has been authorized: the command was authorized at
+// DAEMON or an ADVERTISE_* level (CCB_REGISTER, CCB_PROXY_CONNECT) by a peer
+// that authenticated. The pipe's transport then lifts the limits it started
+// with, and the pipe's probation ends. A session that did not authenticate
+// does not count, however the policy treats it.
+func (s *Server) notePipeAuthorized(c *cedarserver.Conn) {
+	if c.Negotiation == nil || !c.Negotiation.Authentication || c.Negotiation.User == "" {
+		return
+	}
+	conn := c.Stream.GetConnection()
+	if t := pipeTicketOf(conn); t != nil {
+		t.commandAuthorizes(s.vouchesAs(c))
+	}
+	if _, onPipe := carrier.PipeIDOf(conn); onPipe && carrier.AuthorizePipe(conn) {
+		s.log.Debug("carrier pipe authorized", "remote", c.RemoteAddr, "user", c.Negotiation.User)
+	}
+}
+
+// vouchesAs reports whether a registration or pipe authorization on c
+// vouches for its source: its peer authenticated as a real identity.
+func (s *Server) vouchesAs(c *cedarserver.Conn) bool {
+	return s.cfg.anyIdentityVouches || negotiatedRealIdentity(c)
+}
+
+// negotiatedRealIdentity reports whether c's peer authenticated as a real
+// identity, as vouches judges an audit event.
+func negotiatedRealIdentity(c *cedarserver.Conn) bool {
+	n := c.Negotiation
+	return n != nil && n.Authentication && realIdentity(n.User, string(n.NegotiatedAuth))
+}
+
 // peerIP extracts the IP from a "host:port" peer address, returning nil if it
 // cannot be parsed.
 func peerIP(remoteAddr string) net.IP {
@@ -883,6 +1018,7 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		s.log.Warn("register denied", "remote", c.RemoteAddr, "error", err)
 		return err
 	}
+	s.notePipeAuthorized(c)
 	// Rate and cap before anything else: a refused registration is closed
 	// unanswered, and the daemon's CCB client retries it later.
 	conn := c.Stream.GetConnection()
@@ -1034,13 +1170,20 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		s.removeTarget(t)
 		return fmt.Errorf("register: reply: %w", err)
 	}
+	if s.afterRegisterReply != nil {
+		s.afterRegisterReply()
+	}
 	rt.end(TraceOK)
 	if reused {
 		s.stats.inc(statReconnects)
 	}
-	// A source holding a registration is never locked out: it is vouched for
-	// while the registration lives and for a while after.
-	defer s.limits.rep.registered(ep)()
+	// A source holding a registration made as a real identity (not
+	// anonymous, unmapped or CLAIMTOBE) is never locked out: it is vouched
+	// for while the registration lives and for a while after.
+	if s.vouchesAs(c) {
+		s.limits.noteTrusted(ep, trustCauseRegistration)
+		defer s.limits.rep.registered(ep)()
+	}
 	// The command is answered; the registration it opened lives for days, and
 	// a span is exported only when it ends.
 	c.FinishTrace()
@@ -1271,6 +1414,7 @@ func (s *Server) SetLimits(l Limits) error {
 	s.loadOrgs(l.ASNDownload)
 	s.configureASNDownload(l.ASNDownload)
 	s.refreshTargetLimits()
+	s.logKnownASNs(false)
 	return nil
 }
 
@@ -1347,6 +1491,7 @@ func (s *Server) reloadASN() {
 		}
 		s.limits.setTable(p)
 		s.refreshTargetLimits()
+		s.logKnownASNs(false)
 	}
 	s.reportASN(load)
 }

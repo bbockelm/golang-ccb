@@ -775,10 +775,27 @@ is off by default; `-carrier-check` (§6) tells you whether it would help.
 **What it costs.** A quiet tunnel makes one request every 25 seconds, plus one
 per keepalive. Through a proxy that buffers responses, the carrier notices and
 switches to one round trip per burst of data. Data from the node travels one
-request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`,
-which also uses a 1 MiB window, as the WebSocket carrier does). Redirects are
+request at a time, each up to 4 MiB (1 MiB with `CCB_CARRIER_AUTH = none`
+until the broker is authorized, with a 1 MiB window, §8). Redirects are
 not followed: if your broker's URL moved, update the next hop. While jobs run the node holds two
 connections to the proxy rather than one (one, if the path speaks HTTP/2).
+
+**How many.** An address in a block the broker has not yet seen authorize
+starts at 4 HTTPS sessions, and its allowance doubles with each session
+authorized, up to `CCB_LIMIT_HTTPS_SESSIONS` (64). Once the first glidein's
+broker registers, the block is known, and its address may hold as many as
+`CCB_CARRIER_HTTPS_MAX_SESSIONS` (512) allows until that is three quarters
+full; then each known address may hold a fair share of it, and at least 64.
+A site that needs more than that over HTTPS behind one proxy address,
+while others use the HTTPS carrier too, needs a class with a higher cap:
+
+```condor
+CCB_LIMIT_CLASSES = HTTPS_SITE
+CCB_LIMIT_HTTPS_SITE_NETWORKS = 198.51.100.7
+CCB_LIMIT_HTTPS_SITE_HTTPS_SESSIONS = 256
+```
+
+See [RATE_LIMITS.md](RATE_LIMITS.md#https-carrier-sessions-per-source).
 
 If a load balancer in front of your broker cuts requests sooner than 25 seconds,
 the carrier notices and holds for less, trying the full hold again every ten
@@ -967,6 +984,80 @@ broker is briefly away keeps its address — contacts survive a broker restart.
 
 ---
 
+### Sizing for large sites
+
+A large site runs thousands of glideins, often all behind one proxy or NAT
+address: 10,000 non-streaming and 4,000 streaming is a realistic size, over
+the WebSocket carrier (or `tcp://` behind a tunnel), with the HTTPS carrier as
+the fallback for the few nodes that cannot upgrade. Each glidein's broker
+holds one tunnel.
+
+- **Tunnels.** `CCB_CARRIER_MAX_SESSIONS` (32768) covers a few such sites
+  through one outside broker. `CCB_CARRIER_HTTPS_MAX_SESSIONS` (512) bounds
+  the HTTPS share: an HTTPS session costs the broker more than a WebSocket one
+  -- an HTTP request for every exchange, usually two TCP connections, and an
+  entry in the set of session IDs the broker remembers -- so raise it only for
+  a site whose proxy will not carry WebSocket upgrades. A known address may
+  use the HTTPS limit freely until it is three quarters full, and then a
+  fair share of it, at least `CCB_LIMIT_HTTPS_SESSIONS` (64) (§4.7). Authorized HTTPS sessions together hold up
+  to `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES` (1 GiB) in buffers before their
+  windows shrink: 512 sessions with full 8 MiB windows both ways would hold 8
+  GiB. A WebSocket tunnel's buffers are yamux's, a few hundred KiB at most.
+- **Reconnecting after a restart.** Every glidein's broker reconnects at once.
+  `CCB_CARRIER_MAX_UNAUTHORIZED` (1024) bounds the tunnels not yet
+  authorized, broker-wide, and `CCB_LIMIT_MAX_PENDING_PIPES` (1024) those
+  from one address; each is authorized within a few round trips, and those
+  refused are told a `Retry-After` that spreads them out. The broker
+  remembers which address blocks have authorized before, across restarts
+  (`$(SPOOL)/htc-ccb-trust.json`), and while the broker-wide limit is over
+  three quarters full it keeps all but 15% of it for those blocks, so a
+  flood from elsewhere cannot keep a known site out
+  ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-priorities)). Simulated with
+  HTCondor's default reconnect delays and 2 s to authorize, 10,000 glideins
+  behind one address are half back in 10 s and all in 74 s; held to the TCP
+  connections' per-source cap, `CCB_LIMIT_MAX_PENDING` (256), it would be 39 s
+  and 106 s, and 96 s and 234 s at 5 s to authorize. Tunnels count against
+  neither that cap nor the per-source connection rate
+  (`CCB_LIMIT_CONNECT_RATE`), which at 50 a second would take over three
+  minutes. Leave `CCB_CARRIER_MAX_PER_SOURCE` and
+  `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` off for such a site.
+- **Class and broker-wide rates.** These do apply to tunnels and to what
+  comes over them. A tunnel takes a token from `CCB_LIMIT_CONNECT_CLASS_RATE`
+  and `CCB_LIMIT_CONNECT_TOTAL_RATE` when it opens, and each glidein's broker
+  registers over its tunnel, against `CCB_LIMIT_REGISTER_CLASS_RATE` and
+  `CCB_LIMIT_REGISTER_TOTAL_RATE` for the class of the address the tunnel came
+  from. Size them for the site: with the
+  [offsite example's](RATE_LIMITS.md#offsite-clients-get-less)
+  `REGISTER_CLASS_RATE = 50`, burst 500, 10,000 registrations take over three
+  minutes.
+- **Tunnels that never authorize.** Each address may have
+  `CCB_LIMIT_PIPE_CHURN_RATE` tunnels a second (50, burst 2000) close before
+  they are authorized, within the probation plus 10 s of opening; past that
+  it is refused new tunnels until the bucket refills, at most 40 s. A tunnel
+  that is authorized, one the broker refused for its own limits, and one
+  that lived longer cost nothing, nor does one the broker's own deadline
+  closed while the broker is saturated. An address from which a real
+  identity (a token or other credential, not `CLAIMTOBE`) was authorized
+  within `CCB_LIMIT_VOUCH_TIME` (an hour) gets four times the budget: 200 a second, burst
+  8000. So a site reaches it only if its glideins fail to authorize faster
+  than that.
+- **File descriptors.** Plan for one per WebSocket or `tcp://` tunnel, one or
+  two per HTTPS session, one per daemon registered over plain TCP, and one per
+  relayed connection's TCP end (two for a relay with neither end on a
+  tunnel). For the example above that is about 14,000 for the tunnels plus the
+  streaming site's relayed connections at their peak. htc-ccb runs under
+  `condor_master` and inherits its limits: check the master's hard limit
+  (`grep 'open files' /proc/$(pgrep -o condor_master)/limits`) and raise it --
+  for a systemd unit, `LimitNOFILE` -- before the site arrives, not after.
+- **Memory.** An idle WebSocket tunnel with one stream open measured about
+  96 KiB and 9 goroutines, for both ends together in one process; the
+  broker's part is less. Budget up to 1.3 GiB for the 14,000 tunnels of the
+  example and 3 GiB at the `CCB_CARRIER_MAX_SESSIONS` limit, plus what
+  relayed connections buffer. A tunnel not yet authorized that holds the
+  most refused streams it may (see
+  [RATE_LIMITS.md](RATE_LIMITS.md#carrier-pipes)) costs about 5 MiB more:
+  about 5 GiB if all 1024 allowed by `CCB_CARRIER_MAX_UNAUTHORIZED` did.
+
 ## 8. Security
 
 **What the brokers see.** Opaque bytes. Both ends run their own CEDAR
@@ -1006,12 +1097,65 @@ Two things to check when you turn it on:
   more.
 
 The upgrade endpoint is open in this mode, so it carries its own limits:
-`CCB_CARRIER_MAX_SESSIONS` (default 1024 — one per glidein broker, so raise it
-if you tunnel more nodes than that through one broker),
-`CCB_CARRIER_PIPE_PROBATION` (default 60s — drops a connection that never
-registers; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE` (default off:
-behind an intercepting proxy every glidein arrives from the proxy's address, so
-this limit would fall on the one source that must not be limited).
+`CCB_CARRIER_MAX_SESSIONS` (default 32768 — one per glidein broker; see
+[Sizing for large sites](#sizing-for-large-sites)), `CCB_CARRIER_HTTPS_MAX_SESSIONS`
+(default 512 — the HTTPS carrier's share of those),
+`CCB_CARRIER_PIPE_PROBATION` (default 60s — drops a connection whose broker has
+not been authorized by then; `0` disables it), `CCB_CARRIER_PIPE_FIRST_BYTES`
+(default 15s — drops a connection over which the broker has not received the
+start of a command by then; `0` disables it), and `CCB_CARRIER_MAX_PER_SOURCE`
+and `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` (both default off: behind an
+intercepting proxy every glidein arrives from the proxy's address, so these
+limits would fall on the one source that must not be limited). Until its
+broker is authorized a connection may also hold at most
+`CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` streams (default 4); with
+`CCB_CARRIER_PIPE_PROBATION = 0` that cap applies only if set.
+
+Each new tunnel is also admitted by the broker's rate limits and source
+lockouts, by the address it came from, as a TCP connection is: see
+[RATE_LIMITS.md](RATE_LIMITS.md#carrier-pipes). Until the glidein's broker is
+authorized, failures over the tunnel count against that address; once it is
+-- by a real identity, not `CLAIMTOBE` -- the address is vouched for, so one
+healthy glidein behind a site proxy keeps the proxy's address from being
+locked out for the rest. A tunnel refused for
+any of these reasons is answered `503` with `Retry-After`, and the glidein's
+broker opens no new tunnel until that long has passed. Refusals for a full
+limit are told times spread at the rate the broker can admit tunnels, so a pool
+reconnecting after a broker restart spreads out.
+
+The bytes the outside broker holds for a tunnel before its broker is
+authorized -- HTTPS buffers and request bodies, data on its streams not yet
+read, and CEDAR's buffers for its streams' handshakes -- count against `CCB_LIMIT_MAX_PENDING_BYTES` for the address it
+came from (128 MiB), `CCB_LIMIT_MAX_PENDING_BYTES_CLASS` for its class (384
+MiB) and `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` for the broker (512 MiB). A
+glidein's broker holds about a KiB while it registers, plus its largest
+handshake message, counted about twice over WebSocket and three times over
+HTTPS. Near these caps new tunnels from the
+addresses holding the most are refused with `503` and `Retry-After`, and an
+address holding nothing is still admitted; see
+[RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization).
+
+In this mode a connection starts small: a 1 MiB buffer each way, and HTTPS
+requests of up to 1 MiB. It gets the full buffers -- 8 MiB, and 4 MiB requests --
+once the glidein's broker is authorized (an HTTPS connection's buffers shrink
+again, to no less than 256 KiB, while authorized HTTPS connections together
+hold more than half of `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES`): its `CCB_REGISTER`, or a
+`CCB_PROXY_CONNECT`, is authorized at `DAEMON` or an `ADVERTISE_*` level after
+the CEDAR handshake authenticated it. `CLAIMTOBE` counts as authenticated, as
+it does everywhere in HTCondor. A broker that does not authenticate never gets
+them, and is dropped at the end of `CCB_CARRIER_PIPE_PROBATION`. While the
+outside broker holds half of `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` or more for
+connections not yet authorized, a new HTTPS connection from an address
+holding more than its fair share of that starts at 64 KiB each way and 64 KiB
+requests instead. Connections
+not yet authorized have a limit of their own, `CCB_CARRIER_MAX_UNAUTHORIZED`
+(default 1024); past it a new connection is refused with `Retry-After` and the
+glidein's broker tries again shortly. With `CCB_CARRIER_PIPE_PROBATION = 0`, a
+connection that is never authorized keeps its place in that limit until it
+closes, and nothing else bounds how many one address holds: set
+`CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` there unless every glidein arrives
+through one proxy. With a token none of this applies: the
+token was checked when the connection was made.
 
 Expect a different symptom from a bad credential. It used to fail the dial with
 `unauthorized`; now the carrier comes up and registration never completes, so
@@ -1042,9 +1186,18 @@ Set it to your pool and nothing more.
 | `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach — deny by default |
 | `CCB_SESSION_CACHE_FILE` | keeps registrations across a restart, so an inside broker gets its id back and the contacts it handed out keep working (§4.2) |
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
-| `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (1024) |
+| `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (32768) |
+| `CCB_CARRIER_HTTPS_MAX_SESSIONS` | concurrent tunnels over HTTPS requests, within `CCB_CARRIER_MAX_SESSIONS` (512) |
+| `CCB_LIMIT_HTTPS_SESSIONS` | concurrent tunnels over HTTPS requests from one address not yet seen to authorize (4 at first, up to 64), and the least a known one may hold once `CCB_CARRIER_HTTPS_MAX_SESSIONS` is three quarters full; per class as `CCB_LIMIT_<CLASS>_HTTPS_SESSIONS` |
+| `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES` | buffers authorized HTTPS tunnels may hold together before their windows shrink (1G; `0` turns this off) |
+| `CCB_TRUST_FILE` | where the address blocks seen to authorize are kept across restarts (`$(SPOOL)/htc-ccb-trust.json`; name it in `VALID_SPOOL_FILES`) |
+| `CCB_CARRIER_MAX_UNAUTHORIZED` | without a token, concurrent tunnels whose brokers are not yet authorized (1024) |
 | `CCB_CARRIER_MAX_PER_SOURCE` | concurrent tunnels from one address (0 = off; leave off behind a proxy) |
-| `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may sit without registering (60; `0` disables) |
+| `CCB_CARRIER_PIPE_PROBATION` | seconds a tunnel may stay open before its broker is authorized -- without a token -- or, with one, before it opens a connection (60; `0` disables) |
+| `CCB_CARRIER_PIPE_FIRST_BYTES` | without a token, seconds a tunnel may stay open before the broker receives the start of a command over it (15; `0` disables) |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` | streams a tunnel may hold open before its broker is authorized (4; `0` = no cap) |
+| `CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE` | concurrent tunnels not yet authorized from one source, an address masked to `CCB_LIMIT_SOURCE_PREFIX_V4`/`_V6` (0 = off; leave off behind a proxy) |
+| `CCB_LIMIT_MAX_PENDING_BYTES` / `_CLASS` / `_TOTAL` | bytes held for tunnels not yet authorized, per source, per class and broker-wide (128M / 384M / 512M); see [RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization) |
 | `CCB_CARRIER_LISTEN = tcp://…` | a raw carrier pipe rather than a WebSocket, for a relayed tunnel (§4.5 shape B). No TLS and no transport credential — keep it reachable only from the relay host |
 | `CCB_CARRIER_LISTEN = cmd:…` | reach *into* the restricted network by running a command, the broker it starts playing the inside role (§4.5 shape A) |
 | `CCB_CARRIER_RETRY_INITIAL` / `CCB_CARRIER_RETRY_MAX` | seconds before, and the ceiling on, retrying a `cmd:` carrier (1 / 60) |

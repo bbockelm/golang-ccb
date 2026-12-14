@@ -24,7 +24,9 @@ func probationListener(t *testing.T, opts ...MuxOption) (*MuxListener, string) {
 // opens no logical connection must be dropped. This is what keeps an
 // unauthenticated upgrade from being a place to park connections.
 func TestProbationDropsIdlePipe(t *testing.T) {
-	_, addr := probationListener(t, WithFirstStreamTimeout(300*time.Millisecond))
+	expired := make(chan net.Conn, 1)
+	_, addr := probationListener(t, WithFirstStreamTimeout(300*time.Millisecond),
+		WithPipeHooks(PipeHooks{Expired: func(p net.Conn) { expired <- p }}))
 
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -42,6 +44,11 @@ func TestProbationDropsIdlePipe(t *testing.T) {
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		t.Fatal("pipe was still open after the probation interval; the timer is not applied")
+	}
+	select {
+	case <-expired:
+	default:
+		t.Fatal("the probation closed the pipe without telling the Expired hook")
 	}
 }
 

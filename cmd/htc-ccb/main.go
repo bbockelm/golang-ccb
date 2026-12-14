@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -301,45 +302,59 @@ func run() error {
 	traceHooks, stopTracing := startTracing(cfg, log)
 	defer stopTracing()
 
+	// The address blocks known to authorize survive a restart in $(SPOOL),
+	// unless CCB_TRUST_FILE puts them elsewhere.
+	trustFile := trustFilePath(d.Config())
+	_ = warnTrustFilePreen(log, d.Config(), trustFile)
+
 	srv, az, err := newBroker(d, ccbserver.Config{
-		PublicAddress:           pub,
-		Security:                sec,
-		ReconnectStore:          store,
-		ReconnectAllowAnyIP:     configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
-		OutboundProxy:           outboundProxy,
-		OutboundTargetAllowlist: outboundAllowlist,
-		OutboundNextHops:        nextHops,
-		OutboundNextHopSecurity: nextHopSec,
-		Upstream:                upstream,
-		CarrierListen:           cc.listen,
-		CarrierInner:            early.ln,
-		CarrierTLS:              cc.tls,
-		CarrierTokenVerify:      cc.verify,
-		CarrierUnauthenticated:  cc.unauthenticated,
-		CarrierMaxSessions:      cc.maxSessions,
-		CarrierMaxPerSource:     cc.maxPerSource,
-		CarrierPipeProbation:    cc.probation,
-		CarrierPipeProbationOff: cc.probationOff,
-		CarrierClientTLS:        cc.clientTLS,
-		CarrierToken:            cc.token,
-		CarrierTokenSource:      cc.tokenSource,
-		CarrierProxy:            cc.proxy,
-		CarrierKeepalive:        cc.keepalive,
-		CarrierFallback:         cc.fallback,
-		CarrierPollHold:         cc.pollHold,
-		CarrierCommandEnv:       cc.commandEnv,
-		CarrierCommandDir:       cc.commandDir,
-		CarrierCommandGrace:     cc.commandGrace,
-		CarrierRetryInitial:     cc.retryInitial,
-		CarrierRetryMax:         cc.retryMax,
-		CarrierPipe:             cc.pipe,
-		CarrierSSH:              cc.ssh,
-		OperatorWait:            cc.operatorWait,
-		DialControl:             dialControl,
-		StatsWindow:             configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
-		StatsQuantum:            configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
-		Tracing:                 traceHooks,
-		Logger:                  d.Slog(),
+		PublicAddress:                    pub,
+		Security:                         sec,
+		ReconnectStore:                   store,
+		ReconnectAllowAnyIP:              configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
+		OutboundProxy:                    outboundProxy,
+		OutboundTargetAllowlist:          outboundAllowlist,
+		OutboundNextHops:                 nextHops,
+		OutboundNextHopSecurity:          nextHopSec,
+		Upstream:                         upstream,
+		CarrierListen:                    cc.listen,
+		CarrierInner:                     early.ln,
+		CarrierTLS:                       cc.tls,
+		CarrierTokenVerify:               cc.verify,
+		CarrierUnauthenticated:           cc.unauthenticated,
+		CarrierMaxSessions:               cc.maxSessions,
+		CarrierHTTPSMaxSessions:          cc.httpsMaxSessions,
+		CarrierHTTPSAuthorizedBytes:      cc.httpsAuthorizedBytes,
+		CarrierMaxUnauthorized:           cc.maxUnauthorized,
+		CarrierMaxPerSource:              cc.maxPerSource,
+		CarrierPipeProbation:             cc.probation,
+		CarrierPipeProbationOff:          cc.probationOff,
+		CarrierPipeFirstBytes:            cc.firstBytes,
+		CarrierPipeFirstBytesOff:         cc.firstBytesOff,
+		CarrierMaxUnauthorizedPerSource:  cc.maxUnauthPerSource,
+		CarrierMaxUnauthorizedStreams:    cc.unauthStreams,
+		CarrierMaxUnauthorizedStreamsOff: cc.unauthStreamsOff,
+		CarrierClientTLS:                 cc.clientTLS,
+		CarrierToken:                     cc.token,
+		CarrierTokenSource:               cc.tokenSource,
+		CarrierProxy:                     cc.proxy,
+		CarrierKeepalive:                 cc.keepalive,
+		CarrierFallback:                  cc.fallback,
+		CarrierPollHold:                  cc.pollHold,
+		CarrierCommandEnv:                cc.commandEnv,
+		CarrierCommandDir:                cc.commandDir,
+		CarrierCommandGrace:              cc.commandGrace,
+		CarrierRetryInitial:              cc.retryInitial,
+		CarrierRetryMax:                  cc.retryMax,
+		CarrierPipe:                      cc.pipe,
+		CarrierSSH:                       cc.ssh,
+		OperatorWait:                     cc.operatorWait,
+		DialControl:                      dialControl,
+		TrustFile:                        trustFile,
+		StatsWindow:                      configSeconds(cfg, "STATISTICS_WINDOW_SECONDS"),
+		StatsQuantum:                     configSeconds(cfg, "STATISTICS_WINDOW_QUANTUM"),
+		Tracing:                          traceHooks,
+		Logger:                           d.Slog(),
 	})
 	if err != nil {
 		return err
@@ -546,7 +561,13 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	defer adv.stop()
 
 	awaitCarrierReady(ctx, d, srv)
-	return d.ServeListeners(ctx, serve, lns...)
+	err := d.ServeListeners(ctx, serve, lns...)
+	// Let the broker save what it learned before the process exits.
+	cancel()
+	if !srv.WaitBackground(10 * time.Second) {
+		d.Logger().Warn(logging.DestinationGeneral, "the broker's background work did not finish within 10 s of shutdown; the known address blocks may not have been saved")
+	}
+	return err
 }
 
 // awaitCarrierReady waits for the tunnel before the daemon reports itself
@@ -741,8 +762,22 @@ type carrierSettings struct {
 	unauthenticated bool
 	maxSessions     int
 	maxPerSource    int
-	probation       time.Duration
-	probationOff    bool
+	// httpsMaxSessions and maxUnauthorized are CCB_CARRIER_HTTPS_MAX_SESSIONS
+	// and CCB_CARRIER_MAX_UNAUTHORIZED.
+	httpsMaxSessions int
+	maxUnauthorized  int
+	// httpsAuthorizedBytes is CCB_CARRIER_HTTPS_AUTHORIZED_BYTES: 0 for the
+	// default, negative for off.
+	httpsAuthorizedBytes int64
+	probation            time.Duration
+	probationOff         bool
+	firstBytes           time.Duration
+	firstBytesOff        bool
+	// maxUnauthPerSource is CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE.
+	maxUnauthPerSource int
+	// unauthStreams is CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS.
+	unauthStreams    int
+	unauthStreamsOff bool
 	// cmd: carrier child-process settings.
 	commandEnv   []string
 	commandDir   string
@@ -760,6 +795,32 @@ type carrierSettings struct {
 	operatorWait time.Duration
 }
 
+// readCarrierPipeLimits reads the limits on carrier pipes whose peers are not
+// yet authorized.
+func readCarrierPipeLimits(cfg *config.Config, cc *carrierSettings) {
+	var secs int
+	secs, cc.probationOff = knobOrOff(cfg, "CCB_CARRIER_PIPE_PROBATION")
+	cc.probation = time.Duration(secs) * time.Second
+	secs, cc.firstBytesOff = knobOrOff(cfg, "CCB_CARRIER_PIPE_FIRST_BYTES")
+	cc.firstBytes = time.Duration(secs) * time.Second
+	cc.maxUnauthPerSource = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_PER_SOURCE", 0)
+	cc.unauthStreams, cc.unauthStreamsOff = knobOrOff(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS")
+}
+
+// knobOrOff reads a knob whose explicit 0 turns its feature off while leaving
+// it unset keeps the default; the two have to be told apart, so presence is
+// read as well as value. It returns the value, 0 when unset, or off.
+func knobOrOff(cfg *config.Config, key string) (n int, off bool) {
+	v, ok := cfg.Get(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return 0, false
+	}
+	if n = configInt(cfg, key, -1); n <= 0 {
+		return 0, true
+	}
+	return n, false
+}
+
 // buildCarrierSettings resolves the carrier knobs from config: the listener side
 // (CCB_CARRIER_LISTEN + TLS + token verification for a ws/wss listener) and the
 // client side (bearer token + CA for dialing a ws/wss upstream or next hop).
@@ -774,17 +835,20 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 	cc.ssh = sshCarrierSettings(cfg)
 	cc.retryMax = configSeconds(cfg, "CCB_CARRIER_RETRY_MAX")
 	cc.maxSessions = configInt(cfg, "CCB_CARRIER_MAX_SESSIONS", 0)
+	cc.httpsMaxSessions = configInt(cfg, "CCB_CARRIER_HTTPS_MAX_SESSIONS", 0)
+	cc.maxUnauthorized = configInt(cfg, "CCB_CARRIER_MAX_UNAUTHORIZED", 0)
 	cc.maxPerSource = configInt(cfg, "CCB_CARRIER_MAX_PER_SOURCE", 0)
-	// An explicit 0 turns probation off; leaving the knob unset keeps the
-	// default. The two have to be told apart, so read presence as well as value.
-	if v, ok := cfg.Get("CCB_CARRIER_PIPE_PROBATION"); ok && strings.TrimSpace(v) != "" {
-		secs := configInt(cfg, "CCB_CARRIER_PIPE_PROBATION", -1)
-		if secs <= 0 {
-			cc.probationOff = true
-		} else {
-			cc.probation = time.Duration(secs) * time.Second
+	if v := configString(cfg, "CCB_CARRIER_HTTPS_AUTHORIZED_BYTES", ""); v != "" {
+		n, err := ccbserver.ParseByteCount(v)
+		if err != nil {
+			return cc, fmt.Errorf("CCB_CARRIER_HTTPS_AUTHORIZED_BYTES: %w", err)
+		}
+		cc.httpsAuthorizedBytes = n
+		if n == 0 {
+			cc.httpsAuthorizedBytes = -1 // 0 turns it off
 		}
 	}
+	readCarrierPipeLimits(cfg, &cc)
 
 	// CCB_CARRIER_AUTH selects the carrier's upgrade credential. "none" sends
 	// and expects none: a token in the upgrade header is plaintext to any
@@ -997,6 +1061,35 @@ func loadCarrierClientTLS(caFile string) (*tls.Config, error) {
 		return nil, fmt.Errorf("no certificates found in %s", caFile)
 	}
 	return &tls.Config{RootCAs: pool}, nil
+}
+
+// trustFilePath is where the broker keeps the address blocks known to
+// authorize: CCB_TRUST_FILE, or htc-ccb-trust.json in $(SPOOL); "" when
+// neither is set.
+func trustFilePath(cfg interface{ Get(string) (string, bool) }) string {
+	if v := configString(cfg, "CCB_TRUST_FILE", ""); v != "" {
+		return v
+	}
+	if spool := configString(cfg, "SPOOL", ""); spool != "" {
+		return filepath.Join(spool, ccbserver.TrustFileName)
+	}
+	return ""
+}
+
+// warnTrustFilePreen warns, and reports, when the trust file is in $(SPOOL)
+// and VALID_SPOOL_FILES does not name it: condor_preen would delete it.
+func warnTrustFilePreen(log *logging.Logger, cfg interface{ Get(string) (string, bool) }, file string) bool {
+	spool := configString(cfg, "SPOOL", "")
+	if file == "" || spool == "" || filepath.Clean(filepath.Dir(file)) != filepath.Clean(spool) {
+		return false
+	}
+	valid, _ := cfg.Get("VALID_SPOOL_FILES")
+	if ccbserver.SpoolFileCovered(valid, filepath.Base(file)) {
+		return false
+	}
+	log.Warn(logging.DestinationGeneral, "the known address blocks are kept in SPOOL, but VALID_SPOOL_FILES does not name the file; condor_preen will delete it",
+		"file", file, "fix", "VALID_SPOOL_FILES = $(VALID_SPOOL_FILES) "+filepath.Base(file)+"*")
+	return true
 }
 
 // configBool reads an HTCondor-style boolean knob, returning def if unset or

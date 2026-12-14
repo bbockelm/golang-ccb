@@ -20,8 +20,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,6 +100,26 @@ type ListenConfig struct {
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	IdleTimeout       time.Duration
+	// MaxUnauthorized caps the pipes whose peers are not yet authorized, when
+	// serving without a token. Zero means UnauthorizedLimit(MaxSessions):
+	// DefaultMaxUnauthorized, or MaxSessions if that is fewer.
+	MaxUnauthorized int
+	// Admit, if set, decides whether a peer may open a pipe. It runs once per
+	// pipe, with the request's RemoteAddr: at a WebSocket upgrade, before the
+	// token check, and when an HTTPS carrier session is created. A refusal is
+	// answered 503, with the Retry-After RetryAfterOf gives the error. The
+	// Ticket it returns travels with the pipe (see Ticketed).
+	Admit func(remote string) (Ticket, error)
+	// Screen, if set, refuses a peer before an HTTPS carrier SYN is answered,
+	// as Admit would, without admitting anything.
+	Screen func(remote string) error
+	// Rejected, if set, is told of each carrier request refused for its
+	// credential, its form or its size, and of each WebSocket message over
+	// the read limit from a peer not yet authorized.
+	Rejected func(remote string, why Rejection)
+	// Clock is the time the listener's refusal schedules read (see
+	// Schedule); nil means time.Now. For tests.
+	Clock func() time.Time
 	// Mount, if set, builds a handler for the requests on Path that are not
 	// WebSocket upgrades -- every POST, and everything under Path + "/". It is
 	// how a second carrier shares this listener's port, session limits,
@@ -119,12 +141,42 @@ type Admission struct {
 	// token, 0 for unlimited. A mounted carrier bounds its buffers by it.
 	ReadLimit int64
 	// MaxSessions is the listener's session limit (ListenConfig.MaxSessions,
-	// resolved), which a mounted carrier scales its own limits by.
+	// resolved), which a mounted carrier sizes its own bookkeeping by.
 	MaxSessions int
+	// Available reports whether Acquire would succeed for source now, without
+	// taking a slot.
+	Available func(source string) bool
+	// HoldUnauthorized claims a place among the pipes whose peers are not yet
+	// authorized, reporting whether one was free; FreeUnauthorized returns it.
+	// They are counted only when the listener serves without a token, and a
+	// pipe frees its place when it is authorized or closes. With a token they
+	// always succeed.
+	HoldUnauthorized func() bool
+	FreeUnauthorized func()
 	// Acquire claims a session slot for a peer at source (see SourceOf),
 	// reporting whether one was free. Release returns it.
 	Acquire func(source string) bool
 	Release func(source string)
+	// Admit, Screen and Rejected are the listener's (see ListenConfig); each
+	// may be nil.
+	Admit    func(remote string) (Ticket, error)
+	Screen   func(remote string) error
+	Rejected func(remote string, why Rejection)
+	// SessionRefused is the Retry-After for a peer at source refused a
+	// session slot (Acquire or Available failed): on the session limit's
+	// schedule, or, when the source is at its own MaxPerSource, on the
+	// source's. SessionHeld tells those schedules a slot was let go after
+	// being held for d.
+	SessionRefused func(source string) time.Duration
+	SessionHeld    func(source string, d time.Duration)
+	// UnauthorizedSchedule is the schedule for refusals at the limit on
+	// pipes not yet authorized, and for an Admit refusal that is Busy
+	// (through RetryAfterFor). A mounted carrier tells it how long each such
+	// place was held. With a token that limit never refuses, and the
+	// schedule is not used.
+	UnauthorizedSchedule *Schedule
+	// Now is the listener's clock.
+	Now func() time.Time
 	// Deliver hands an established pipe to Accept, blocking until it is taken.
 	// It fails, and the caller still owns the pipe, when the listener is
 	// closing or ctx ends first.
@@ -133,14 +185,227 @@ type Admission struct {
 	Done <-chan struct{}
 }
 
+// Ticket is a pipe's admission, as ListenConfig.Admit issued it. The listener,
+// or the carrier mounted on it, reports the pipe's progress to it.
+type Ticket interface {
+	// Authorized is called once the pipe's peer is authorized: its token was
+	// verified, or a command over the pipe was (carrier.AuthorizePipe).
+	Authorized()
+	// Done is called once the pipe has closed, or was refused after it was
+	// admitted.
+	Done()
+}
+
+// EstablishedTicket is a Ticket told when its pipe is established: past
+// every refusal the listener or the carrier mounted on it makes after
+// admission, and handed on to be accepted. A Ticket whose Done comes without
+// Established was refused by the broker itself, not closed by its peer.
+type EstablishedTicket interface {
+	Ticket
+	Established()
+}
+
+// Ticketed is a pipe that carries the Ticket it was admitted with. Ticket is
+// nil when the listener has no Admit.
+type Ticketed interface {
+	Ticket() Ticket
+}
+
+// Rejection is why a carrier request was refused for its credential or its
+// form.
+type Rejection int
+
+const (
+	// RejectBadToken: the request presented a token the verifier refused.
+	RejectBadToken Rejection = iota + 1
+	// RejectNoToken: a carrier request -- a WebSocket upgrade, or a
+	// well-formed SYN -- without the token the listener requires.
+	RejectNoToken
+	// RejectNotCarrier: a POST to the carrier path whose body is not a
+	// carrier SYN.
+	RejectNotCarrier
+	// RejectTooLarge: from a peer not yet authorized, a WebSocket message
+	// over the read limit or an HTTPS carrier request body over the body
+	// limit. The pipe or request is refused.
+	RejectTooLarge
+)
+
+func (r Rejection) String() string {
+	switch r {
+	case RejectBadToken:
+		return "bad_token"
+	case RejectNoToken:
+		return "no_token"
+	case RejectNotCarrier:
+		return "not_carrier"
+	case RejectTooLarge:
+		return "too_large"
+	}
+	return fmt.Sprintf("rejection(%d)", int(r))
+}
+
+// DefaultRetryAfter is the Retry-After sent with a refusal that names no
+// value of its own.
+const DefaultRetryAfter = time.Second
+
+// MaxRetryAfter caps the Retry-After the listener sends.
+const MaxRetryAfter = time.Hour
+
+// Busy reports whether err (or an error it wraps) is a refusal for capacity,
+// through a Busy() bool method.
+func Busy(err error) bool {
+	var b interface{ Busy() bool }
+	return errors.As(err, &b) && b.Busy()
+}
+
+// RetryAfterFor is the Retry-After for a refusal with err: for a refusal for
+// capacity (Busy), the one s schedules; otherwise RetryAfterOf.
+func RetryAfterFor(s *Schedule, err error) time.Duration {
+	if Busy(err) {
+		return s.Refuse()
+	}
+	return RetryAfterOf(err)
+}
+
+// RetryAfterOf is how long a peer refused with err should wait: the value
+// err (or an error it wraps) gives through a RetryAfter() time.Duration
+// method, or DefaultRetryAfter.
+func RetryAfterOf(err error) time.Duration {
+	var ra interface{ RetryAfter() time.Duration }
+	if errors.As(err, &ra) {
+		if d := ra.RetryAfter(); d > 0 {
+			return d
+		}
+	}
+	return DefaultRetryAfter
+}
+
+// ParseRetryAfter reads a Retry-After, in seconds or as an HTTP date,
+// capped at MaxRetryAfter; 0 when there is none or it has passed.
+func ParseRetryAfter(h http.Header) time.Duration {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil {
+		return time.Duration(min(secs, uint64(MaxRetryAfter/time.Second))) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		return MaxRetryAfter // all digits, too large to hold
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return min(max(time.Until(t), 0), MaxRetryAfter)
+	}
+	return 0
+}
+
+// SetRetryAfter sets a response's Retry-After to d in whole seconds, rounded
+// up, between one second and MaxRetryAfter.
+func SetRetryAfter(h http.Header, d time.Duration) {
+	d = min(max(d, time.Second), MaxRetryAfter)
+	secs := int64((d + time.Second - 1) / time.Second)
+	h.Set("Retry-After", strconv.FormatInt(secs, 10))
+}
+
+// AdmitPipe runs admit (which may be nil) for a pipe from remote. A mounted
+// carrier uses it with its Admission's Admit.
+func AdmitPipe(admit func(string) (Ticket, error), remote string) (*PipeTicket, error) {
+	if admit == nil {
+		return &PipeTicket{}, nil
+	}
+	t, err := admit(remote)
+	if err != nil {
+		return nil, err
+	}
+	return &PipeTicket{t: t}, nil
+}
+
+// PipeTicket is a pipe's admission as a transport holds it: Authorized and
+// Done each reach the Ticket Admit issued at most once, and Authorized not
+// after Done.
+type PipeTicket struct {
+	t           Ticket // nil when there was no Admit
+	mu          sync.Mutex
+	authorized  bool
+	done        bool
+	established bool
+}
+
+// Established reports the pipe established (EstablishedTicket), at most
+// once and not after Done.
+func (p *PipeTicket) Established() {
+	p.mu.Lock()
+	call := !p.established && !p.done && p.t != nil
+	p.established = true
+	p.mu.Unlock()
+	if call {
+		if et, ok := p.t.(EstablishedTicket); ok {
+			et.Established()
+		}
+	}
+}
+
+func (p *PipeTicket) Authorized() {
+	p.mu.Lock()
+	call := !p.authorized && !p.done && p.t != nil
+	p.authorized = true
+	p.mu.Unlock()
+	if call {
+		p.t.Authorized()
+	}
+}
+
+func (p *PipeTicket) Done() {
+	p.mu.Lock()
+	call := !p.done && p.t != nil
+	p.done = true
+	p.mu.Unlock()
+	if call {
+		p.t.Done()
+	}
+}
+
+// Ticket is the Ticket Admit issued, or nil when there was no Admit.
+func (p *PipeTicket) Ticket() Ticket { return p.t }
+
+// Budget is a Ticket that also counts the bytes its pipe's transport holds
+// for the pipe until its peer is authorized: Reserve before a buffer grows,
+// refused with an error to refuse the bytes, and Release once they are no
+// longer held. Release never needs to match a Reserve exactly: a Ticket
+// counts nothing once its pipe is authorized or done, and never below zero.
+type Budget interface {
+	Reserve(n int) error
+	Release(n int)
+}
+
+// Reserve reserves n bytes from the Ticket, when it is a Budget.
+func (p *PipeTicket) Reserve(n int) error {
+	if b, ok := p.t.(Budget); ok {
+		return b.Reserve(n)
+	}
+	return nil
+}
+
+// Release releases n bytes to the Ticket, when it is a Budget.
+func (p *PipeTicket) Release(n int) {
+	if b, ok := p.t.(Budget); ok {
+		b.Release(n)
+	}
+}
+
 // Accept-path limits. See docs/CARRIER_AUTH.md for why each default is what it
 // is; in short, they bound what a peer can consume before it has authenticated
 // anything, which for an unauthenticated upgrade is the whole of the defence.
 const (
 	// DefaultMaxSessions caps concurrent carrier pipes. One per inside broker,
-	// so a site tunnelling more nodes than this through one outside broker must
-	// raise it.
-	DefaultMaxSessions = 1024
+	// so this is a node count: enough for a few large sites through one
+	// broker.
+	DefaultMaxSessions = 32768
+	// DefaultMaxUnauthorized caps the pipes whose peers are not yet
+	// authorized. A peer is authorized a few round trips after its pipe
+	// opens, so this bounds a burst -- every node redialling after a broker
+	// restart -- rather than the steady state, and it does not grow with the
+	// session limit.
+	DefaultMaxUnauthorized = 1024
 	// DefaultUnauthReadLimit bounds one inbound message when the upgrade
 	// carries no credential. yamux's default stream window is 256 KiB and a
 	// frame payload cannot exceed the window, so this is ample headroom while
@@ -178,7 +443,24 @@ type Listener struct {
 	mu           sync.Mutex
 	sessions     int
 	perSource    map[string]int
+
+	// Pipes whose peers are not yet authorized, when serving without a token,
+	// and the most there may be at once.
+	unauthorized    int
+	maxUnauthorized int
+	// authReadLimit is the read limit once a pipe's peer is authorized.
+	authReadLimit int64
+
+	admit                     func(remote string) (Ticket, error)
+	rejected                  func(remote string, why Rejection)
+	sessionSched, unauthSched *Schedule
+	sourceScheds              *SourceSchedules
 }
+
+// UnauthorizedLimit is how many pipes whose peers are not yet authorized a
+// listener serving without a token holds at once, unless it sets its own:
+// DefaultMaxUnauthorized, or its session limit if that is fewer.
+func UnauthorizedLimit(maxSessions int) int { return min(DefaultMaxUnauthorized, max(maxSessions, 1)) }
 
 // Listen starts serving the WebSocket carrier on cfg.Addr.
 func Listen(cfg ListenConfig) (*Listener, error) {
@@ -215,19 +497,42 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		maxSessions:  maxSessions,
 		maxPerSource: cfg.MaxPerSource,
 		perSource:    make(map[string]int),
+		admit:        cfg.Admit,
+		rejected:     cfg.Rejected,
+	}
+	l.maxUnauthorized = UnauthorizedLimit(maxSessions)
+	if cfg.MaxUnauthorized > 0 {
+		l.maxUnauthorized = cfg.MaxUnauthorized
+	}
+	l.sessionSched = NewReleaseSchedule(cfg.Clock, maxSessions)
+	l.unauthSched = NewSchedule(cfg.Clock, l.maxUnauthorized)
+	l.sourceScheds = NewSourceSchedules(cfg.Clock, MaxSourceSchedules)
+	l.authReadLimit = -1 // unlimited: an authorized peer, yamux-bounded
+	if cfg.ReadLimit > 0 {
+		l.authReadLimit = cfg.ReadLimit
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, l.handle)
 	if cfg.Mount != nil {
 		l.mounted = cfg.Mount(Admission{
-			Path:        path,
-			Verify:      cfg.Verify,
-			ReadLimit:   readLimit,
-			MaxSessions: maxSessions,
-			Acquire:     l.acquire,
-			Release:     l.release,
-			Deliver:     l.deliver,
-			Done:        ctx.Done(),
+			Path:                 path,
+			Verify:               cfg.Verify,
+			ReadLimit:            readLimit,
+			MaxSessions:          maxSessions,
+			Available:            l.available,
+			HoldUnauthorized:     l.holdUnauthorized,
+			FreeUnauthorized:     l.freeUnauthorized,
+			Acquire:              l.acquire,
+			Release:              l.release,
+			Admit:                cfg.Admit,
+			Screen:               cfg.Screen,
+			Rejected:             cfg.Rejected,
+			SessionRefused:       l.sessionRefused,
+			SessionHeld:          l.sessionHeld,
+			UnauthorizedSchedule: l.unauthSched,
+			Now:                  l.sessionSched.Now,
+			Deliver:              l.deliver,
+			Done:                 ctx.Done(),
 		})
 		// Everything below the path goes to the mounted handler. A path that
 		// already ends in "/" is itself that subtree pattern, and handle
@@ -262,13 +567,30 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		l.mounted.ServeHTTP(w, r)
 		return
 	}
+	// Admission comes first, so a refused peer costs nothing more: not even
+	// the token check.
+	ticket, err := AdmitPipe(l.admit, r.RemoteAddr)
+	if err != nil {
+		SetRetryAfter(w.Header(), RetryAfterFor(l.unauthSched, err))
+		http.Error(w, "carrier pipe refused: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if l.verify != nil {
 		token := BearerToken(r)
 		if token == "" {
+			ticket.Done()
+			// Only an upgrade is a carrier attempt. A bare request -- an
+			// uptime or load-balancer health check -- is answered and left
+			// alone.
+			if isUpgrade(r) {
+				l.reject(r, RejectNoToken)
+			}
 			http.Error(w, "missing bearer token", http.StatusUnauthorized)
 			return
 		}
 		if _, err := l.verify(r.Context(), token); err != nil {
+			ticket.Done()
+			l.reject(r, RejectBadToken)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -278,13 +600,25 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	// no longer an HTTP response to refuse with.
 	source := SourceOf(r)
 	if !l.acquire(source) {
+		ticket.Done()
+		SetRetryAfter(w.Header(), l.sessionRefused(source))
 		http.Error(w, "too many carrier sessions", http.StatusServiceUnavailable)
 		return
 	}
+	if !l.holdUnauthorized() {
+		ticket.Done()
+		l.release(source)
+		SetRetryAfter(w.Header(), l.unauthSched.Refuse())
+		http.Error(w, "too many carrier sessions not yet authorized", http.StatusServiceUnavailable)
+		return
+	}
+	admitted := l.sessionSched.Now()
 	released := false
 	defer func() {
 		if !released {
 			l.release(source)
+			l.freeUnauthorized()
+			ticket.Done()
 		}
 	}()
 
@@ -292,14 +626,31 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return // Accept already wrote a response
 	}
-	if l.readLimit != 0 {
-		c.SetReadLimit(l.readLimit)
-	} else {
-		c.SetReadLimit(-1) // unlimited: authenticated peer, yamux-bounded
-	}
-
+	// NetConn lifts the read limit, so it is set after.
 	nc := websocket.NetConn(l.ctx, c, websocket.MessageBinary)
-	wc := &connWrap{Conn: nc, done: make(chan struct{}), release: func() { l.release(source) }}
+	wc := &connWrap{Conn: nc, ws: c, done: make(chan struct{}), ticket: ticket,
+		remote: r.RemoteAddr, rejected: l.rejected}
+	wc.release = func() {
+		l.release(source)
+		l.sessionHeld(source, l.sessionSched.Now().Sub(admitted))
+	}
+	ticket.Established()
+	if l.verify != nil {
+		wc.authorized.Store(true)
+		c.SetReadLimit(l.authReadLimit)
+		ticket.Authorized()
+	} else {
+		limit := l.readLimit
+		if limit == 0 {
+			limit = -1
+		}
+		c.SetReadLimit(limit)
+		wc.onAuthorize = func() { c.SetReadLimit(l.authReadLimit) }
+		wc.freeUnauthorized = func() {
+			l.freeUnauthorized()
+			l.unauthSched.Held(l.unauthSched.Now().Sub(admitted))
+		}
+	}
 	released = true // wc owns the slot from here
 	select {
 	case l.conns <- wc:
@@ -315,6 +666,18 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 	case <-l.ctx.Done():
 		_ = c.Close(websocket.StatusGoingAway, "listener closing")
 	}
+}
+
+// reject reports a request refused for its credential or its form.
+func (l *Listener) reject(r *http.Request, why Rejection) {
+	if l.rejected != nil {
+		l.rejected(r.RemoteAddr, why)
+	}
+}
+
+// isUpgrade reports whether r asks for a WebSocket upgrade.
+func isUpgrade(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
 // deliver hands c to Accept; see Admission.Deliver.
@@ -435,16 +798,19 @@ func Dial(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 		if resp != nil {
 			de.StatusCode = resp.StatusCode
 			de.FromBroker = resp.Header.Get(MarkerHeader) == "1"
+			if de.StatusCode == http.StatusServiceUnavailable {
+				de.RetryAfter = ParseRetryAfter(resp.Header)
+			}
 		}
 		return nil, de
 	}
+	// The pipe outlives the dial context, so give NetConn its own lifetime.
+	// NetConn sets the read limit to unlimited, so set ours after it.
+	nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
 	if cfg.ReadLimit != 0 {
 		c.SetReadLimit(cfg.ReadLimit)
-	} else {
-		c.SetReadLimit(-1)
 	}
-	// The pipe outlives the dial context, so give NetConn its own lifetime.
-	return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
+	return nc, nil
 }
 
 // BearerToken extracts the token from an "Authorization: Bearer <token>" header.
@@ -465,7 +831,18 @@ type DialError struct {
 	Route      string
 	StatusCode int
 	FromBroker bool
+	// RetryAfter is the Retry-After of a 503, whoever sent it.
+	RetryAfter time.Duration
 	Err        error
+}
+
+// BrokerRetryAfter is how long the broker asked this node to wait before
+// dialing again: the Retry-After of a 503 the broker itself sent, or 0.
+func (e *DialError) BrokerRetryAfter() time.Duration {
+	if e.FromBroker && e.StatusCode == http.StatusServiceUnavailable {
+		return e.RetryAfter
+	}
+	return 0
 }
 
 func (e *DialError) Error() string {
@@ -503,9 +880,36 @@ func FailedInPath(err error) bool {
 // returns the pipe's admission slot.
 type connWrap struct {
 	net.Conn
+	ws      *websocket.Conn
 	done    chan struct{}
 	release func()
 	once    sync.Once
+
+	ticket *PipeTicket // the pipe's admission; never nil
+
+	authorized       atomic.Bool
+	onAuthorize      func() // lifts the read limit
+	unauthMu         sync.Mutex
+	unauthFreed      bool
+	freeUnauthorized func() // nil when the listener counts none
+
+	// remote is the upgrade request's RemoteAddr; rejected is the
+	// listener's Rejected, told once of a message over the read limit
+	// while the pipe's peer is not yet authorized.
+	remote      string
+	rejected    func(remote string, why Rejection)
+	tooBigNoted atomic.Bool
+}
+
+// Read reports a message over the read limit from a peer not yet
+// authorized, which ends the pipe.
+func (c *connWrap) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil && errors.Is(err, websocket.ErrMessageTooBig) && !c.authorized.Load() &&
+		c.rejected != nil && c.tooBigNoted.CompareAndSwap(false, true) {
+		c.rejected(c.remote, RejectTooLarge)
+	}
+	return n, err
 }
 
 func (c *connWrap) Close() error {
@@ -514,8 +918,47 @@ func (c *connWrap) Close() error {
 		if c.release != nil {
 			c.release()
 		}
+		c.freeUnauthorizedOnce()
+		if c.ticket != nil {
+			c.ticket.Done()
+		}
 	})
 	return c.Conn.Close()
+}
+
+// Ticket is the pipe's admission; see Ticketed.
+func (c *connWrap) Ticket() Ticket {
+	if c.ticket == nil {
+		return nil
+	}
+	return c.ticket.Ticket()
+}
+
+// Authorized reports whether the pipe's peer presented a verified token.
+func (c *connWrap) Authorized() bool { return c.authorized.Load() }
+
+// Authorize lifts the pipe's read limit to an authorized peer's and frees its
+// place among the pipes not yet authorized. See carrier.Authorizer.
+func (c *connWrap) Authorize() {
+	if !c.authorized.CompareAndSwap(false, true) {
+		return
+	}
+	if c.onAuthorize != nil {
+		c.onAuthorize()
+	}
+	c.freeUnauthorizedOnce()
+	if c.ticket != nil {
+		c.ticket.Authorized()
+	}
+}
+
+func (c *connWrap) freeUnauthorizedOnce() {
+	c.unauthMu.Lock()
+	defer c.unauthMu.Unlock()
+	if c.freeUnauthorized != nil && !c.unauthFreed {
+		c.unauthFreed = true
+		c.freeUnauthorized()
+	}
 }
 
 // acquire takes an admission slot for a pipe from source, reporting whether one
@@ -532,6 +975,68 @@ func (l *Listener) acquire(source string) bool {
 	l.sessions++
 	l.perSource[source]++
 	return true
+}
+
+// MaxSourceSchedules bounds the sources a listener keeps a Retry-After
+// schedule for, for refusals at MaxPerSource.
+const MaxSourceSchedules = 4096
+
+// sessionRefused is Admission.SessionRefused.
+func (l *Listener) sessionRefused(source string) time.Duration {
+	l.mu.Lock()
+	perSource := l.sessions < l.maxSessions && l.maxPerSource > 0 && l.perSource[source] >= l.maxPerSource
+	l.mu.Unlock()
+	if perSource {
+		return l.sourceScheds.Refuse(source, l.maxPerSource)
+	}
+	return l.sessionSched.Refuse()
+}
+
+// sessionHeld is Admission.SessionHeld.
+func (l *Listener) sessionHeld(source string, d time.Duration) {
+	l.sessionSched.Held(d)
+	l.sourceScheds.Held(source, d)
+}
+
+// available reports whether acquire would succeed for source now.
+func (l *Listener) available(source string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sessions < l.maxSessions && (l.maxPerSource <= 0 || l.perSource[source] < l.maxPerSource)
+}
+
+// holdUnauthorized takes a place among the pipes not yet authorized, when the
+// listener serves without a token.
+func (l *Listener) holdUnauthorized() bool {
+	if l.verify != nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthorized >= l.maxUnauthorized {
+		return false
+	}
+	l.unauthorized++
+	return true
+}
+
+func (l *Listener) freeUnauthorized() {
+	if l.verify != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unauthorized > 0 {
+		l.unauthorized--
+	}
+}
+
+// Unauthorized reports the number of pipes whose peers are not yet
+// authorized, when the listener serves without a token.
+func (l *Listener) Unauthorized() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unauthorized
 }
 
 // release returns a slot taken by acquire. It is idempotent per connWrap, which

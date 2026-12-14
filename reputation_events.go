@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"bytes"
 	"context"
+	"net"
 	"strings"
 
 	"github.com/htcondor/cedar/audit"
@@ -22,7 +23,17 @@ const (
 	reasonUnknownReverse = "unknown_reverse_connect" // CCB_REVERSE_CONNECT naming no outstanding request
 
 	reasonWentAway = "went_away" // the connection failed after the command was read
+
+	// reasonMessageTooLarge is a message over the limit for a peer not yet
+	// authorized: a CEDAR message over cedar's pending-phase limit, a
+	// WebSocket carrier message over the read limit, an HTTPS carrier
+	// request body over the body limit.
+	reasonMessageTooLarge = "message_too_large"
 )
+
+// tooLargePenalty scores a message over the limit for a peer not yet
+// authorized. Neither CEDAR clients nor inside brokers send one.
+var tooLargePenalty = penalty{track: trackProbe, reason: reasonMessageTooLarge, weight: 5}
 
 // unknownReversePenalty scores a CCB_REVERSE_CONNECT naming no request the
 // broker is waiting on. cedar does not see it; the handler scores it.
@@ -41,6 +52,16 @@ func penaltyFor(e audit.Event) (penalty, bool) {
 	}
 	wentAway := func() penalty {
 		return penalty{track: trackAuth, reason: reasonWentAway, weight: 1, detail: e.AuthMethod, saturable: true}
+	}
+	if e.Type == audit.HandshakeFailed || e.Type == audit.SessionResumeFailed {
+		switch e.Reason {
+		case audit.ReasonMessageTooLarge:
+			return tooLargePenalty, true
+		case audit.ReasonBufferRefused:
+			// The budget refused for capacity, or for the source's own cap,
+			// which the budget scores itself (byteCapPenalty).
+			return penalty{}, false
+		}
 	}
 	switch e.Type {
 	case audit.HandshakeFailed:
@@ -149,6 +170,19 @@ func vouches(e audit.Event) bool {
 	return false
 }
 
+// teaches reports whether e, a command that vouches, also makes its source's
+// block known (trust.go): it was authorized at DAEMON or an ADVERTISE_*
+// level, as a registration, a proxy connect or a daemon's update is. A
+// command at WRITE alone vouches but does not teach.
+func teaches(e audit.Event) bool {
+	for _, l := range e.Levels {
+		if u := strings.ToUpper(l); u == "DAEMON" || strings.HasPrefix(u, "ADVERTISE_") {
+			return true
+		}
+	}
+	return false
+}
+
 // realIdentity reports whether user, authenticated by method, names someone:
 // not anonymous, not unmapped, not merely claimed.
 func realIdentity(user, method string) bool {
@@ -167,24 +201,46 @@ func realIdentity(user, method string) bool {
 
 // eventEndpoint is the peer an event is about, as the limiter sees it. The
 // connection, when cedar supplies it, says what the address cannot: that it
-// arrived over a carrier, or through this broker's own upstream
-// registration.
-func (l *limiter) eventEndpoint(ctx context.Context, e audit.Event) endpoint {
-	if conn, ok := cedarserver.ConnFromContext(ctx); ok {
-		return l.endpointOf(conn)
+// arrived over a carrier -- and, while the carrier is not authorized, from
+// where -- or through this broker's own upstream registration.
+func (l *limiter) eventEndpoint(conn net.Conn, e audit.Event) endpoint {
+	if conn != nil {
+		return l.scoreEndpointOf(conn)
 	}
 	return l.endpointForString(e.Peer)
 }
 
 // observe scores e, or records it as vouching for its source.
 func (r *reputation) observe(ctx context.Context, l *limiter, e audit.Event) {
+	conn, _ := cedarserver.ConnFromContext(ctx)
+	r.observeConn(l, conn, e)
+}
+
+// observeConn is observe for an event about conn, nil when cedar did not
+// say. A handshake cut off part-way on a connection, or a stream of a pipe,
+// just refused bytes at a class's or the broker's cap while its source held
+// no more than its fair share is the broker's doing: it is not scored,
+// whatever its source holds.
+func (r *reputation) observeConn(l *limiter, conn net.Conn, e audit.Event) {
 	if vouches(e) {
-		r.vouch(l.eventEndpoint(ctx, e))
+		ep := l.eventEndpoint(conn, e)
+		r.vouch(ep)
+		if teaches(e) {
+			l.noteTrusted(ep, trustCauseCommand)
+		}
 		return
 	}
-	if p, ok := penaltyFor(e); ok {
-		r.score(l.eventEndpoint(ctx, e), p)
+	p, ok := penaltyFor(e)
+	excused := ok && p.saturable && conn != nil && l.closedForCapacity(conn)
+	if conn != nil && (e.Type == audit.HandshakeFailed || e.Type == audit.SessionResumeFailed) {
+		// The connection's pending phase is over: nothing more about it
+		// needs excusing.
+		l.forgetCapacityClosed(conn)
 	}
+	if !ok || excused {
+		return
+	}
+	r.score(l.eventEndpoint(conn, e), p)
 }
 
 // pendingSaturated reports the broker as saturated while more than half of

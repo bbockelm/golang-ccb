@@ -11,11 +11,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/htcondor/golang-htcondor/audit"
 	"golang.org/x/time/rate"
 
 	"github.com/bbockelm/golang-ccb/transport/carrier"
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // defaultClassName labels sources in no configured class.
@@ -30,11 +33,23 @@ const (
 	kindRequest      limitKind = "request"
 	kindProxyConnect limitKind = "proxy_connect"
 	kindBandwidth    limitKind = "bandwidth"
+	// kindPipeChurn is spent by a carrier pipe that closes before its peer
+	// is authorized (ClassLimits.PipeChurn).
+	kindPipeChurn limitKind = "carrier pipes closed before authorization"
+	// kindPipeChurnVouched is kindPipeChurn for a source a real identity
+	// vouches for: vouchedChurnFactor times the rate and the burst.
+	kindPipeChurnVouched limitKind = "carrier pipes closed before authorization, vouched source"
 
 	kindPending       limitKind = "pending connections"
+	kindPendingPipes  limitKind = "pending carrier pipes"
 	kindRegistrations limitKind = "registrations"
 	kindSplices       limitKind = "relayed connections"
 )
+
+// perSourceOnly reports whether a count of kind has no broker-wide count,
+// and no class-wide one but kindPending's for TCP connections
+// (MaxPendingClass).
+func (k limitKind) perSourceOnly() bool { return k == kindPending || k == kindPendingPipes }
 
 // limitScope says whose bucket or counter a limit draws on.
 type limitScope int
@@ -43,6 +58,12 @@ const (
 	scopeSource limitScope = iota
 	scopeClass
 	scopeTotal
+	// scopeTier and scopeTierTotal count what the unknown tier holds in a
+	// class and broker-wide; scopeASN what an ASN key holds in a class
+	// (tiers.go).
+	scopeTier
+	scopeTierTotal
+	scopeASN
 )
 
 func (s limitScope) String() string {
@@ -51,6 +72,10 @@ func (s limitScope) String() string {
 		return "per-source"
 	case scopeClass:
 		return "per-class"
+	case scopeTier, scopeTierTotal:
+		return "unknown-share"
+	case scopeASN:
+		return "per-asn"
 	default:
 		return "broker-wide"
 	}
@@ -69,7 +94,52 @@ type LimitError struct {
 	// Track is the lockout track ("probe" or "auth") for a connection
 	// refused because its source is locked out (Scope "locked-out").
 	Track string
+
+	// Until is when the lockout ends, for Scope "locked-out".
+	Until time.Time
+	// Wait is how long until the rate limit would admit the operation, when
+	// it is known.
+	Wait time.Duration
+	// AtCap marks a refusal by a cap on what is held at once.
+	AtCap bool
+
+	// tier is the tier the refused source was in, and asn and asns the ASN
+	// key and origins whose budget refused it, for a refusal by the tiers or
+	// an ASN budget (tiers.go).
+	tier string
+	asn  string
+	asns []uint32
+
+	// spreadOn and refusedAt are the bucket shared by many sources that
+	// refused a rate, and when: spreadWait gives the refusal a place on its
+	// tail. Refusals that tell no one a Retry-After never take one.
+	spreadOn  *bucket
+	refusedAt time.Time
 }
+
+// spreadWait sets Wait to a place on the shared bucket's tail, for a
+// refusal about to tell its peer a Retry-After. It does nothing for a
+// refusal on a source's own bucket, whose Wait is already its own.
+func (e *LimitError) spreadWait() {
+	if e.spreadOn != nil {
+		e.Wait = e.spreadOn.waitFor(e.refusedAt, e.Wait)
+		e.spreadOn = nil
+	}
+}
+
+// RetryAfter is how long the refused peer should wait: until its lockout
+// ends, or until the rate limit admits it. It is 0 for a cap, which is
+// Busy instead.
+func (e *LimitError) RetryAfter() time.Duration {
+	if e.Scope == scopeLockedOut {
+		return max(time.Until(e.Until), 0)
+	}
+	return e.Wait
+}
+
+// Busy reports a refusal by a cap: the wait depends on how many others are
+// refused, not on this peer.
+func (e *LimitError) Busy() bool { return e.AtCap }
 
 func (e *LimitError) Error() string {
 	if e.Scope == scopeLockedOut {
@@ -219,6 +289,39 @@ type bucket struct {
 	lim  *rate.Limiter
 	rate Rate
 	key  bucketKey
+
+	// tail spreads the waits given to refusals on a bucket many sources
+	// share: each is told the time at the tail, which then moves on by one
+	// operation's worth of the rate, so they do not all return at once.
+	tailMu sync.Mutex
+	tail   time.Time
+}
+
+// maxSpreadWait caps how far past the bucket's own delay the spread puts a
+// refusal on a shared bucket, as wscarrier.MaxScheduledRetryAfter caps a
+// schedule's.
+const maxSpreadWait = wscarrier.MaxScheduledRetryAfter
+
+// waitFor is how long a refusal at now should wait, delay being when the
+// bucket would admit it: delay itself for a source's own bucket, and the
+// spread time at the tail for a shared one. A source's pipe churn counts as
+// shared: one address may front a whole site's inside brokers.
+func (b *bucket) waitFor(now time.Time, delay time.Duration) time.Duration {
+	if (b.key.scope == scopeSource && b.key.kind != kindPipeChurn && b.key.kind != kindPipeChurnVouched) || !b.rate.Limited() {
+		return delay
+	}
+	b.tailMu.Lock()
+	defer b.tailMu.Unlock()
+	earliest := now.Add(delay)
+	if b.tail.Before(earliest) {
+		b.tail = earliest
+	}
+	if limit := now.Add(max(maxSpreadWait, delay)); b.tail.After(limit) {
+		b.tail = limit
+	}
+	d := b.tail.Sub(now)
+	b.tail = b.tail.Add(time.Duration(float64(time.Second) / b.rate.PerSecond))
+	return d
 }
 
 type countKey struct {
@@ -242,6 +345,23 @@ type limiter struct {
 	buckets map[bucketKey]*bucket
 	tracked map[limitKind]int // source-scope buckets per kind
 	counts  map[countKey]int
+	bytes   map[countKey]int64 // kindPendingBytes: see pending_bytes.go
+	// holders counts, per class, the sources holding pending bytes, and
+	// holdersTotal all of them, for their fair share (pending_bytes.go).
+	holders      map[string]int
+	holdersTotal int
+	// holderUnknown marks the sources holding bytes that were unknown when
+	// they began to, and holdersUnknown and holdersUnknownTotal count them,
+	// for fair share within a tier.
+	holderUnknown       map[countKey]bool
+	holdersUnknown      map[string]int
+	holdersUnknownTotal int
+	// overReleases counts releases of more pending bytes than an account
+	// held: each is a bug, logged by the sweep.
+	overReleases atomic.Int64
+	// capacityClosed holds the TCP connections refused bytes for capacity,
+	// with when (pending_bytes.go).
+	capacityClosed sync.Map // net.Conn -> time.Time
 
 	// trusted holds connections the broker opened itself and then serves as
 	// commands (reverse connects through its own upstream registration). They
@@ -252,6 +372,15 @@ type limiter struct {
 
 	// rep scores sources by outcome and locks out the ones that keep failing.
 	rep *reputation
+
+	// blocks is the blocks known to authorize (trust.go), and asn the per-ASN
+	// budgets lockouts have shrunk (tiers.go).
+	blocks *trustStore
+	asn    asnShrinks
+
+	// runDone is closed when run returns, after the last save of the known
+	// blocks.
+	runDone chan struct{}
 }
 
 func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
@@ -265,9 +394,20 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		buckets: map[bucketKey]*bucket{},
 		tracked: map[limitKind]int{},
 		counts:  map[countKey]int{},
+		bytes:   map[countKey]int64{},
+		holders: map[string]int{},
+
+		holderUnknown:  map[countKey]bool{},
+		runDone:        make(chan struct{}),
+		holdersUnknown: map[string]int{},
+		blocks:         newTrustStore(log),
 	}
 	lm.refusals.log = log
 	lm.rep = newReputation(p, log, &lm.refusals)
+	lm.rep.lockedOut = lm.lockedOut
+	lm.blocks.describe = lm.describeAddr
+	lm.blocks.orgs = lm.rep.orgs.Load
+	lm.blocks.setTable(p.asn)
 	return lm, nil
 }
 
@@ -276,6 +416,18 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 func (l *limiter) setStats(st *brokerStats) {
 	l.refusals.stats = st
 	l.rep.stats = st
+}
+
+// setJournal sets where lockout, trust and admission records go. A nil one
+// records nothing.
+func (l *limiter) setJournal(j audit.AppRecorder) {
+	l.rep.setJournal(j)
+	l.blocks.mu.Lock()
+	l.blocks.journal = j
+	l.blocks.mu.Unlock()
+	l.refusals.mu.Lock()
+	l.refusals.journal = j
+	l.refusals.mu.Unlock()
 }
 
 // setPolicy installs a new policy. Buckets restart full; counts of what is
@@ -290,6 +442,7 @@ func (l *limiter) setPolicy(p *policy) {
 	l.tracked = map[limitKind]int{}
 	l.mu.Unlock()
 	l.rep.setPolicy(p)
+	l.blocks.setTable(p.asn)
 }
 
 // setTable installs p, a policy that differs from the one in force only in
@@ -303,6 +456,10 @@ func (l *limiter) setTable(p *policy) {
 	l.pol = p
 	l.mu.Unlock()
 	l.rep.setPolicy(p)
+	// The known blocks' ASNs are counted by the new table. Counts held
+	// against ASN keys keep the keys they were taken under, and are given
+	// back under them.
+	l.blocks.setTable(p.asn)
 }
 
 func (l *limiter) policy() *policy {
@@ -369,6 +526,14 @@ func rateFor(lim *ClassLimits, kind limitKind, scope limitScope) Rate {
 		return pick(src, lim.ProxyConnect, lim.ProxyConnectClass)
 	case kindBandwidth:
 		return pick(src, lim.Bandwidth, lim.BandwidthClass)
+	case kindPipeChurn:
+		return pick(src, lim.PipeChurn, Rate{})
+	case kindPipeChurnVouched:
+		r := lim.PipeChurn
+		if !src || !r.Limited() {
+			return Rate{}
+		}
+		return Rate{PerSecond: vouchedChurnFactor * r.PerSecond, Burst: vouchedChurnFactor * r.opBurst()}
 	}
 	return Rate{}
 }
@@ -484,8 +649,15 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	for _, b := range bs {
 		r := b.lim.ReserveN(now, 1)
 		if !r.OK() {
+			// More than the bucket's burst: it never admits this at once.
+			// Come back when one operation's worth has refilled.
 			cancelAll()
-			return l.refuse(kind, b, eps)
+			e := l.refuse(kind, b, eps)
+			if b.rate.Limited() {
+				e.Wait = time.Duration(float64(time.Second) / b.rate.PerSecond)
+				e.spreadOn, e.refusedAt = b, now
+			}
+			return e
 		}
 		rs = append(rs, r)
 		if d := r.DelayFrom(now); d > delay || worst == nil {
@@ -494,7 +666,10 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	}
 	if delay > maxWait {
 		cancelAll()
-		return l.refuse(kind, worst, eps)
+		e := l.refuse(kind, worst, eps)
+		e.Wait = delay
+		e.spreadOn, e.refusedAt = worst, now
+		return e
 	}
 	if delay <= 0 {
 		return nil
@@ -541,6 +716,11 @@ func capFor(lim *ClassLimits, kind limitKind, scope limitScope) int {
 		if scope == scopeSource {
 			return lim.MaxPending
 		}
+		return lim.MaxPendingClass
+	case kindPendingPipes:
+		if scope == scopeSource {
+			return lim.MaxPendingPipes
+		}
 	case kindRegistrations:
 		if scope == scopeSource {
 			return lim.MaxRegistrations
@@ -569,7 +749,11 @@ func totalCap(t *TotalLimits, kind limitKind) int {
 // refuses with a *LimitError. Everything held is counted whether or not a
 // cap is set, so a cap added by a reconfig sees what already exists. The
 // returned release is safe to call more than once.
+//
+// A pending connection or pipe also counts toward its class's unknown tier,
+// if its block is not known, and toward its ASN key's budget (tiers.go).
 func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
+	now := l.now()
 	l.mu.Lock()
 	p := l.pol
 	type held struct {
@@ -585,6 +769,9 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 		seen[k] = true
 		keys = append(keys, held{k, c})
 	}
+	// The checks for the unknown tier's slice of a class's pending cap, and
+	// for an unknown source's ASN budget.
+	var prio []pendingPriority
 	anyCounted := false
 	for _, ep := range eps {
 		if ep.exempt {
@@ -596,11 +783,27 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)},
 				capFor(&c.lim, kind, scopeSource))
 		}
-		if kind != kindPending {
-			add(countKey{kind: kind, scope: scopeClass, class: c.name}, capFor(&c.lim, kind, scopeClass))
+		switch {
+		case kind == kindPending && ep.noSource:
+			// A stream over a carrier pipe: its pipe holds the source's
+			// pending place while it is not authorized, and once it is the
+			// stream is authorized traffic, bounded by cedar's own limit.
+		case kind == kindPending, !kind.perSourceOnly():
+			// TCP pending connections count against MaxPendingClass too;
+			// pending pipes are bounded broker-wide by the carrier's own
+			// limit on pipes not yet authorized.
+			classKey := countKey{kind: kind, scope: scopeClass, class: c.name}
+			add(classKey, capFor(&c.lim, kind, scopeClass))
+			if kind == kindPending && ep.addr.IsValid() {
+				pr := l.pendingPriorityFor(p, c, ep, classKey, now)
+				for _, k := range pr.counted() {
+					add(k, 0)
+				}
+				prio = append(prio, pr)
+			}
 		}
 	}
-	if anyCounted && kind != kindPending {
+	if anyCounted && !kind.perSourceOnly() {
 		add(countKey{kind: kind, scope: scopeTotal}, totalCap(&p.limits.Total, kind))
 	}
 	for _, h := range keys {
@@ -612,6 +815,7 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 				Class:  h.key.class,
 				Source: h.key.source,
 				Limit:  fmt.Sprintf("%d at once", h.cap),
+				AtCap:  true,
 			}
 			if e.Source == "" {
 				e.Source = firstSource(eps)
@@ -619,6 +823,11 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			l.refusals.note(e)
 			return func() {}, e
 		}
+	}
+	if e := l.pendingPriorityRefusalLocked(p, prio); e != nil {
+		l.mu.Unlock()
+		l.refusals.note(e)
+		return func() {}, e
 	}
 	for _, h := range keys {
 		l.counts[h.key]++
@@ -642,28 +851,155 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 
 // admitConn is the cedar server's AdmitConnection: it refuses a locked-out
 // source, and bounds how often a source may connect and how many of its
-// connections may be mid-handshake.
+// connections may be mid-handshake. A stream over a carrier pipe whose peer
+// is not yet authorized is also refused while the address the pipe was
+// opened from is locked out, and the pipe is closed.
 func (l *limiter) admitConn(conn net.Conn) (func(), error) {
 	ep := l.endpointOf(conn)
 	if ep.exempt {
 		return nil, nil
 	}
+	if t := pipeTicketOf(conn); t != nil && !t.isAuthorized() && !t.ep.exempt {
+		if err := l.rep.admit(t.ep); err != nil {
+			if pipe, ok := carrier.PipeOf(conn); ok {
+				// Closing a WebSocket waits on its close handshake; this is
+				// the accept path, which must not.
+				go func() { _ = pipe.Close() }()
+			}
+			return nil, err
+		}
+	}
+	return l.admitEndpoint(ep)
+}
+
+// admitEndpoint admits one connection, or carrier pipe, from ep: it refuses a
+// locked-out source, then admits it to capacity (admitCapacity). The returned
+// release gives back the pending place.
+func (l *limiter) admitEndpoint(ep endpoint) (func(), error) {
+	if ep.exempt {
+		return func() {}, nil
+	}
 	if err := l.rep.admit(ep); err != nil {
 		return nil, err
 	}
-	release, err := l.acquire(kindPending, ep)
+	return l.admitCapacity(ep, true)
+}
+
+// admitCapacity is admitEndpoint after the lockout check: it refuses while
+// the source, its class or the broker holds too many bytes for what is
+// pending, then takes the source's pending place, then a connect token.
+// perSource false is a carrier pipe: it takes a place among the source's
+// pending pipes (MaxPendingPipes) rather than its pending connections (and
+// the class's), and its connect token comes from the class's and the
+// broker's buckets only. A pipe is one inside broker, and a site of
+// thousands behind one address reconnects all of them at once after a
+// broker restart; what bounds one source's pipes instead is its pending
+// pipes, its pipe churn (ClassLimits.PipeChurn) and its pending bytes.
+func (l *limiter) admitCapacity(ep endpoint, perSource bool) (func(), error) {
+	if ep.exempt {
+		return func() {}, nil
+	}
+	if le := l.pendingBytesRefusal(ep); le != nil {
+		l.refusals.note(le)
+		return nil, le
+	}
+	pending := kindPending
+	if !perSource {
+		pending = kindPendingPipes
+	}
+	release, err := l.acquire(pending, ep)
 	if err != nil {
 		var le *LimitError
-		if errors.As(err, &le) && le.Scope == scopeSource.String() {
-			l.rep.pendingCapHit(ep)
+		if errors.As(err, &le) {
+			switch le.Scope {
+			case scopeSource.String():
+				l.rep.pendingCapHit(ep)
+			case scopeClass.String():
+				l.rep.classPendingCapHit(le.Class)
+			}
 		}
 		return nil, err
 	}
-	if err := l.take(context.Background(), kindConnect, 0, ep); err != nil {
+	connect := ep
+	if !perSource {
+		connect.noSource = true // the class's and the broker's buckets only
+	}
+	if err := l.take(context.Background(), kindConnect, 0, connect); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
+}
+
+// vouchedChurnFactor is how many times the pipe churn's rate and burst a
+// source a real identity vouches for gets.
+const vouchedChurnFactor = 4
+
+// churnKind is the pipe-churn bucket ep's source draws on now: the larger
+// one while a real identity vouches for it (reputation.realVouched).
+func (l *limiter) churnKind(ep endpoint) limitKind {
+	if l.rep.realVouched(ep) {
+		return kindPipeChurnVouched
+	}
+	return kindPipeChurn
+}
+
+// pipeChurnRoom refuses a new carrier pipe from ep's source while the
+// source's pipe-churn bucket holds less than one token. It spends nothing: a
+// pipe spends its token only if it closes before it is authorized
+// (spendPipeChurn).
+func (l *limiter) pipeChurnRoom(ep endpoint) error {
+	if ep.exempt || !ep.addr.IsValid() {
+		return nil
+	}
+	kind := l.churnKind(ep)
+	eps := []endpoint{ep}
+	l.mu.Lock()
+	bs := l.bucketsFor(kind, eps)
+	l.mu.Unlock()
+	now := time.Now()
+	for _, b := range bs {
+		if tokens := b.lim.TokensAt(now); tokens < 1 {
+			e := l.refuse(kind, b, eps)
+			e.Wait = time.Duration((1 - tokens) / b.rate.PerSecond * float64(time.Second))
+			e.spreadOn, e.refusedAt = b, now
+			return e
+		}
+	}
+	return nil
+}
+
+// spendPipeChurn spends a token of ep's source's pipe churn for a pipe that
+// closed soon after it was established, before it was authorized. A pipe
+// the broker closed by its own deadline (brokerClosed) spends nothing while
+// the broker may be the slow one (reputation.brokerCrowded); a pipe its
+// peer closed always spends. The bucket may go below empty, so that pipes
+// established together and closed together all pay, but no further than
+// one burst below: a source then waits at most (burst+1)/rate for the
+// bucket to admit again.
+func (l *limiter) spendPipeChurn(ep endpoint, brokerClosed bool) {
+	if ep.exempt || !ep.addr.IsValid() || (brokerClosed && l.rep.brokerCrowded(ep)) {
+		return
+	}
+	l.mu.Lock()
+	bs := l.bucketsFor(l.churnKind(ep), []endpoint{ep})
+	l.mu.Unlock()
+	now := time.Now()
+	for _, b := range bs {
+		if b.lim.TokensAt(now)-1 >= -float64(b.lim.Burst()) {
+			b.lim.ReserveN(now, 1)
+		}
+	}
+}
+
+// scoreEndpointOf is who a CEDAR outcome on conn is scored against: conn's
+// own peer, except for a stream over a carrier pipe whose peer is not yet
+// authorized, which is scored against the address the pipe was opened from.
+func (l *limiter) scoreEndpointOf(conn net.Conn) endpoint {
+	if t := pipeTicketOf(conn); t != nil && !t.isAuthorized() {
+		return t.ep
+	}
+	return l.endpointOf(conn)
 }
 
 // bandwidthFor returns the bandwidth buckets a splice between eps draws on,
@@ -771,16 +1107,23 @@ func (l *limiter) sweep(now time.Time) {
 
 // run sweeps buckets and summarises refusals until ctx ends.
 func (l *limiter) run(ctx context.Context, every time.Duration) {
+	defer close(l.runDone)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			// Keep what was learned since the last save.
+			l.blocks.saveIfDue(l.blocks.now(), true)
 			return
 		case now := <-t.C:
 			l.sweep(now)
 			l.rep.sweep(now)
+			l.blocks.sweep().run()
+			l.noteOverReleases()
+			l.sweepCapacityClosed(now)
 			l.refusals.flush()
+			l.refusals.flushPriority(now)
 		}
 	}
 }
@@ -793,6 +1136,10 @@ type refusalLog struct {
 	stats *brokerStats // counts the refusals that are not lockouts
 	mu    sync.Mutex
 	agg   map[string]*refusalAgg
+	// prio summarises the refusals by the tiers and the ASN budgets for the
+	// journal (tiers.go).
+	prio    map[string]*priorityAgg
+	journal audit.AppRecorder
 }
 
 type refusalAgg struct {
@@ -808,6 +1155,7 @@ func (r *refusalLog) note(e *LimitError) {
 	if e.Scope != scopeLockedOut {
 		r.stats.inc(statLimitRefusals)
 	}
+	r.notePriority(e)
 	if r.log == nil {
 		return
 	}

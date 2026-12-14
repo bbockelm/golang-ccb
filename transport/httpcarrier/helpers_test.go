@@ -37,8 +37,20 @@ type serverOpts struct {
 	verify wscarrier.TokenVerifier
 	window int
 	wrap   func(http.Handler) http.Handler
+	// refuse, if set, makes Acquire refuse while it reports true.
+	refuse func() bool
+	// admit, screen and rejected are the listener's hooks.
+	admit    func(string) (wscarrier.Ticket, error)
+	screen   func(string) error
+	rejected func(string, wscarrier.Rejection)
+	// tight is ServerConfig.Tight.
+	tight func(remote string) bool
+	// unauthSched is the listener's schedule for pipes not yet authorized.
+	unauthSched *wscarrier.Schedule
 	// expirySlack, if set, shortens a session's idle lifetime.
 	expirySlack time.Duration
+	// authorizedBudget is ServerConfig.AuthorizedBudget.
+	authorizedBudget int64
 }
 
 func startServer(t *testing.T, o serverOpts) *testServer {
@@ -46,9 +58,15 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 	ts := &testServer{conns: make(chan net.Conn, 16), done: make(chan struct{})}
 	ts.srv = Handler(ServerConfig{
 		Admission: wscarrier.Admission{
-			Path:    wscarrier.DefaultPath,
-			Verify:  o.verify,
-			Acquire: func(string) bool { ts.held.Add(1); return true },
+			Path:   wscarrier.DefaultPath,
+			Verify: o.verify,
+			Acquire: func(string) bool {
+				if o.refuse != nil && o.refuse() {
+					return false
+				}
+				ts.held.Add(1)
+				return true
+			},
 			Release: func(string) { ts.held.Add(-1) },
 			Deliver: func(ctx context.Context, c net.Conn) error {
 				select {
@@ -60,10 +78,17 @@ func startServer(t *testing.T, o serverOpts) *testServer {
 					return net.ErrClosed
 				}
 			},
-			Done: ts.done,
+			Done:     ts.done,
+			Admit:    o.admit,
+			Screen:   o.screen,
+			Rejected: o.rejected,
+
+			UnauthorizedSchedule: o.unauthSched,
 		},
-		Window:      o.window,
-		expirySlack: o.expirySlack,
+		Window:           o.window,
+		Tight:            o.tight,
+		expirySlack:      o.expirySlack,
+		AuthorizedBudget: o.authorizedBudget,
 	})
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ts.protos.Store(r.Proto, true)

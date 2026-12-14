@@ -200,6 +200,107 @@ type carrierClient struct {
 	md       *carrier.MuxDialer
 	lastPipe net.Conn
 	done     bool
+
+	// notBefore is when the broker's most recent Retry-After, with jitter,
+	// lets a new pipe be dialed.
+	paceMu    sync.Mutex
+	notBefore time.Time
+}
+
+// brokerRetryAfter is how long a broker asked to be left before the next
+// pipe, as a refused dial reports it.
+type brokerRetryAfter interface{ BrokerRetryAfter() time.Duration }
+
+// brokerNotBefore is when a broker said a new pipe may be dialed, as a pipe
+// that failed on its refusal reports it: counted from the refusal, not from
+// when the failure is noticed.
+type brokerNotBefore interface{ BrokerNotBefore() time.Time }
+
+// notePacing records that the broker asked for no new pipe before t, adding
+// wscarrier.RetryJitter.
+func (c *carrierClient) notePacing(t time.Time) {
+	d := time.Until(t)
+	if t.IsZero() || d <= 0 {
+		return
+	}
+	nb := t.Add(wscarrier.RetryJitter(d))
+	c.paceMu.Lock()
+	defer c.paceMu.Unlock()
+	if nb.After(c.notBefore) {
+		c.notBefore = nb
+	}
+}
+
+// maxBrokerRetryAfter is the longest broker Retry-After anywhere in err's
+// tree: a WebSocket dial that fell back to the HTTPS carrier fails with both
+// errors, and the one that carries the broker's ask may be either.
+func maxBrokerRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	var d time.Duration
+	if ra, ok := err.(brokerRetryAfter); ok {
+		d = ra.BrokerRetryAfter()
+	}
+	switch u := err.(type) { //nolint:errorlint // walks the tree itself, a level at a time
+	case interface{ Unwrap() error }:
+		d = max(d, maxBrokerRetryAfter(u.Unwrap()))
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			d = max(d, maxBrokerRetryAfter(e))
+		}
+	}
+	return d
+}
+
+// PacedError is a session not attempted because the broker asked for no new
+// pipe before NotBefore, and the caller could not wait that long.
+type PacedError struct {
+	Carrier   string
+	NotBefore time.Time
+	Err       error // the caller's context error, when it ended the wait
+}
+
+func (e *PacedError) Error() string {
+	msg := fmt.Sprintf("carrier %s: the broker asked for no new session before %s", e.Carrier,
+		e.NotBefore.UTC().Format(time.RFC3339))
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *PacedError) Unwrap() error { return e.Err }
+
+// pacingWait is how long until a new pipe may be dialed.
+func (c *carrierClient) pacingWait() (time.Duration, time.Time) {
+	c.paceMu.Lock()
+	defer c.paceMu.Unlock()
+	return time.Until(c.notBefore), c.notBefore
+}
+
+// awaitPacing waits out the broker's most recent Retry-After. A caller whose
+// deadline falls before it is told at once, rather than waiting to fail.
+func (c *carrierClient) awaitPacing(ctx context.Context) error {
+	wait, nb := c.pacingWait()
+	if wait <= 0 {
+		return nil
+	}
+	if dl, ok := ctx.Deadline(); ok && dl.Before(nb) {
+		return &PacedError{Carrier: c.describe(), NotBefore: nb}
+	}
+	c.log.Info("waiting before opening a carrier session, as the broker asked", "carrier", c.describe(),
+		"wait", wait.Round(time.Second))
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return &PacedError{Carrier: c.describe(), NotBefore: nb, Err: ctx.Err()}
+	case <-c.closed:
+		return net.ErrClosed
+	}
 }
 
 func newCarrierClient(ref carrierRef, cfg Config, log *slog.Logger, gate *carrier.HumanGate) (*carrierClient, error) {
@@ -476,18 +577,35 @@ func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error)
 		return md, err
 	}
 	c.establishingOnce.Do(func() { c.establishing = make(chan struct{}, 1) })
-	select {
-	case c.establishing <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("carrier %s: waiting for the session another caller is establishing: %w", c.describe(), ctx.Err())
+	for {
+		// Wait out the broker's Retry-After before queueing to establish,
+		// so a waiting caller holds nothing another caller needs.
+		if err := c.awaitPacing(ctx); err != nil {
+			return nil, err
+		}
+		select {
+		case c.establishing <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("carrier %s: waiting for the session another caller is establishing: %w", c.describe(), ctx.Err())
+		}
+		// Someone else may have established it while this caller waited,
+		// or been refused and told to wait.
+		if md, err := c.liveSession(); md != nil || err != nil {
+			<-c.establishing
+			return md, err
+		}
+		if wait, _ := c.pacingWait(); wait > 0 {
+			<-c.establishing
+			continue
+		}
+		break
 	}
 	defer func() { <-c.establishing }()
-	// Someone else may have established it while this caller waited.
-	if md, err := c.liveSession(); md != nil || err != nil {
-		return md, err
-	}
 	pipe, err := c.src.Pipe(ctx)
 	if err != nil {
+		if d := maxBrokerRetryAfter(err); d > 0 {
+			c.notePacing(time.Now().Add(d))
+		}
 		if errors.Is(err, carrier.ErrPipeExhausted) {
 			c.log.Error("the carrier pipe has closed and cannot be re-established; this broker can no longer reach its outside CCB",
 				"carrier", c.describe())
@@ -532,6 +650,11 @@ func (c *carrierClient) liveSession() (*carrier.MuxDialer, error) {
 	if c.md != nil {
 		_ = c.md.Close()
 		c.md = nil
+		// A pipe that failed on the broker's refusal says when it may be
+		// replaced.
+		if nb, ok := c.lastPipe.(brokerNotBefore); ok {
+			c.notePacing(nb.BrokerNotBefore())
+		}
 	}
 	return nil, nil
 }
@@ -665,10 +788,16 @@ func (s *Server) startCarrierListener(ctx context.Context) {
 	// <outside>#P#T and the broker collapses the hop locally. Without the
 	// hooks the set stays empty, every registrant looks directly attached,
 	// and the nesting the splice model depends on never happens.
-	ml := carrier.NewMuxListener(inner,
+	opts := []carrier.MuxOption{
 		carrier.WithFirstStreamTimeout(s.pipeProbation()),
+		carrier.WithFirstBytesTimeout(s.pipeFirstBytes()),
+		carrier.WithUnauthorizedStreams(s.unauthorizedStreams()),
 		carrier.WithPipeHooks(s.CarrierHooks()),
-	)
+	}
+	if s.pipes != nil {
+		opts = append(opts, carrier.WithPreAuthBudget(pipeBudget))
+	}
+	ml := carrier.NewMuxListener(inner, opts...)
 	go func() {
 		<-ctx.Done()
 		_ = ml.Close()
@@ -713,7 +842,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.cfg.CarrierUnauthenticated {
 			verify = nil // the knob wins over a verifier the daemon also built
 		}
-		return wscarrier.Listen(wscarrier.ListenConfig{
+		lc := wscarrier.ListenConfig{
 			Addr:                 u.Host,
 			Inner:                s.cfg.CarrierInner,
 			Path:                 u.Path,
@@ -722,13 +851,32 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			AllowUnauthenticated: s.cfg.CarrierUnauthenticated,
 			MaxSessions:          s.cfg.CarrierMaxSessions,
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
+			MaxUnauthorized:      s.cfg.CarrierMaxUnauthorized,
 			Mount: func(a wscarrier.Admission) http.Handler {
-				return httpcarrier.Handler(httpcarrier.ServerConfig{Admission: a, Logger: s.log})
+				h := httpcarrier.Handler(s.httpCarrierConfig(a))
+				s.httpsCarrier.Store(h)
+				return h
 			},
-		})
+		}
+		if s.pipes != nil {
+			lc.Admit, lc.Screen, lc.Rejected = s.pipes.admit, s.pipes.screen, s.pipes.rejected
+		}
+		return wscarrier.Listen(lc)
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", ref.scheme)
 	}
+}
+
+// httpCarrierConfig is the HTTPS carrier's configuration, mounted on a
+// listener with admission a.
+func (s *Server) httpCarrierConfig(a wscarrier.Admission) httpcarrier.ServerConfig {
+	if s.pipes != nil && a.Admit != nil {
+		// HTTPS sessions are admitted within their source's HTTPS allowance
+		// as well (carrier_https.go).
+		a.Admit = s.pipes.admitHTTPS
+	}
+	return httpcarrier.ServerConfig{Admission: a, Logger: s.log, MaxSessions: s.cfg.CarrierHTTPSMaxSessions,
+		Tight: s.limits.pendingBytesConstrain, AuthorizedBudget: s.cfg.CarrierHTTPSAuthorizedBytes}
 }
 
 // spawningCarrierListener presents a cmd: or stdio: pipe source as a listener,
@@ -781,4 +929,33 @@ func (s *Server) pipeProbation() time.Duration {
 		return s.cfg.CarrierPipeProbation
 	}
 	return carrier.DefaultFirstStreamTimeout
+}
+
+// pipeFirstBytes resolves how long a carrier pipe whose peer is not
+// authorized on arrival may go before the broker reads the first bytes of a
+// command over it. A negative value disables the check.
+func (s *Server) pipeFirstBytes() time.Duration {
+	if s.cfg.CarrierPipeFirstBytesOff {
+		return -1
+	}
+	if s.cfg.CarrierPipeFirstBytes > 0 {
+		return s.cfg.CarrierPipeFirstBytes
+	}
+	return carrier.DefaultFirstBytesTimeout
+}
+
+// unauthorizedStreams resolves the cap on the streams of a carrier pipe not
+// yet authorized; 0 is no cap. With the probation off, pipes that are never
+// authorized are expected (a pool whose CEDAR does not authenticate), so
+// there is no cap unless one is set.
+func (s *Server) unauthorizedStreams() int {
+	switch {
+	case s.cfg.CarrierMaxUnauthorizedStreamsOff:
+		return 0
+	case s.cfg.CarrierMaxUnauthorizedStreams > 0:
+		return s.cfg.CarrierMaxUnauthorizedStreams
+	case s.pipeProbation() < 0:
+		return 0
+	}
+	return carrier.DefaultUnauthorizedStreams
 }

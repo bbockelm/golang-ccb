@@ -41,6 +41,7 @@ var classRateKnobs = []rateKnob{
 	{"CCB_LIMIT_BANDWIDTH_SPLICE_RATE", "CCB_LIMIT_BANDWIDTH_SPLICE_BURST", true, func(c *ClassLimits) *Rate { return &c.BandwidthSplice }},
 	{"CCB_LIMIT_TARGET_REQUEST_RATE", "CCB_LIMIT_TARGET_REQUEST_BURST", false, func(c *ClassLimits) *Rate { return &c.TargetRequest }},
 	{"CCB_LIMIT_TARGET_MESSAGE_RATE", "CCB_LIMIT_TARGET_MESSAGE_BURST", false, func(c *ClassLimits) *Rate { return &c.TargetMessage }},
+	{"CCB_LIMIT_PIPE_CHURN_RATE", "CCB_LIMIT_PIPE_CHURN_BURST", false, func(c *ClassLimits) *Rate { return &c.PipeChurn }},
 }
 
 type intKnob struct {
@@ -51,6 +52,8 @@ type intKnob struct {
 
 var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_MAX_PENDING", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPending }},
+	{"CCB_LIMIT_MAX_PENDING_CLASS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPendingClass }},
+	{"CCB_LIMIT_MAX_PENDING_PIPES", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxPendingPipes }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrations }},
 	{"CCB_LIMIT_MAX_REGISTRATIONS_CLASS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxRegistrationsClass }},
 	{"CCB_LIMIT_MAX_SPLICES", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.MaxSplices }},
@@ -61,6 +64,18 @@ var classIntKnobs = []intKnob{
 	{"CCB_LIMIT_PROBE_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.ProbeLockout.PenaltyBurst }},
 	{"CCB_LIMIT_AUTH_PENALTY_BURST", 1, math.MaxInt32, func(c *ClassLimits) *int { return &c.AuthLockout.PenaltyBurst }},
 	{"CCB_LIMIT_PROBE_WEIGHT_EMPTY", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.EmptyConnectionWeight }},
+	{"CCB_LIMIT_HTTPS_SESSIONS", 0, math.MaxInt32, func(c *ClassLimits) *int { return &c.HTTPSSessions }},
+}
+
+// sizeKnob is a byte count, with an optional K, M or G suffix.
+type sizeKnob struct {
+	name  string
+	field func(*ClassLimits) *int64
+}
+
+var classSizeKnobs = []sizeKnob{
+	{"CCB_LIMIT_MAX_PENDING_BYTES", func(c *ClassLimits) *int64 { return &c.MaxPendingBytes }},
+	{"CCB_LIMIT_MAX_PENDING_BYTES_CLASS", func(c *ClassLimits) *int64 { return &c.MaxPendingBytesClass }},
 }
 
 // durationKnob is a number of seconds. positive refuses 0.
@@ -115,6 +130,7 @@ const (
 	knobMaxTracked        = "CCB_LIMIT_MAX_TRACKED_SOURCES"
 	knobMaxRegistrations  = "CCB_LIMIT_MAX_REGISTRATIONS_TOTAL"
 	knobMaxSplicesTotal   = "CCB_LIMIT_MAX_SPLICES_TOTAL"
+	knobMaxPendingBytesT  = "CCB_LIMIT_MAX_PENDING_BYTES_TOTAL"
 	knobConnectTotal      = "CCB_LIMIT_CONNECT_TOTAL_RATE"
 	knobConnectTotalB     = "CCB_LIMIT_CONNECT_TOTAL_BURST"
 	knobRegisterTotal     = "CCB_LIMIT_REGISTER_TOTAL_RATE"
@@ -129,6 +145,8 @@ const (
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
+	knobUnknownShare      = "CCB_LIMIT_UNKNOWN_SHARE"
+	knobASNShare          = "CCB_LIMIT_ASN_SHARE"
 
 	knobASNDownload            = "CCB_LIMIT_ASN_DOWNLOAD"
 	knobASNDownloadDir         = "CCB_LIMIT_ASN_DOWNLOAD_DIR"
@@ -209,37 +227,8 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		}
 		l.LimitLoopback = on
 	}
-	for _, k := range []struct {
-		name string
-		dst  *int
-	}{
-		{knobMaxTracked, &l.MaxTrackedSources},
-		{knobMaxBanned, &l.MaxBannedSources},
-		{knobMaxRegistrations, &l.Total.MaxRegistrations},
-		{knobMaxSplicesTotal, &l.Total.MaxSplices},
-	} {
-		if v, ok := lookup(k.name); ok {
-			n, err := parseCount(v, 0, math.MaxInt32)
-			if err != nil {
-				return Limits{}, fmt.Errorf("%s: %w", k.name, err)
-			}
-			*k.dst = n
-		}
-	}
-	for _, k := range []struct {
-		rate, burst string
-		bytes       bool
-		dst         *Rate
-	}{
-		{knobConnectTotal, knobConnectTotalB, false, &l.Total.Connect},
-		{knobRegisterTotal, knobRegisterTotalB, false, &l.Total.Register},
-		{knobRequestTotal, knobRequestTotalB, false, &l.Total.Request},
-		{knobProxyConnectTotal, knobProxyConnTotalB, false, &l.Total.ProxyConnect},
-		{knobBandwidthTotal, knobBandwidthTotalB, true, &l.Total.Bandwidth},
-	} {
-		if err := applyRate(lookup, k.rate, k.burst, k.bytes, k.dst); err != nil {
-			return Limits{}, err
-		}
+	if err := applyBrokerKnobs(lookup, &l); err != nil {
+		return Limits{}, err
 	}
 
 	if v, ok := lookup(knobASNFiles); ok {
@@ -271,6 +260,26 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 		return Limits{}, err
 	}
 	return l, nil
+}
+
+// applyShareKnobs reads the per-cent knobs of the admission priorities.
+func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
+	for _, k := range []struct {
+		name string
+		dst  *int
+	}{
+		{knobUnknownShare, &l.UnknownShare},
+		{knobASNShare, &l.ASNShare},
+	} {
+		if v, ok := lookup(k.name); ok {
+			n, err := parseCount(v, 0, 100)
+			if err != nil {
+				return fmt.Errorf("%s: %w", k.name, err)
+			}
+			*k.dst = n
+		}
+	}
+	return nil
 }
 
 // asnDownloadFromConfig reads the ASN download knobs. The prefix-to-AS
@@ -397,6 +406,54 @@ func parseASNs(v string) ([]uint32, error) {
 	return out, nil
 }
 
+// applyBrokerKnobs overrides l with the broker-wide counts, caps and rates
+// that are set.
+func applyBrokerKnobs(lookup func(string) (string, bool), l *Limits) error {
+	if err := applyShareKnobs(lookup, l); err != nil {
+		return err
+	}
+	for _, k := range []struct {
+		name string
+		dst  *int
+	}{
+		{knobMaxTracked, &l.MaxTrackedSources},
+		{knobMaxBanned, &l.MaxBannedSources},
+		{knobMaxRegistrations, &l.Total.MaxRegistrations},
+		{knobMaxSplicesTotal, &l.Total.MaxSplices},
+	} {
+		if v, ok := lookup(k.name); ok {
+			n, err := parseCount(v, 0, math.MaxInt32)
+			if err != nil {
+				return fmt.Errorf("%s: %w", k.name, err)
+			}
+			*k.dst = n
+		}
+	}
+	if v, ok := lookup(knobMaxPendingBytesT); ok {
+		n, err := parseByteCount(v)
+		if err != nil {
+			return fmt.Errorf("%s: %w", knobMaxPendingBytesT, err)
+		}
+		l.Total.MaxPendingBytes = n
+	}
+	for _, k := range []struct {
+		rate, burst string
+		bytes       bool
+		dst         *Rate
+	}{
+		{knobConnectTotal, knobConnectTotalB, false, &l.Total.Connect},
+		{knobRegisterTotal, knobRegisterTotalB, false, &l.Total.Register},
+		{knobRequestTotal, knobRequestTotalB, false, &l.Total.Request},
+		{knobProxyConnectTotal, knobProxyConnTotalB, false, &l.Total.ProxyConnect},
+		{knobBandwidthTotal, knobBandwidthTotalB, true, &l.Total.Bandwidth},
+	} {
+		if err := applyRate(lookup, k.rate, k.burst, k.bytes, k.dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // applyClassKnobs overrides dst with the knobs set for class ("" for the
 // default class).
 func applyClassKnobs(lookup func(string) (string, bool), dst *ClassLimits, class string) error {
@@ -414,6 +471,15 @@ func applyClassKnobs(lookup func(string) (string, bool), dst *ClassLimits, class
 	for _, k := range classIntKnobs {
 		if v, ok := lookup(name(k.name)); ok {
 			n, err := parseCount(v, k.min, k.max)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name(k.name), err)
+			}
+			*k.field(dst) = n
+		}
+	}
+	for _, k := range classSizeKnobs {
+		if v, ok := lookup(name(k.name)); ok {
+			n, err := parseByteCount(v)
 			if err != nil {
 				return fmt.Errorf("%s: %w", name(k.name), err)
 			}
@@ -478,11 +544,12 @@ func checkClassNames(names []string) error {
 		return nil
 	}
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
-		knobMaxSplicesTotal, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
+		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
 		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
 		knobASNDownload, knobASNDownloadDir, knobASNDownloadURLV4, knobASNDownloadURLV6, knobASNDownloadInterval,
-		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval}
+		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval,
+		knobUnknownShare, knobASNShare}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")
@@ -517,6 +584,9 @@ func classKnobNames() []string {
 		out = append(out, k.rate, k.burst)
 	}
 	for _, k := range classIntKnobs {
+		out = append(out, k.name)
+	}
+	for _, k := range classSizeKnobs {
 		out = append(out, k.name)
 	}
 	for _, k := range classDurationKnobs {
@@ -613,6 +683,23 @@ func parseSize(v string) (float64, error) {
 		return 0, fmt.Errorf("want a byte count such as 500K or 10M, not %q", v)
 	}
 	return n * mult, nil
+}
+
+// ParseByteCount reads a whole number of bytes, with an optional K, M or G
+// suffix (powers of 1024), as the CCB_LIMIT_*_BYTES knobs take.
+func ParseByteCount(v string) (int64, error) { return parseByteCount(v) }
+
+// parseByteCount reads a whole number of bytes, with an optional K, M or G
+// suffix as parseSize takes.
+func parseByteCount(v string) (int64, error) {
+	n, err := parseSize(v)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxInt64/2 {
+		return 0, fmt.Errorf("%q is too large", v)
+	}
+	return int64(n), nil
 }
 
 // parseSeconds reads a non-negative number of seconds; positive also refuses 0.

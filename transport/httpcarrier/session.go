@@ -2,8 +2,12 @@ package httpcarrier
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -30,78 +34,135 @@ type ServerConfig struct {
 	MaxBody int64
 	// Window is this side's receive window (default DefaultWindow).
 	Window int
+	// Tight, if set, reports whether a session without a token offered now
+	// to the peer at remote (a request's RemoteAddr) starts small: with
+	// ConstrainedWindow and ConstrainedMaxBody (or the configured window and
+	// body limit, if smaller), raised as usual once its peer is authorized.
+	Tight func(remote string) bool
 	// Logger receives session lifecycle events. Nil discards them.
 	Logger *slog.Logger
+	// MaxSessions caps the HTTPS carrier sessions held at once, within the
+	// listener's own session limit (default DefaultMaxSessions). An HTTPS
+	// session costs the broker more than a WebSocket pipe -- a request per
+	// exchange, and the used-ID set behind the stateless SYN -- and is the
+	// fallback for the few nodes that cannot upgrade.
+	MaxSessions int
+
+	// AuthorizedBudget is what the broker means the sessions whose peers are
+	// authorized to hold together in their send and receive buffers. Up to
+	// half of it, each gets the full window; from there to all of it, the
+	// window each advertises shrinks in proportion, to MinAuthorizedWindow
+	// (or the full window, if smaller) at the budget, and it grows back as
+	// they hold less. A window never takes back room it gave. 0 means
+	// DefaultAuthorizedBudget; a negative value turns it off.
+	AuthorizedBudget int64
 
 	// expirySlack overrides the package's expirySlack (tests).
 	expirySlack time.Duration
 }
 
+// DefaultMaxSessions is ServerConfig.MaxSessions's default.
+const DefaultMaxSessions = 512
+
+// DefaultAuthorizedBudget is ServerConfig.AuthorizedBudget's default: a
+// quarter of what DefaultMaxSessions sessions hold with full windows both
+// ways, so a busy broker shrinks its windows well before it holds that.
+const DefaultAuthorizedBudget = 1 << 30
+
+// MinAuthorizedWindow is the least window an authorized session is shrunk
+// to: a few round trips of a busy CEDAR session at a modest rate.
+const MinAuthorizedWindow = 256 << 10
+
+// authAccount counts the bytes authorized sessions hold. It never refuses.
+type authAccount struct{ held *atomic.Int64 }
+
+func (a authAccount) Reserve(n int) error { a.held.Add(int64(n)); return nil }
+func (a authAccount) Release(n int)       { a.held.Add(-int64(n)) }
+
+// The window and request-body limit of a session ServerConfig.Tight says
+// starts small. A cedar handshake is a few KiB to a
+// few tens of KiB in each direction, so it proceeds in a round trip or two.
+const (
+	ConstrainedWindow  = 64 << 10
+	ConstrainedMaxBody = 64 << 10
+)
+
+// constrainedBit, set in the last random byte of a session ID, marks a
+// session offered with the constrained window and body limit. The session's
+// key covers the ID, so a client cannot change it.
+const constrainedBit = 0x01
+
+// constrainedID marks or clears the constrained bit in id.
+func constrainedID(id *[sessionIDLen]byte, constrained bool) {
+	if constrained {
+		id[15] |= constrainedBit
+	} else {
+		id[15] &^= constrainedBit
+	}
+}
+
 // Server serves the HTTPS carrier: SYN requests on the carrier path, and the
 // requests of established sessions on <path>/<id>.
 type Server struct {
-	cfg     ServerConfig
+	cfg         ServerConfig
+	maxSessions int
+	// sched spreads the Retry-After of refusals at maxSessions.
+	sched   *wscarrier.Schedule
 	path    string
 	maxBody int64
 	window  uint64
-	log     *slog.Logger
+	// authMaxBody and authWindow are a session's once its peer is authorized;
+	// maxBody and window are where a session without a token starts, and
+	// smallMaxBody and smallWindow where it starts while memory is short.
+	authMaxBody  int64
+	authWindow   uint64
+	smallMaxBody int64
+	smallWindow  uint64
+	log          *slog.Logger
+
+	// authBudget is ServerConfig.AuthorizedBudget, resolved (0 is off), and
+	// authHeld what authorized sessions hold.
+	authBudget int64
+	authHeld   atomic.Int64
+
+	// secret derives each session's key from its ID. It is per process: a
+	// broker that restarts no longer recognises the IDs it handed out, and
+	// their clients redial.
+	secret [32]byte
 
 	mu       sync.Mutex
 	sessions map[string]*session
-
-	// unconfirmed counts sessions between their SYN and their first request.
-	unconfirmed atomic.Int64
-
-	// Sessions not yet in use that were opened without a token have a limit
-	// of their own; see pendingLimit.
-	pendMu     sync.Mutex
-	pending    int
-	pendingMax int
+	// used holds the IDs of sessions created, until each ID's expiry, so an ID
+	// starts a session once.
+	used *usedIDs
+	// usedWaiting counts the first requests told to come back for a place in
+	// a full used set, less those places freed since: each is told the time
+	// the next one frees.
+	usedWaiting int
+	// starts limits how often each source starts sessions, so one source
+	// cannot fill used.
+	starts *sourceStarts
 }
-
-// pendingLimit sizes the limit on sessions not yet in use that were opened
-// without a token: a quarter of the listener's session limit (at least 64). A
-// node's first request follows its SYN within a round trip, so this bounds
-// the rate at which sessions are opened rather than how many there are.
-// Sessions opened with a verified token are bounded only by the listener's
-// session limit, and every session, in use or not, counts against
-// CCB_CARRIER_MAX_PER_SOURCE when that is set.
-func pendingLimit(maxSessions int) int { return max(64, maxSessions/4) }
-
-// reserve takes a place among the sessions not yet in use opened without a
-// token, reporting whether one was free.
-func (s *Server) reserve() bool {
-	s.pendMu.Lock()
-	defer s.pendMu.Unlock()
-	if s.pending >= s.pendingMax {
-		return false
-	}
-	s.pending++
-	return true
-}
-
-func (s *Server) unreserve() {
-	s.pendMu.Lock()
-	defer s.pendMu.Unlock()
-	s.pending--
-}
-
-// Unconfirmed reports the number of sessions not yet in use: answered SYNs
-// with no request since.
-func (s *Server) Unconfirmed() int { return int(s.unconfirmed.Load()) }
 
 // Handler returns the server for cfg. It runs until cfg.Admission.Done is
 // closed, which ends every session.
 func Handler(cfg ServerConfig) *Server {
 	s := &Server{
-		cfg:        cfg,
-		path:       strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
-		maxBody:    cfg.MaxBody,
-		window:     uint64(cfg.Window),
-		log:        cfg.Logger,
-		sessions:   make(map[string]*session),
-		pendingMax: pendingLimit(cfg.Admission.MaxSessions),
+		cfg:      cfg,
+		path:     strings.TrimSuffix(cfg.Admission.Path, "/"), // "" for a listener at the root
+		maxBody:  cfg.MaxBody,
+		window:   uint64(cfg.Window),
+		log:      cfg.Logger,
+		sessions: make(map[string]*session),
 	}
+	s.maxSessions = cfg.MaxSessions
+	if s.maxSessions <= 0 {
+		s.maxSessions = DefaultMaxSessions
+	}
+	s.used = newUsedIDs(usedIDLimit(s.maxSessions), time.Now())
+	s.sched = wscarrier.NewReleaseSchedule(cfg.Admission.Now, s.maxSessions)
+	s.starts = newSourceStarts(usedIDLimit(s.maxSessions))
+	_, _ = rand.Read(s.secret[:])
 	if cfg.Admission.Path == "" {
 		s.path = wscarrier.DefaultPath
 	}
@@ -111,6 +172,13 @@ func Handler(cfg ServerConfig) *Server {
 			s.maxBody = DefaultAuthMaxBody
 		}
 	}
+	s.authMaxBody, s.authWindow = s.maxBody, s.window
+	if cfg.MaxBody <= 0 {
+		s.authMaxBody = DefaultAuthMaxBody
+	}
+	if cfg.Window <= 0 {
+		s.authWindow = DefaultWindow
+	}
 	if s.window == 0 {
 		// Unauthenticated sessions use the WebSocket carrier's read limit as
 		// their window, as a WebSocket pipe does for one message.
@@ -119,6 +187,14 @@ func Handler(cfg ServerConfig) *Server {
 			s.window = uint64(rl)
 		}
 	}
+	s.smallWindow = min(s.window, ConstrainedWindow)
+	s.smallMaxBody = min(s.maxBody, ConstrainedMaxBody)
+	switch {
+	case cfg.AuthorizedBudget == 0:
+		s.authBudget = DefaultAuthorizedBudget
+	case cfg.AuthorizedBudget > 0:
+		s.authBudget = cfg.AuthorizedBudget
+	}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
@@ -126,7 +202,38 @@ func Handler(cfg ServerConfig) *Server {
 	return s
 }
 
-// Sessions reports the number of sessions held, confirmed or not.
+// AuthorizedBytes is what the sessions whose peers are authorized hold in
+// their buffers.
+func (s *Server) AuthorizedBytes() int64 { return s.authHeld.Load() }
+
+// AuthorizedWindow is the window an authorized session advertises now.
+func (s *Server) AuthorizedWindow() uint64 { return s.authorizedWindow() }
+
+// authorizedWindow is the window for authorized sessions: the full window
+// while they hold no more than half of the budget, shrinking in proportion
+// to MinAuthorizedWindow as they hold the rest.
+func (s *Server) authorizedWindow() uint64 {
+	full := s.authWindow
+	if s.authBudget <= 0 {
+		return full
+	}
+	floor := min(uint64(MinAuthorizedWindow), full)
+	held, half := s.authHeld.Load(), s.authBudget/2
+	switch {
+	case held <= half:
+		return full
+	case held >= s.authBudget:
+		return floor
+	}
+	frac := float64(held-half) / float64(s.authBudget-half)
+	return full - uint64(frac*float64(full-floor))
+}
+
+// authorizedBudget is the budget an authorized session's buffers count
+// against.
+func (s *Server) authorizedBudget() wscarrier.Budget { return authAccount{&s.authHeld} }
+
+// Sessions reports the number of sessions held.
 func (s *Server) Sessions() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -135,24 +242,42 @@ func (s *Server) Sessions() int {
 
 // session is one client's pipe and its bookkeeping.
 type session struct {
-	id      string
-	limited bool // counted among the sessions not yet in use opened without a token
-	keyRaw  [sessionKeyLen]byte
-	key     string // hex; every request after the SYN must carry it
-	p       *pipe
-	source  string
-	srv     *Server
+	id     string
+	keyRaw [sessionKeyLen]byte
+	key    string // hex; every request after the SYN must carry it
+	p      *pipe
+	source string
+	srv    *Server
 
-	mu        sync.Mutex
-	lastSeen  time.Time
-	hold      time.Duration
-	inflight  int
-	confirmed bool
-	removed   bool
-	pollGen   uint64
-	pollCh    chan struct{} // closed when a newer poll supersedes the held one
-	finSent   bool          // a poll response has carried the broker side's FIN
-	removeErr error         // why the session was removed, if not a clean close
+	mu       sync.Mutex
+	lastSeen time.Time
+	hold     time.Duration
+	inflight int
+	removed  bool
+	pollGen  uint64
+	pollCh   chan struct{} // closed when a newer poll supersedes the held one
+	finSent  bool          // a poll response has carried the broker side's FIN
+	// holdsUnauth: the session holds a place among those not yet authorized,
+	// until its peer is authorized or it ends.
+	holdsUnauth bool
+	// ticket is the session's admission (Admission.Admit); never nil.
+	ticket *wscarrier.PipeTicket
+	// created is when the session was made, by its schedules' clock.
+	created   time.Time
+	removeErr error // why the session was removed, if not a clean close
+}
+
+// freeUnauthorized returns the session's place among those not yet
+// authorized, once.
+func (sess *session) freeUnauthorized() {
+	sess.mu.Lock()
+	held := sess.holdsUnauth
+	sess.holdsUnauth = false
+	sess.mu.Unlock()
+	if free := sess.srv.cfg.Admission.FreeUnauthorized; held && free != nil {
+		free()
+		sess.srv.cfg.Admission.UnauthorizedSchedule.Held(sess.srv.now().Sub(sess.created))
+	}
 }
 
 func (sess *session) markFinSent() {
@@ -179,6 +304,7 @@ func (sess *session) removedBecause() error {
 const writeSlack = 30 * time.Second
 
 var (
+	errSessionUnknown = errors.New("httpcarrier: unknown or expired session")
 	errSessionExpired = errors.New("httpcarrier: session expired: no request from the client within its lifetime")
 	errListenerClosed = errors.New("httpcarrier: listener closed")
 )
@@ -226,6 +352,7 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) (
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
+			s.reject(r, wscarrier.RejectTooLarge)
 			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
 		} else {
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
@@ -236,18 +363,43 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, limit int64) (
 	return body, true
 }
 
+// constrain reports whether a session offered now starts with the
+// constrained window and body limit.
+func (s *Server) constrain(remote string) bool {
+	return s.cfg.Admission.Verify == nil && s.cfg.Tight != nil && s.cfg.Tight(remote)
+}
+
+// startLimits are the window and request-body limit a session starts with.
+func (s *Server) startLimits(constrained bool) (uint64, int64) {
+	if constrained {
+		return s.smallWindow, s.smallMaxBody
+	}
+	return s.window, s.maxBody
+}
+
 func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
+	// A peer the broker would refuse a session is refused its SYN, before
+	// anything else is done for it.
+	if screen := s.cfg.Admission.Screen; screen != nil {
+		if err := screen(r.RemoteAddr); err != nil {
+			wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.UnauthorizedSchedule, err))
+			refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
+			return
+		}
+	}
 	body, ok := s.readBody(w, r, maxSynBody)
 	if !ok {
 		return
 	}
 	frames, err := decodeAll(body)
 	if err != nil || len(frames) == 0 || frames[0].Type != frame.SYN {
+		s.reject(r, wscarrier.RejectNotCarrier)
 		refuse(w, http.StatusBadRequest, "a new session starts with a SYN")
 		return
 	}
 	peer, err := decodeSyn(frames[0].Payload)
 	if err != nil {
+		s.reject(r, wscarrier.RejectNotCarrier)
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -258,68 +410,290 @@ func (s *Server) serveSYN(w http.ResponseWriter, r *http.Request) {
 	if verify := s.cfg.Admission.Verify; verify != nil {
 		token := wscarrier.BearerToken(r)
 		if token == "" {
+			s.reject(r, wscarrier.RejectNoToken)
 			refuse(w, http.StatusUnauthorized, "missing bearer token")
 			return
 		}
 		if _, err := verify(r.Context(), token); err != nil {
+			s.reject(r, wscarrier.RejectBadToken)
 			refuse(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 	}
-	// Sessions opened without a token have their own limits while they are
-	// not yet in use, on top of the shared one: such a session counts there
-	// from its SYN to its first request.
-	source := wscarrier.SourceOf(r)
-	limited := s.cfg.Admission.Verify == nil
-	if limited && !s.reserve() {
-		w.Header().Set("Retry-After", "1")
-		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet in use")
-		return
-	}
-	if !s.cfg.Admission.Acquire(source) {
-		if limited {
-			s.unreserve()
-		}
-		w.Header().Set("Retry-After", "1")
+	// The broker keeps no state for a session until its first request. The
+	// answer carries an ID that holds its own expiry, and the session's key,
+	// derived from the ID; the first request presents both, and only then is
+	// a slot taken and the session made. A broker with no slot free says so
+	// now, though, rather than at the first request.
+	if avail := s.cfg.Admission.Available; avail != nil && !avail(wscarrier.SourceOf(r)) {
+		wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
 		refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
 		return
 	}
-	s.unconfirmed.Add(1)
+	if s.Sessions() >= s.maxSessions {
+		wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
+		refuse(w, http.StatusServiceUnavailable, "too many HTTPS carrier sessions")
+		return
+	}
+	if wait, ok := s.startRoom(startSource(r), time.Now()); !ok {
+		wscarrier.SetRetryAfter(w.Header(), wait)
+		refuse(w, http.StatusServiceUnavailable, (&sourceBusyError{wait}).Error())
+		return
+	}
+	id := newSessionID(time.Now().Add(sessionIDLifetime))
+	constrained := s.constrain(r.RemoteAddr)
+	constrainedID(&id, constrained)
+	window, maxBody := s.startLimits(constrained)
+	answer := synParams{version: protocolVersion, window: window, maxBody: uint32(maxBody), session: id, key: s.sessionKey(id[:])}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
+}
 
+// now is the listener's clock.
+func (s *Server) now() time.Time {
+	if s.cfg.Admission.Now != nil {
+		return s.cfg.Admission.Now()
+	}
+	return time.Now()
+}
+
+// sessionRefused is the Retry-After for a peer at source refused a session
+// slot.
+func (s *Server) sessionRefused(source string) time.Duration {
+	if f := s.cfg.Admission.SessionRefused; f != nil {
+		return f(source)
+	}
+	return wscarrier.DefaultRetryAfter
+}
+
+// reject reports a request refused for its credential or its form.
+func (s *Server) reject(r *http.Request, why wscarrier.Rejection) {
+	if f := s.cfg.Admission.Rejected; f != nil {
+		f(r.RemoteAddr, why)
+	}
+}
+
+// usedFullWait is the Retry-After for a first request refused because the
+// used set is full: the time the next place in it frees, after those already
+// promised. The caller holds s.mu.
+func (s *Server) usedFullWait(now time.Time) time.Duration {
+	s.usedWaiting++
+	return s.used.untilFreed(now, s.usedWaiting)
+}
+
+// newSessionID returns a session ID that expires at expiry: 16 random bytes,
+// then the expiry in Unix seconds. The last random byte's low bit is
+// constrainedBit.
+func newSessionID(expiry time.Time) [sessionIDLen]byte {
 	var id [sessionIDLen]byte
-	var key [sessionKeyLen]byte
-	_, _ = rand.Read(id[:])
-	_, _ = rand.Read(key[:])
+	_, _ = rand.Read(id[:16])
+	binary.BigEndian.PutUint64(id[16:], uint64(expiry.Unix()))
+	return id
+}
+
+// idExpiry is when a session ID stops being able to start a session.
+func idExpiry(id []byte) time.Time {
+	return time.Unix(int64(binary.BigEndian.Uint64(id[16:sessionIDLen])), 0)
+}
+
+// sessionKey is the key for the session with ID id: an HMAC of the ID under
+// the broker's secret, so the ID and key together show the broker issued the
+// ID, expiry included.
+func (s *Server) sessionKey(id []byte) [sessionKeyLen]byte {
+	mac := hmac.New(sha256.New, s.secret[:])
+	mac.Write([]byte("key"))
+	mac.Write(id)
+	var k [sessionKeyLen]byte
+	copy(k[:], mac.Sum(nil))
+	return k
+}
+
+// errBusy is a first request that found no session slot free, and
+// errBusyUnauth one that found the sessions not yet authorized at their
+// limit.
+var (
+	errBusy       = errors.New("httpcarrier: no carrier session slot is free")
+	errBusyHTTPS  = errors.New("httpcarrier: too many HTTPS carrier sessions")
+	errBusyUnauth = errors.New("httpcarrier: too many carrier sessions not yet authorized")
+)
+
+// usedFullError is a first request refused because the used-ID set is full:
+// a session can start once the earliest IDs in it expire, in wait.
+type usedFullError struct{ wait time.Duration }
+
+func (e *usedFullError) Error() string {
+	return "httpcarrier: too many sessions started lately; one can start in " + e.wait.String()
+}
+func (e *usedFullError) RetryAfter() time.Duration { return e.wait }
+
+// sourceBusyError is a first request from a source that has started as many
+// sessions as it may for now (sourceStarts); it may try again in wait.
+type sourceBusyError struct{ wait time.Duration }
+
+func (e *sourceBusyError) Error() string {
+	return "too many new HTTPS carrier sessions from this address"
+}
+func (e *sourceBusyError) RetryAfter() time.Duration { return e.wait }
+
+// startRoom reports whether src may start a session at now, and if not, the
+// Retry-After it is told.
+func (s *Server) startRoom(src string, now time.Time) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.starts.room(src, now) {
+		return 0, true
+	}
+	return s.starts.refuse(src, now), false
+}
+
+// refusedError is a first request Admission.Admit refused.
+type refusedError struct{ err error }
+
+func (e *refusedError) Error() string { return "carrier session refused: " + e.err.Error() }
+func (e *refusedError) Unwrap() error { return e.err }
+
+// create makes the session for ID id at its first request, whose key has
+// been checked: if the ID has not expired and has not started a session
+// before, it takes a slot, records the session, and hands its pipe to Accept.
+// A concurrent first request for the same ID gets the same session. It
+// returns errSessionUnknown for an expired or used ID and errBusy when no
+// slot is free.
+func (s *Server) create(id string, raw []byte, key [sessionKeyLen]byte, r *http.Request) (*session, error) {
+	expiry := idExpiry(raw)
+	now := time.Now()
+	if now.After(expiry) || expiry.Sub(now) > sessionIDLifetime+time.Second {
+		// Expired, or expiring further ahead than an ID issued now would:
+		// issued before the clock stepped back, and possibly forgotten by
+		// the used set since.
+		return nil, errSessionUnknown
+	}
+	select {
+	case <-s.cfg.Admission.Done:
+		return nil, errSessionUnknown // the listener has closed: no new sessions
+	default:
+	}
+	source := wscarrier.SourceOf(r)
+	starter := startSource(r)
+	s.mu.Lock()
+	if sess := s.sessions[id]; sess != nil {
+		s.mu.Unlock()
+		return sess, nil
+	}
+	if s.used.has(id) || s.used.pruned(expiry) {
+		s.mu.Unlock()
+		return nil, errSessionUnknown
+	}
+	if s.used.full() {
+		wait := s.usedFullWait(now)
+		s.mu.Unlock()
+		return nil, &usedFullError{wait} // until some used IDs expire
+	}
+	if !s.starts.room(starter, now) {
+		wait := s.starts.refuse(starter, now)
+		s.mu.Unlock()
+		return nil, &sourceBusyError{wait}
+	}
+	s.mu.Unlock()
+	// Admission runs once per session, at its first request, and outside the
+	// lock: it may log or journal.
+	ticket, err := wscarrier.AdmitPipe(s.cfg.Admission.Admit, r.RemoteAddr)
+	if err != nil {
+		return nil, &refusedError{err}
+	}
+	s.mu.Lock()
+	if sess := s.sessions[id]; sess != nil {
+		// A concurrent first request made it meanwhile.
+		s.mu.Unlock()
+		ticket.Done()
+		return sess, nil
+	}
+	if s.used.has(id) || s.used.pruned(expiry) {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errSessionUnknown
+	}
+	if s.used.full() {
+		wait := s.usedFullWait(now)
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, &usedFullError{wait}
+	}
+	if !s.starts.room(starter, now) {
+		wait := s.starts.refuse(starter, now)
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, &sourceBusyError{wait}
+	}
+	if len(s.sessions) >= s.maxSessions {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errBusyHTTPS
+	}
+	if !s.cfg.Admission.Acquire(source) {
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errBusy
+	}
+	if hold := s.cfg.Admission.HoldUnauthorized; s.cfg.Admission.Verify == nil && hold != nil && !hold() {
+		// Too many sessions whose peers are not yet authorized: wait for some
+		// to be, or to go.
+		s.cfg.Admission.Release(source)
+		s.mu.Unlock()
+		ticket.Done()
+		return nil, errBusyUnauth
+	}
+	// Past every refusal: the session is made.
+	ticket.Established()
 	sess := &session{
+		id:       id,
+		keyRaw:   key,
+		key:      hex.EncodeToString(key[:]),
 		source:   source,
-		limited:  limited,
 		srv:      s,
 		lastSeen: time.Now(),
+		created:  s.now(),
 		pollCh:   make(chan struct{}),
-	}
-	peerWindow := peer.window
-	if peerWindow == 0 {
-		peerWindow = DefaultWindow
+		ticket:   ticket,
 	}
 	var local net.Addr = sessionAddr{s.path}
 	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
 		local = a
 	}
-	sess.p = newPipe(s.window, peerWindow, local, remoteAddr(r))
+	// The client's receive limit arrives with every request it makes, this one
+	// included; until it is applied nothing is sent.
+	window, maxBody := s.startLimits(s.cfg.Admission.Verify == nil && raw[15]&constrainedBit != 0)
+	sess.p = newPipe(window, 0, local, remoteAddr(r))
+	sess.p.bodyLimit = uint32(maxBody)
 	sess.p.onClose = sess.closedLocally
-	answer := synParams{version: protocolVersion, window: s.window, maxBody: uint32(s.maxBody), session: id, key: key}
-	sess.id = answer.sessionID()
-	sess.key = answer.sessionKey()
-	sess.keyRaw = key
-
-	s.mu.Lock()
-	s.sessions[sess.id] = sess
+	sess.p.ticket = ticket
+	if s.cfg.Admission.Verify != nil {
+		// A verified token: authorized from the start.
+		sess.p.authorized.Store(true)
+		sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+		sess.p.useBudget(s.authorizedBudget(), s.authorizedWindow)
+		ticket.Authorized()
+	} else {
+		sess.holdsUnauth = true
+		sess.p.budget = ticket
+		sess.p.onAuthorize = func() {
+			sess.p.lift(s.authWindow, uint32(s.authMaxBody))
+			sess.p.useBudget(s.authorizedBudget(), s.authorizedWindow)
+			sess.freeUnauthorized()
+			ticket.Authorized()
+		}
+	}
+	s.sessions[id] = sess
+	s.used.add(id, expiry)
+	s.starts.take(starter, now)
 	s.mu.Unlock()
-
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write((&frame.Frame{Type: frame.SYN, Payload: answer.encode()}).AppendTo(nil))
+	go func() {
+		if err := s.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
+			s.remove(sess, err)
+		}
+	}()
+	return sess, nil
 }
 
 // remoteAddr is the client's address as a net.Addr, for the pipe's RemoteAddr.
@@ -336,40 +710,106 @@ func (s *Server) lookup(id string) *session {
 	return s.sessions[id]
 }
 
-func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
-	sess := s.lookup(id)
+// admit finds the session a request is for, or makes it at its first request,
+// checking the request's key. It returns the session and any leading KEY frame
+// it read from body; when ok is false it has already answered.
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, id string, body io.Reader) (sess *session, lead []byte, ok bool) {
 	unknown := func() { refuse(w, http.StatusNotFound, "unknown or expired session") }
-	body := http.MaxBytesReader(w, r.Body, s.maxBody)
+	// Session IDs are lowercase hex, exactly as the broker issued them: the
+	// maps are keyed by that spelling, so any other spelling of the same bytes
+	// is not the ID.
+	raw, err := hex.DecodeString(id)
+	wellFormed := err == nil && len(raw) == sessionIDLen && hex.EncodeToString(raw) == id
+	sess = s.lookup(id)
+	var key [sessionKeyLen]byte
+	switch {
+	case sess != nil:
+		key = sess.keyRaw
+	case wellFormed:
+		key = s.sessionKey(raw) // a session's first request
+	}
+	known := sess != nil || wellFormed
 	// The session's key comes in KeyHeader and, for a path that drops headers
 	// it does not know, in a KEY frame leading the body. Without it in the
-	// header, the broker reads only that leading frame -- for any ID, known or
-	// not -- and answers as for a session that does not exist unless it
-	// carries the key. A request without the key touches nothing.
-	headerOK := sess != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(sess.key)) == 1
-	var lead []byte
+	// header, the broker reads only that leading frame -- for any ID, live,
+	// new or unknown -- and answers as for a session that does not exist
+	// unless it carries the key. A request without the key touches nothing.
+	headerOK := known && subtle.ConstantTimeCompare([]byte(r.Header.Get(KeyHeader)), []byte(hex.EncodeToString(key[:]))) == 1
 	if !headerOK {
 		lead = make([]byte, keyFrameLen)
 		if _, err := io.ReadFull(body, lead); err != nil {
 			unknown()
-			return
+			return nil, nil, false
 		}
 		f, n, err := frame.Decode(lead)
-		if err != nil || n != keyFrameLen || f.Type != frame.KEY || sess == nil ||
-			subtle.ConstantTimeCompare(f.Payload, sess.keyRaw[:]) != 1 {
+		if err != nil || n != keyFrameLen || f.Type != frame.KEY || !known ||
+			subtle.ConstantTimeCompare(f.Payload, key[:]) != 1 {
 			unknown()
-			return
+			return nil, nil, false
 		}
+	}
+	if sess == nil {
+		if sess, err = s.create(id, raw, key, r); err != nil {
+			var refused *refusedError
+			switch {
+			case errors.As(err, &refused):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterFor(s.cfg.Admission.UnauthorizedSchedule, err))
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+			case errors.As(err, new(*usedFullError)):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+			case errors.Is(err, errBusyUnauth):
+				wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
+				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions not yet authorized")
+			case errors.Is(err, errBusyHTTPS):
+				wscarrier.SetRetryAfter(w.Header(), s.sched.Refuse())
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+			case errors.Is(err, errBusy):
+				wscarrier.SetRetryAfter(w.Header(), s.sessionRefused(wscarrier.SourceOf(r)))
+				refuse(w, http.StatusServiceUnavailable, "too many carrier sessions")
+			case errors.As(err, new(*sourceBusyError)):
+				wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+			default:
+				unknown()
+			}
+			return nil, nil, false
+		}
+	}
+	return sess, lead, true
+}
+
+func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string) {
+	sess, lead, ok := s.admit(w, r, id, r.Body)
+	if !ok {
+		return
 	}
 	// The request carries the key. It keeps the session from expiring from
 	// here on, while the rest of its body arrives.
 	sess.begin()
 	defer sess.end()
+	limit := sess.p.requestLimit()
+	var body io.Reader = http.MaxBytesReader(w, r.Body, max(limit-int64(len(lead)), 0))
+	unauthorized := !sess.p.Authorized()
+	var held *heldReader
+	if unauthorized {
+		// The body counts against the session's budget while it is held.
+		held = &heldReader{r: body, b: sess.ticket}
+		body = held
+		defer held.release()
+	}
 	rest, err := io.ReadAll(body)
 	if err != nil {
 		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", s.maxBody))
-		} else {
+		switch {
+		case errors.As(err, &mbe):
+			if unauthorized {
+				s.reject(r, wscarrier.RejectTooLarge)
+			}
+			refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body over %d bytes", limit))
+		case held != nil && held.refused != nil:
+			s.refuseHeld(w, sess, held.refused)
+		default:
 			refuse(w, http.StatusBadRequest, "reading the request body: "+err.Error())
 		}
 		return
@@ -382,14 +822,16 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		refuse(w, http.StatusBadRequest, "malformed request body: "+err.Error())
 		return
 	}
-	sess.confirm()
 
 	var poll *pollParams
 	var buffered bool
 	for _, f := range frames {
 		switch f.Type {
 		case frame.DATA:
-			sess.p.onData(f.DataOff, f.Payload)
+			if err := sess.p.onData(f.DataOff, f.Payload); err != nil {
+				s.refuseHeld(w, sess, err)
+				return
+			}
 		case frame.ACK, frame.POLL:
 			var a ackParams
 			if f.Type == frame.ACK {
@@ -421,6 +863,8 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 	}
+	// The body is applied: a held poll below does not hold it.
+	held.release()
 	if sess.p.finished() && sess.p.isClosed() {
 		// Both ends are done; nothing more will be sent either way.
 		s.remove(sess, net.ErrClosed)
@@ -446,6 +890,50 @@ func (s *Server) serveSession(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	s.servePoll(w, r, sess, *poll, buffered)
+}
+
+// refuseHeld answers a request whose bytes the session's budget refused.
+// Refused for capacity (wscarrier.Busy), the client is told to retry at a
+// time on the listener's schedule for pipes not yet authorized; the session
+// stays. Refused because the
+// session's source holds all it may, the session ends.
+func (s *Server) refuseHeld(w http.ResponseWriter, sess *session, err error) {
+	if wscarrier.Busy(err) {
+		wscarrier.SetRetryAfter(w.Header(), s.cfg.Admission.UnauthorizedSchedule.Refuse())
+		refuse(w, http.StatusServiceUnavailable, "carrier session refused: "+err.Error())
+		return
+	}
+	s.remove(sess, fmt.Errorf("httpcarrier: carrier session ended: %w", err))
+	wscarrier.SetRetryAfter(w.Header(), wscarrier.RetryAfterOf(err))
+	refuse(w, http.StatusServiceUnavailable, "carrier session ended: "+err.Error())
+}
+
+// heldReader reserves what it reads from a budget, until release.
+type heldReader struct {
+	r       io.Reader
+	b       wscarrier.Budget
+	n       int
+	refused error // the budget's refusal, which ended the read
+}
+
+func (h *heldReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if n > 0 {
+		if rerr := h.b.Reserve(n); rerr != nil {
+			h.refused = rerr
+			return 0, rerr
+		}
+		h.n += n
+	}
+	return n, err
+}
+
+// release returns what the reader reserved, once.
+func (h *heldReader) release() {
+	if h != nil {
+		h.b.Release(h.n)
+		h.n = 0
+	}
 }
 
 // servePoll answers a poll from the client's received offset (go-back-N: a
@@ -635,30 +1123,6 @@ func (sess *session) end() {
 	sess.lastSeen = time.Now()
 }
 
-// confirm marks the session in use and, the first time, hands its pipe to the
-// listener's Accept. The first request after the SYN is the proof the client
-// got the SYN's answer; a session never confirmed is never seen above.
-func (sess *session) confirm() {
-	sess.mu.Lock()
-	first := !sess.confirmed && !sess.removed
-	if first {
-		sess.confirmed = true
-	}
-	sess.mu.Unlock()
-	if !first {
-		return
-	}
-	sess.srv.unconfirmed.Add(-1)
-	if sess.limited {
-		sess.srv.unreserve()
-	}
-	go func() {
-		if err := sess.srv.cfg.Admission.Deliver(context.Background(), sess.p); err != nil {
-			sess.srv.remove(sess, err)
-		}
-	}()
-}
-
 // beginPoll makes this poll the session's current one, ending any poll still
 // held: a client that gave up on a poll (one a proxy is still holding, say)
 // has sent this one instead.
@@ -682,29 +1146,29 @@ func (sess *session) supersededBy(gen uint64) bool {
 // FIN still go out in the next poll response; the session ends when the
 // client's own FIN arrives, or when it expires.
 func (sess *session) closedLocally() {
+	// Closed before its peer was authorized -- its probation ran out, say --
+	// the session never will be: its place among those not yet authorized is
+	// free from now, and so is what its admission holds.
+	sess.freeUnauthorized()
+	sess.ticket.Done()
 	if sess.p.finished() {
 		sess.srv.remove(sess, net.ErrClosed)
 	}
 }
 
 // expired reports whether the session has gone unused past its lifetime:
-// unconfirmed sessions get unconfirmedTTL, confirmed ones twice their hold
-// time plus slack.
+// twice its hold time plus slack.
 func (sess *session) expired(now time.Time) bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	if sess.inflight > 0 {
 		return false
 	}
-	ttl := unconfirmedTTL
-	if sess.confirmed {
-		hold := sess.hold
-		if hold == 0 {
-			hold = DefaultHold
-		}
-		ttl = 2*hold + sess.srv.idleSlack()
+	hold := sess.hold
+	if hold == 0 {
+		hold = DefaultHold
 	}
-	return now.Sub(sess.lastSeen) > ttl
+	return now.Sub(sess.lastSeen) > 2*hold+sess.srv.idleSlack()
 }
 
 // idleSlack is what a confirmed session's idle lifetime adds to twice its
@@ -728,12 +1192,6 @@ func (s *Server) remove(sess *session, err error) {
 	sess.mu.Lock()
 	already := sess.removed
 	sess.removed = true
-	if !already && !sess.confirmed {
-		s.unconfirmed.Add(-1)
-		if sess.limited {
-			s.unreserve()
-		}
-	}
 	if !already && !clean {
 		sess.removeErr = err
 	}
@@ -749,7 +1207,14 @@ func (s *Server) remove(sess *session, err error) {
 	if !clean {
 		sess.p.fail(err)
 	}
+	sess.p.dropBudget()
+	sess.freeUnauthorized()
 	s.cfg.Admission.Release(sess.source)
+	if held := s.cfg.Admission.SessionHeld; held != nil {
+		held(sess.source, s.now().Sub(sess.created))
+	}
+	s.sched.Held(s.now().Sub(sess.created))
+	sess.ticket.Done()
 	s.log.Debug("carrier session ended", "session", sess.id[:8], "source", sess.source, "reason", err)
 }
 
@@ -778,6 +1243,10 @@ func (s *Server) janitor() {
 					stale = append(stale, sess)
 				}
 			}
+			freed := s.used.prune(now)
+			s.usedWaiting = max(s.usedWaiting-freed, 0)
+			s.used.prune(now)
+			s.starts.sweep(now)
 			s.mu.Unlock()
 			for _, sess := range stale {
 				s.remove(sess, errSessionExpired)

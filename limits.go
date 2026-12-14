@@ -62,7 +62,31 @@ type ClassLimits struct {
 	// MaxPending caps the connections one source may have open that have not
 	// finished their security handshake. Without it one source can fill the
 	// broker's whole pending-connection allowance and lock everyone else out.
-	MaxPending int
+	// MaxPendingClass caps them for the whole class, so many sources in one
+	// class cannot together do the same. Carrier pipes do not count toward
+	// it: the carrier's own limit on pipes not yet authorized bounds them
+	// broker-wide.
+	MaxPending, MaxPendingClass int
+	// MaxPendingPipes caps the carrier pipes (WebSocket or HTTPS) one source
+	// may have open whose peers are not yet authorized. It is separate from
+	// MaxPending because one carrier pipe is one inside broker, and a site
+	// runs thousands of them behind one address, all reconnecting at once
+	// after a broker restart.
+	MaxPendingPipes int
+	// PipeChurn limits how often a source's carrier pipes may close before
+	// their peers are authorized. A pipe that is authorized costs nothing,
+	// however often it reconnects; one that closes first spends a token,
+	// and a source with none left is refused new pipes until it has one.
+	// It bounds the work and the state (an HTTPS carrier session keeps its
+	// ID for 30 s) that one source can make the broker spend on pipes that
+	// lead nowhere. Only the per-source scope exists.
+	PipeChurn Rate
+
+	// MaxPendingBytes and MaxPendingBytesClass cap the bytes the broker holds
+	// for one source's (and the whole class's) pending connections and
+	// carrier pipes not yet authorized. See pending_bytes.go for what is
+	// counted.
+	MaxPendingBytes, MaxPendingBytesClass int64
 
 	// MaxRegistrations caps the daemons one source (and the whole class) may
 	// hold registered at once.
@@ -111,6 +135,15 @@ type ClassLimits struct {
 	// registration ends or its last authenticated command. A source holding
 	// a registration is always immune. 0 turns vouching off.
 	VouchTime time.Duration
+
+	// HTTPSSessions caps the HTTPS carrier sessions one source may hold at
+	// once. A source in a block that is not known starts with an allowance
+	// of httpsStartAllowance (or this, if less), which doubles each time one
+	// of its HTTPS sessions is authorized, halves for each hour without one,
+	// and starts again when one of them fails to be authorized in time; a
+	// source in a known block may hold this many (carrier_admission.go). 0
+	// is no cap.
+	HTTPSSessions int
 }
 
 // Lockout is one lockout track's settings for a class. The zero value
@@ -177,6 +210,10 @@ type TotalLimits struct {
 	Connect, Register, Request, ProxyConnect Rate
 	MaxRegistrations, MaxSplices             int
 	Bandwidth                                Rate
+	// MaxPendingBytes caps the bytes held for pending connections and carrier
+	// pipes not yet authorized, broker-wide. Near it, new ones are refused
+	// (see pendingBytesRefuseAt).
+	MaxPendingBytes int64
 }
 
 // Limits is the broker's rate-limit policy. The zero value limits nothing;
@@ -237,10 +274,67 @@ type Limits struct {
 	// MaxBannedSources caps the lockouts held at once. Past it a new lockout
 	// is logged and not enforced. 0 means DefaultMaxBannedSources.
 	MaxBannedSources int
+
+	// UnknownShare is the per cent of a resource shared before
+	// authorization that sources in blocks not known to authorize may hold
+	// together once it is three quarters full (tiers.go). 0, or 100, turns
+	// the tiers off.
+	UnknownShare int
+	// ASNShare is the per cent of a class's pending cap, and of its cap on
+	// bytes held before authorization, that the unknown sources of one
+	// origin ASN key may hold (tiers.go). It applies with a prefix-to-AS
+	// table. 0 turns the per-ASN budgets off.
+	ASNShare int
 }
 
 // DefaultMaxTrackedSources is Limits.MaxTrackedSources's default.
 const DefaultMaxTrackedSources = 100000
+
+// Defaults for the limits on what is pending.
+//
+// The cedar server takes at most 4096 connections pending at once
+// (server.DefaultMaxPendingConnections). The default class may hold three
+// quarters of them, which leaves room for classes an administrator
+// configures for sources it trusts.
+//
+// A carrier pipe from an inside broker holds about a KiB while it registers
+// with CLAIMTOBE (TestInsideBrokerPipeHoldsLittleBeforeAuthorization), plus
+// its largest handshake message -- a token or an SSL certificate chain, about
+// 20 KiB -- counted about twice over WebSocket (yamux's buffer and cedar's)
+// and three times over HTTPS (the request body while it is read and the
+// session's receive buffer, then cedar's). A source may hold 128 MiB: 1024
+// pending pipes (MaxPendingPipes) each holding a 20 KiB message three times
+// is 60 MiB, so every inside broker behind one site proxy reconnecting at
+// once stays under it with room to spare. The default class may hold 384 MiB,
+// three such sites, and the broker 512 MiB, of which the default class may
+// hold three quarters. Near the class's or the broker's cap, fair share
+// (pending_bytes.go) keeps a few sources at their own caps from crowding out
+// the rest.
+const (
+	DefaultMaxPendingClass            = 3072
+	DefaultMaxPendingBytes      int64 = 128 << 20
+	DefaultMaxPendingBytesClass int64 = 384 << 20
+	DefaultMaxPendingBytesTotal int64 = 512 << 20
+)
+
+// DefaultHTTPSSessions is the default class's ClassLimits.HTTPSSessions: an
+// eighth of the broker's default HTTPS session limit, so one site behind
+// one address cannot hold them all.
+const DefaultHTTPSSessions = 64
+
+// DefaultMaxPendingPipes is ClassLimits.MaxPendingPipes's default: at 2 s to
+// authorize, a site of 10,000 inside brokers behind one address reconnects in
+// about 20 s, against about 80 s at MaxPending's 256.
+const DefaultMaxPendingPipes = 1024
+
+// DefaultPipeChurn is ClassLimits.PipeChurn's default. A burst of 2000 is a
+// fifth of a 10,000-node site closing its pipes before they are authorized
+// all at once (a broker restart in the middle of a reconnect, say), and 50 a
+// second is 3000 a minute, far more than such a site's nodes leave on their
+// own. One source can then start at most 2000 + 30 s x 50 + 1024 pending =
+// about 4500 HTTPS carrier sessions that are never authorized in the 30 s
+// each one's ID is kept: under 5% of the used-ID set.
+var DefaultPipeChurn = Rate{PerSecond: 50, Burst: 2000}
 
 // DefaultLimits returns the broker's default policy.
 //
@@ -260,15 +354,24 @@ func DefaultLimits() Limits {
 			Request:                  Rate{PerSecond: 50, Burst: 500},
 			ProxyConnect:             Rate{PerSecond: 20, Burst: 200},
 			MaxPending:               256,
+			MaxPendingClass:          DefaultMaxPendingClass,
+			MaxPendingBytes:          DefaultMaxPendingBytes,
+			MaxPendingBytesClass:     DefaultMaxPendingBytesClass,
+			MaxPendingPipes:          DefaultMaxPendingPipes,
+			PipeChurn:                DefaultPipeChurn,
 			TargetRequest:            Rate{PerSecond: 20, Burst: 200},
 			TargetMaxPendingRequests: 100,
 			TargetMessage:            Rate{PerSecond: 50, Burst: 500},
 			ProbeLockout:             DefaultProbeLockout,
 			AuthLockout:              DefaultAuthLockout,
 			VouchTime:                DefaultVouchTime,
+			HTTPSSessions:            DefaultHTTPSSessions,
 		},
-		MaxWait: 5 * time.Second,
-		BanMode: BanEnforce,
+		Total:        TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal},
+		MaxWait:      5 * time.Second,
+		BanMode:      BanEnforce,
+		UnknownShare: DefaultUnknownShare,
+		ASNShare:     DefaultASNShare,
 	}
 }
 
@@ -277,43 +380,9 @@ func (l *Limits) validate() error {
 	if err := l.Default.validate("default"); err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	asnOwner := map[uint32]string{}
-	anyASN := false
-	for _, c := range l.Classes {
-		if c.Name == "" {
-			return fmt.Errorf("ccbserver: a network class has no name")
-		}
-		key := strings.ToUpper(c.Name)
-		if seen[key] {
-			return fmt.Errorf("ccbserver: network class %q is defined twice", c.Name)
-		}
-		seen[key] = true
-		if key == defaultClassName {
-			return fmt.Errorf("ccbserver: network class name %q is reserved", c.Name)
-		}
-		if len(c.Networks) == 0 && len(c.ASNs) == 0 {
-			return fmt.Errorf("ccbserver: network class %q lists no networks and no ASNs", c.Name)
-		}
-		for _, n := range c.ASNs {
-			if n == 0 {
-				return fmt.Errorf("ccbserver: network class %q lists AS0", c.Name)
-			}
-			if prev, ok := asnOwner[n]; ok && prev != c.Name {
-				return fmt.Errorf("ccbserver: AS%d is listed in network classes %s and %s; an AS may be in one class only",
-					n, prev, c.Name)
-			}
-			asnOwner[n] = c.Name
-			anyASN = true
-		}
-		for _, p := range c.Networks {
-			if !p.IsValid() {
-				return fmt.Errorf("ccbserver: network class %q has an invalid network", c.Name)
-			}
-		}
-		if err := c.Limits.validate(c.Name); err != nil {
-			return err
-		}
+	anyASN, err := l.validateClasses()
+	if err != nil {
+		return err
 	}
 	if anyASN && l.ASNTable == nil && len(l.ASNFiles) == 0 && !l.ASNDownload.Prefixes {
 		return fmt.Errorf("ccbserver: network classes list ASNs, but no prefix-to-AS data is configured (%s or %s)",
@@ -327,7 +396,11 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
-	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
+	if !percent(l.UnknownShare) || !percent(l.ASNShare) {
+		return fmt.Errorf("ccbserver: the unknown and per-ASN shares are per cent, 0 to 100")
+	}
+	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxPendingBytes < 0 ||
+		l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
 		l.BanMemory < 0 || l.MaxBannedSources < 0 {
 		return fmt.Errorf("ccbserver: limits must not be negative")
 	}
@@ -339,17 +412,65 @@ func (l *Limits) validate() error {
 	return nil
 }
 
+// validateClasses checks the network classes, and reports whether any lists
+// ASNs.
+func (l *Limits) validateClasses() (anyASN bool, err error) {
+	seen := map[string]bool{}
+	asnOwner := map[uint32]string{}
+	for _, c := range l.Classes {
+		if c.Name == "" {
+			return false, fmt.Errorf("ccbserver: a network class has no name")
+		}
+		key := strings.ToUpper(c.Name)
+		if seen[key] {
+			return false, fmt.Errorf("ccbserver: network class %q is defined twice", c.Name)
+		}
+		seen[key] = true
+		if key == defaultClassName {
+			return false, fmt.Errorf("ccbserver: network class name %q is reserved", c.Name)
+		}
+		if len(c.Networks) == 0 && len(c.ASNs) == 0 {
+			return false, fmt.Errorf("ccbserver: network class %q lists no networks and no ASNs", c.Name)
+		}
+		for _, n := range c.ASNs {
+			if n == 0 {
+				return false, fmt.Errorf("ccbserver: network class %q lists AS0", c.Name)
+			}
+			if prev, ok := asnOwner[n]; ok && prev != c.Name {
+				return false, fmt.Errorf("ccbserver: AS%d is listed in network classes %s and %s; an AS may be in one class only",
+					n, prev, c.Name)
+			}
+			asnOwner[n] = c.Name
+			anyASN = true
+		}
+		for _, p := range c.Networks {
+			if !p.IsValid() {
+				return false, fmt.Errorf("ccbserver: network class %q has an invalid network", c.Name)
+			}
+		}
+		if err := c.Limits.validate(c.Name); err != nil {
+			return false, err
+		}
+	}
+	return anyASN, nil
+}
+
+func percent(n int) bool { return n >= 0 && n <= 100 }
+
 func (c *ClassLimits) validate(class string) error {
 	for _, r := range c.rates() {
 		if err := r.validate(class); err != nil {
 			return err
 		}
 	}
-	for _, n := range []int{c.MaxPending, c.MaxRegistrations, c.MaxRegistrationsClass,
-		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests} {
+	for _, n := range []int{c.MaxPending, c.MaxPendingClass, c.MaxPendingPipes, c.MaxRegistrations, c.MaxRegistrationsClass,
+		c.MaxSplices, c.MaxSplicesClass, c.TargetMaxPendingRequests, c.HTTPSSessions} {
 		if n < 0 {
 			return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
 		}
+	}
+	if c.MaxPendingBytes < 0 || c.MaxPendingBytesClass < 0 {
+		return fmt.Errorf("ccbserver: class %s: limits must not be negative", class)
 	}
 	if c.SourcePrefixV4 < 0 || c.SourcePrefixV4 > 32 {
 		return fmt.Errorf("ccbserver: class %s: IPv4 source prefix %d is not 0-32", class, c.SourcePrefixV4)
@@ -387,7 +508,7 @@ func (l Lockout) validate(class, track string) error {
 func (c *ClassLimits) rates() []Rate {
 	return []Rate{c.Connect, c.ConnectClass, c.Register, c.RegisterClass, c.Request, c.RequestClass,
 		c.ProxyConnect, c.ProxyConnectClass, c.Bandwidth, c.BandwidthClass, c.BandwidthSplice,
-		c.TargetRequest, c.TargetMessage}
+		c.TargetRequest, c.TargetMessage, c.PipeChurn}
 }
 
 func (r Rate) validate(class string) error {
@@ -435,13 +556,14 @@ func (l *Limits) Describe() []string {
 		rateText("connect", t.Connect, false), rateText("register", t.Register, false),
 		rateText("request", t.Request, false), rateText("proxy_connect", t.ProxyConnect, false),
 		capText("registrations", t.MaxRegistrations), capText("splices", t.MaxSplices),
-		rateText("bandwidth", t.Bandwidth, true)))
+		rateText("bandwidth", t.Bandwidth, true), byteCapText("pending_bytes", t.MaxPendingBytes)))
 	mode := l.BanMode
 	if mode == "" {
 		mode = BanOff
 	}
 	lines = append(lines, fmt.Sprintf("lockouts: mode=%s memory=%s max_banned=%d",
 		mode, orDefault(l.BanMemory, DefaultBanMemory), orDefaultInt(l.MaxBannedSources, DefaultMaxBannedSources)))
+	lines = append(lines, fmt.Sprintf("priorities: unknown_share=%d%% asn_share=%d%%", l.UnknownShare, l.ASNShare))
 	return lines
 }
 
@@ -466,9 +588,12 @@ func (c *ClassLimits) describe() string {
 		rateText("register", c.Register, false), rateText("register/class", c.RegisterClass, false),
 		rateText("request", c.Request, false), rateText("request/class", c.RequestClass, false),
 		rateText("proxy_connect", c.ProxyConnect, false), rateText("proxy_connect/class", c.ProxyConnectClass, false),
-		capText("pending", c.MaxPending),
+		capText("pending", c.MaxPending), capText("pending/class", c.MaxPendingClass),
+		capText("pending_pipes", c.MaxPendingPipes), rateText("pipe_churn", c.PipeChurn, false),
+		byteCapText("pending_bytes", c.MaxPendingBytes), byteCapText("pending_bytes/class", c.MaxPendingBytesClass),
 		capText("registrations", c.MaxRegistrations), capText("registrations/class", c.MaxRegistrationsClass),
 		capText("splices", c.MaxSplices), capText("splices/class", c.MaxSplicesClass),
+		capText("https_sessions", c.HTTPSSessions),
 		rateText("bandwidth", c.Bandwidth, true), rateText("bandwidth/class", c.BandwidthClass, true),
 		rateText("bandwidth/splice", c.BandwidthSplice, true),
 		rateText("target_request", c.TargetRequest, false), capText("target_pending", c.TargetMaxPendingRequests),
@@ -514,6 +639,13 @@ func capText(name string, n int) string {
 		return ""
 	}
 	return fmt.Sprintf("%s<=%d", name, n)
+}
+
+func byteCapText(name string, n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s<=%s", name, byteText(float64(n)))
 }
 
 func byteText(b float64) string {

@@ -72,6 +72,7 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBOutboundSessions` | counter | Relays of `CCB_PROXY_CONNECT`s. Also counted in `CCBStreamingSessions`. |
 | `CCBOutboundActive` | gauge | Relays of `CCB_PROXY_CONNECT`s running now. |
 | `CCBCarriersConnected` | gauge | Inside brokers attached over a carrier (`CCB_CARRIER_LISTEN`). |
+| `CCBPendingBytes` | gauge | Bytes held for connections and carrier pipes not yet authorized, against `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` ([RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization)). |
 | `CCBLimitRefusals` | counter | Connections and commands refused by a rate limit or cap ([RATE_LIMITS.md](RATE_LIMITS.md)). |
 | `CCBLockoutMode` | | `CCB_LIMIT_BAN_MODE` in force: `off`, `observe` or `enforce`. |
 | `CCBLockouts` | counter | Source lockouts started in enforce mode. |
@@ -121,6 +122,26 @@ Alert when downloads keep failing:
 ```sh
 condor_status -subsystem CCB -const 'CCBASNDownloadFailures >= 5 || CCBASNOrgDownloadFailures >= 5'
 ```
+
+The admission priorities ([RATE_LIMITS.md](RATE_LIMITS.md#automatic-admission-priorities)):
+
+| Attribute | Kind | Meaning |
+|---|---|---|
+| `CCBKnownBlocks` | | Address blocks (IPv4 /24, IPv6 /48) known to authorize. |
+| `CCBKnownASNs` | | Origin ASN keys with a known block; 0 without a prefix-to-AS table. |
+| `CCBUnknownPending` | | TCP connections in their handshake from blocks not known, all classes together. Carrier pipes are `CCBUnknownCarrierPipes`. |
+| `CCBUnknownPendingBytes` | | Bytes held before authorization for sources in blocks not known. |
+| `CCBUnknownCarrierPipes` | | Carrier pipes not yet authorized from blocks not known. |
+| `CCBUnknownHTTPSSessions` | | HTTPS carrier sessions from blocks not known. |
+| `CCBUnknownShareRefusals` | counter | Refusals because the blocks not known held their share of a resource under pressure. Also counted in `CCBLimitRefusals`. |
+| `CCBASNBudgetRefusals` | counter | Refusals at a per-ASN budget. Also counted in `CCBLimitRefusals`. |
+| `CCBASNBudgetShrinks` | counter | Per-ASN budgets halved by a lockout. |
+| `CCBASNBudgetsShrunk` | | Per-ASN budgets halved now. |
+| `CCBHTTPSAllowanceRefusals` | counter | HTTPS carrier sessions refused over their source's allowance. Also counted in `CCBLimitRefusals`. |
+| `CCBHTTPSAllowanceResets` | counter | HTTPS allowances started again because a session was closed before it was authorized. |
+| `CCBHTTPSAllowancesRaised` | | Sources whose HTTPS allowance is above where it starts. |
+| `CCBHTTPSAuthorizedBytes` | | What authorized HTTPS carrier sessions hold in their buffers, against `CCB_CARRIER_HTTPS_AUTHORIZED_BYTES`. Published once an HTTPS carrier is served. |
+| `CCBHTTPSAuthorizedWindow` | | The window authorized HTTPS carrier sessions are given now, in bytes. |
 
 ### Inside broker
 

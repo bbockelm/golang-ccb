@@ -3,12 +3,15 @@ package httpcarrier
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,10 +25,13 @@ import (
 // bubbleServer is a Server driven by direct handler calls, for tests that run
 // in a synctest bubble where its timers are fake.
 type bubbleServer struct {
-	srv   *Server
-	held  atomic.Int64
-	conns chan net.Conn
-	done  chan struct{}
+	srv    *Server
+	held   atomic.Int64
+	unauth atomic.Int64 // places held among sessions not yet authorized
+	full   atomic.Bool  // HoldUnauthorized refuses while set
+	refuse atomic.Bool  // Acquire refuses while set
+	conns  chan net.Conn
+	done   chan struct{}
 }
 
 func newBubbleServer() *bubbleServer { return newBubbleServerVerifying(nil) }
@@ -35,10 +41,24 @@ func newBubbleServer() *bubbleServer { return newBubbleServerVerifying(nil) }
 func newBubbleServerVerifying(verify wscarrier.TokenVerifier) *bubbleServer {
 	b := &bubbleServer{conns: make(chan net.Conn, 4), done: make(chan struct{})}
 	b.srv = Handler(ServerConfig{Admission: wscarrier.Admission{
-		Path:    wscarrier.DefaultPath,
-		Verify:  verify,
-		Acquire: func(string) bool { b.held.Add(1); return true },
+		Path:   wscarrier.DefaultPath,
+		Verify: verify,
+		Acquire: func(string) bool {
+			if b.refuse.Load() {
+				return false
+			}
+			b.held.Add(1)
+			return true
+		},
 		Release: func(string) { b.held.Add(-1) },
+		HoldUnauthorized: func() bool {
+			if b.full.Load() {
+				return false
+			}
+			b.unauth.Add(1)
+			return true
+		},
+		FreeUnauthorized: func() { b.unauth.Add(-1) },
 		Deliver: func(ctx context.Context, c net.Conn) error {
 			select {
 			case b.conns <- c:
@@ -142,26 +162,6 @@ func TestSessionExpiry(t *testing.T) {
 		}
 		if rec := b.post(t, sess, pollFrame(hold)); rec.Code != http.StatusNotFound {
 			t.Fatalf("a poll on an expired session answered %d, want 404", rec.Code)
-		}
-	})
-}
-
-// A SYN whose answer the client never got leaves a session nobody will use. It
-// is reclaimed quickly, and never reaches Accept.
-func TestUnconfirmedSessionIsReclaimed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBubbleServer()
-		defer close(b.done)
-		b.open(t)
-		time.Sleep(unconfirmedTTL + 2*time.Second)
-		synctest.Wait()
-		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
-			t.Fatalf("an unconfirmed session outlived its TTL: %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
-		}
-		select {
-		case <-b.conns:
-			t.Fatal("an unconfirmed session was handed to Accept")
-		default:
 		}
 	})
 }
@@ -283,156 +283,6 @@ func TestEachSessionHasAKey(t *testing.T) {
 	})
 }
 
-// Sessions not yet in use -- answered SYNs with no request since -- opened
-// without a token have a limit of their own and a short lifetime, while each
-// still holds a shared slot. There is no built-in share per address: behind a
-// site proxy or an ingress every node arrives from one.
-func TestSessionsNotYetInUseHaveTheirOwnLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBubbleServer()
-		defer close(b.done)
-		limit := pendingLimit(0)
-		a := bubbleSession{from: "192.0.2.1:1000"}
-		var opened []bubbleSession
-		for range limit {
-			opened = append(opened, b.openAs(t, a)) // all from one address
-		}
-		if b.srv.Unconfirmed() != limit || b.held.Load() != int64(limit) {
-			t.Fatalf("%d sessions not in use, %d slots; want %d of each", b.srv.Unconfirmed(), b.held.Load(), limit)
-		}
-		for _, from := range []string{a.from, "198.51.100.1:1000"} {
-			rec := b.syn(t, bubbleSession{from: from})
-			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
-				t.Fatalf("a SYN past the limit answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
-			}
-		}
-		if b.held.Load() != int64(limit) {
-			t.Fatal("a refused SYN took a slot")
-		}
-
-		// One goes into use: it leaves the limit and keeps its slot.
-		b.post(t, opened[0], ackParams{limit: DefaultWindow}.frame())
-		<-b.conns
-		if b.srv.Unconfirmed() != limit-1 {
-			t.Fatalf("%d sessions not in use after one's first request", b.srv.Unconfirmed())
-		}
-		b.openAs(t, a) // there is room again
-
-		time.Sleep(unconfirmedTTL - time.Second)
-		synctest.Wait()
-		if b.srv.Unconfirmed() != limit {
-			t.Fatal("sessions not in use were reclaimed before their lifetime")
-		}
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		if b.srv.Unconfirmed() != 0 || b.held.Load() != 1 || b.srv.Sessions() != 1 {
-			t.Fatalf("after the lifetime: %d not in use, %d slots, %d sessions; want 0, 1, 1", b.srv.Unconfirmed(), b.held.Load(), b.srv.Sessions())
-		}
-		if unconfirmedTTL >= 30*time.Second {
-			t.Fatalf("sessions not in use live %s; want well under the 30 s that held a slot before", unconfirmedTTL)
-		}
-	})
-}
-
-// The limit scales with the listener's session limit.
-func TestPendingLimitScalesWithTheSessionLimit(t *testing.T) {
-	for _, tc := range []struct{ maxSessions, want int }{
-		{0, 64},
-		{wscarrier.DefaultMaxSessions, 256},
-		{10000, 2500},
-	} {
-		if got := pendingLimit(tc.maxSessions); got != tc.want {
-			t.Errorf("pendingLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
-		}
-	}
-}
-
-// Sessions opened with a verified token are bounded only by the listener's
-// shared session limit, however many are not yet in use and from wherever.
-func TestSessionsOpenedWithATokenAreNotLimitedWhilePending(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBubbleServerVerifying(func(_ context.Context, tok string) (string, error) {
-			if tok == "good" {
-				return "pilot", nil
-			}
-			return "", errors.New("bad token")
-		})
-		defer close(b.done)
-		overall := pendingLimit(0)
-		as := bubbleSession{from: "192.0.2.1:1000", token: "good"}
-		for range 2 * overall {
-			b.openAs(t, as)
-		}
-		if b.srv.Unconfirmed() != 2*overall {
-			t.Fatalf("%d sessions not in use, want %d", b.srv.Unconfirmed(), 2*overall)
-		}
-		time.Sleep(unconfirmedTTL + time.Second)
-		synctest.Wait()
-		if b.srv.Unconfirmed() != 0 || b.held.Load() != 0 {
-			t.Fatalf("after the lifetime: %d not in use, %d slots", b.srv.Unconfirmed(), b.held.Load())
-		}
-	})
-}
-
-// The count of sessions not yet in use is exact on every way out: expiry,
-// removal before a first request, a request without the key (which leaves
-// the session as it was), removal after one, the listener closing, and a first
-// request racing the session's removal.
-func TestPendingCountIsExactOnEveryExit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBubbleServer()
-		b.open(t) // expires
-		s2 := b.open(t)
-		b.srv.remove(b.srv.lookup(s2.path[len(wscarrier.DefaultPath)+1:]), errors.New("test"))
-		s3 := b.open(t)
-		b.post(t, bubbleSession{path: s3.path, key: "00"}, ackParams{limit: DefaultWindow}.frame())
-		if got := b.srv.Unconfirmed(); got != 2 {
-			t.Fatalf("one expiring, one removed, one sent a wrong key: %d not in use, want 2", got)
-		}
-		s4 := b.open(t)
-		b.post(t, s4, ackParams{limit: DefaultWindow}.frame())
-		<-b.conns
-		b.srv.remove(b.srv.lookup(s4.path[len(wscarrier.DefaultPath)+1:]), errors.New("test"))
-		time.Sleep(unconfirmedTTL + 2*time.Second)
-		synctest.Wait()
-		if got := b.srv.Unconfirmed(); got != 0 {
-			t.Fatalf("after expiry: %d not in use, want 0", got)
-		}
-		b.open(t)
-		b.open(t)
-		close(b.done)
-		synctest.Wait()
-		if got := b.srv.Unconfirmed(); got != 0 || b.held.Load() != 0 {
-			t.Fatalf("after the listener closed: %d not in use, %d slots", got, b.held.Load())
-		}
-		if b.srv.pending != 0 {
-			t.Fatalf("the limit's accounting left %d pending", b.srv.pending)
-		}
-	})
-
-	b := newBubbleServer()
-	defer close(b.done)
-	go func() {
-		for range b.conns {
-		}
-	}()
-	for range 2000 {
-		s := b.open(t)
-		sess := b.srv.lookup(s.path[len(wscarrier.DefaultPath)+1:])
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() { defer wg.Done(); b.post(t, s, ackParams{limit: DefaultWindow}.frame()) }()
-		go func() { defer wg.Done(); b.srv.remove(sess, errors.New("race")) }()
-		wg.Wait()
-	}
-	eventually(t, 5*time.Second, "every raced session to be counted out", func() bool { return b.srv.Unconfirmed() == 0 })
-	b.srv.pendMu.Lock()
-	defer b.srv.pendMu.Unlock()
-	if b.srv.pending != 0 {
-		t.Fatalf("after 2000 first-request/removal races: %d pending", b.srv.pending)
-	}
-}
-
 // A request without the session's key does not move the session's clock: a
 // session that hears only such requests still expires on time.
 func TestRequestsWithoutTheKeyDoNotKeepASessionAlive(t *testing.T) {
@@ -442,9 +292,11 @@ func TestRequestsWithoutTheKeyDoNotKeepASessionAlive(t *testing.T) {
 		s := b.open(t)
 		b.post(t, s, pollFrame(time.Second))
 		<-b.conns
+		wrong := []byte(s.key)
+		wrong[0] ^= 1 // never the session's key, whatever it is
 		start := time.Now()
 		for time.Since(start) < 2*time.Second+expirySlack+5*time.Second {
-			b.post(t, bubbleSession{path: s.path, key: "ff" + s.key[2:]}, ackParams{limit: DefaultWindow}.frame())
+			b.post(t, bubbleSession{path: s.path, key: string(wrong)}, ackParams{limit: DefaultWindow}.frame())
 			time.Sleep(time.Second)
 		}
 		synctest.Wait()
@@ -501,16 +353,16 @@ func (r *slowReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// A first request whose body takes longer than a session's lifetime to arrive
-// keeps the session alive while it does: the session is in use from the moment
-// a request carrying its key arrives.
+// A first request whose body takes longer than a session ID's lifetime to
+// arrive still starts its session: the session is made as soon as the request's
+// key has been checked, and is in use while the rest of the body arrives.
 func TestSlowFirstBodyKeepsTheSessionAlive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBubbleServer()
 		defer close(b.done)
 		s := b.open(t)
 		body := ackParams{limit: DefaultWindow}.frame().AppendTo(nil)
-		req := httptest.NewRequest(http.MethodPost, s.path, &slowReader{b: body, delay: unconfirmedTTL + 3*time.Second})
+		req := httptest.NewRequest(http.MethodPost, s.path, &slowReader{b: body, delay: sessionIDLifetime + 3*time.Second})
 		req.Header.Set(KeyHeader, s.key)
 		rec := httptest.NewRecorder()
 		b.srv.ServeHTTP(rec, req)
@@ -578,8 +430,378 @@ func TestRetryAfterIsCapped(t *testing.T) {
 		if !errors.As(statusError("https://broker/ccb/tunnel", resp, nil), &se) {
 			t.Fatalf("Retry-After %s: not a StatusError", h)
 		}
-		if want := time.Duration(maxRetryAfterSecs) * time.Second; se.RetryAfter != want {
+		if want := wscarrier.MaxRetryAfter; se.RetryAfter != want {
 			t.Errorf("Retry-After %s recorded as %v, want %v", h, se.RetryAfter, want)
 		}
 	}
+}
+
+// The broker keeps no state for a session until its first request: SYNs that
+// are never followed leave no session and hold no slot, and a node that does
+// follow up gets in at once.
+func TestSYNsNeverFollowedLeaveNoState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		for range 10000 {
+			if rec := b.syn(t, bubbleSession{}); rec.Code != http.StatusOK {
+				t.Fatalf("a SYN answered %d", rec.Code)
+			}
+		}
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatalf("after 10000 SYNs never followed: %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
+		}
+		s := b.open(t)
+		if rec := b.post(t, s, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusOK {
+			t.Fatalf("a real node's first request answered %d", rec.Code)
+		}
+		<-b.conns
+		if b.srv.Sessions() != 1 || b.held.Load() != 1 {
+			t.Fatalf("after a real first request: %d sessions, %d slots; want 1 and 1", b.srv.Sessions(), b.held.Load())
+		}
+	})
+}
+
+// A first request that cannot start a session gets the same answer as one for
+// a session that does not exist, whatever the reason: an expired ID, an ID the
+// broker never issued, the wrong key, an ID whose expiry was changed, or an ID
+// whose session has already been and gone. None of them takes a slot.
+func TestFirstRequestsThatCannotStartASessionAnswerAlike(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		first := ackParams{limit: DefaultWindow}.frame()
+		baseline := b.post(t, bubbleSession{path: wscarrier.DefaultPath + "/" + strings.Repeat("ab", sessionIDLen), key: strings.Repeat("cd", sessionKeyLen)}, first)
+		if baseline.Code != http.StatusNotFound {
+			t.Fatalf("an unknown session answered %d", baseline.Code)
+		}
+		check := func(why string, s bubbleSession) {
+			t.Helper()
+			held, sessions := b.held.Load(), b.srv.Sessions()
+			rec := b.post(t, s, first)
+			if rec.Code != baseline.Code || !bytes.Equal(rec.Body.Bytes(), baseline.Body.Bytes()) {
+				t.Errorf("%s: answered %d %q, want the unknown-session answer", why, rec.Code, rec.Body.Bytes())
+			}
+			if b.held.Load() != held || b.srv.Sessions() != sessions {
+				t.Errorf("%s: took a slot or made a session", why)
+			}
+		}
+		idOf := func(s bubbleSession) []byte { return mustHex(s.path[len(wscarrier.DefaultPath)+1:]) }
+		withID := func(s bubbleSession, id []byte) bubbleSession {
+			s.path = wscarrier.DefaultPath + "/" + hex.EncodeToString(id)
+			return s
+		}
+
+		s := b.open(t)
+		wrong := []byte(s.key)
+		wrong[0] ^= 1
+		check("the wrong key", bubbleSession{path: s.path, key: string(wrong)})
+
+		forged := newSessionID(time.Now().Add(time.Minute))
+		check("an ID the broker never issued", bubbleSession{path: withID(s, forged[:]).path, key: s.key})
+
+		altered := idOf(s)
+		binary.BigEndian.PutUint64(altered[16:], uint64(time.Now().Add(time.Hour).Unix()))
+		check("an ID with its expiry changed", withID(s, altered))
+
+		// Gone: the session is made, both ends close, and its ID is presented
+		// again.
+		gone := b.open(t)
+		b.post(t, gone, first, &frame.Frame{Type: frame.FIN})
+		conn := <-b.conns
+		_ = conn.Close()
+		synctest.Wait()
+		if b.srv.Sessions() != 0 {
+			t.Fatal("the closed session lingered")
+		}
+		check("an ID whose session has been and gone", gone)
+
+		expired := b.open(t)
+		time.Sleep(sessionIDLifetime + 2*time.Second)
+		check("an expired ID", expired)
+	})
+}
+
+// A broker that restarts no longer recognises the session IDs it handed out.
+func TestARestartedBrokerDoesNotKnowEarlierIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		before, after := newBubbleServer(), newBubbleServer()
+		defer close(before.done)
+		defer close(after.done)
+		s := before.open(t)
+		if rec := after.post(t, s, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusNotFound {
+			t.Fatalf("an ID from before the restart answered %d, want 404", rec.Code)
+		}
+		if after.held.Load() != 0 || after.srv.Sessions() != 0 {
+			t.Fatal("an ID from before the restart made a session")
+		}
+	})
+}
+
+// A first request that finds no slot free is told to retry, with nothing made,
+// and the same request succeeds once a slot frees up.
+func TestFirstRequestWaitsForASlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		s := b.open(t)
+		b.refuse.Store(true)
+		rec := b.post(t, s, ackParams{limit: DefaultWindow}.frame())
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a first request with no slot free answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatal("a refused first request made a session")
+		}
+		b.refuse.Store(false)
+		if rec := b.post(t, s, ackParams{limit: DefaultWindow}.frame()); rec.Code != http.StatusOK {
+			t.Fatalf("the retried first request answered %d", rec.Code)
+		}
+		<-b.conns
+	})
+}
+
+func mustHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// Session IDs must be lowercase hex, exactly as the broker issued them. The
+// same bytes spelled in upper case are not the ID: they start no session, and
+// reach no live one.
+func TestSessionIDsMustBeLowercaseHex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		first := ackParams{limit: DefaultWindow}.frame()
+		unknown := b.post(t, bubbleSession{path: wscarrier.DefaultPath + "/" + strings.Repeat("ab", sessionIDLen), key: strings.Repeat("cd", sessionKeyLen)}, first)
+		upper := func(s bubbleSession) bubbleSession {
+			s.path = wscarrier.DefaultPath + "/" + strings.ToUpper(s.path[len(wscarrier.DefaultPath)+1:])
+			return s
+		}
+
+		fresh := b.open(t)
+		live := b.open(t)
+		if rec := b.post(t, live, first); rec.Code != http.StatusOK {
+			t.Fatalf("a first request answered %d", rec.Code)
+		}
+		<-b.conns
+		for name, s := range map[string]bubbleSession{"a new ID": upper(fresh), "a live session's ID": upper(live)} {
+			rec := b.post(t, s, first)
+			if rec.Code != unknown.Code || !bytes.Equal(rec.Body.Bytes(), unknown.Body.Bytes()) {
+				t.Errorf("%s in upper case answered %d %q, want the unknown-session answer", name, rec.Code, rec.Body.Bytes())
+			}
+		}
+		synctest.Wait()
+		if b.srv.Sessions() != 1 || b.held.Load() != 1 {
+			t.Fatalf("after upper-case spellings: %d sessions, %d slots; want 1 and 1", b.srv.Sessions(), b.held.Load())
+		}
+		// The lowercase IDs still work.
+		if rec := b.post(t, fresh, first); rec.Code != http.StatusOK {
+			t.Fatalf("the lowercase ID afterwards answered %d", rec.Code)
+		}
+		<-b.conns
+	})
+}
+
+// The broker remembers used session IDs up to a limit. At the limit a new
+// session waits (503, Retry-After) until IDs expire; none is forgotten early,
+// so a used ID is still refused.
+func TestUsedIDsHaveALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		defer close(b.done)
+		b.srv.mu.Lock()
+		b.srv.used.max = 3
+		b.srv.mu.Unlock()
+		first := ackParams{limit: DefaultWindow}.frame()
+		bye := &frame.Frame{Type: frame.Error, Payload: []byte("done")}
+		var gone []bubbleSession
+		for range 3 {
+			s := b.open(t)
+			if rec := b.post(t, s, first, bye); rec.Code != http.StatusOK {
+				t.Fatalf("a short session answered %d", rec.Code)
+			}
+			gone = append(gone, s)
+		}
+		synctest.Wait()
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatalf("%d sessions, %d slots after three short sessions", b.srv.Sessions(), b.held.Load())
+		}
+		waiting := b.open(t)
+		rec := b.post(t, waiting, first)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a first request with the used-ID set full answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		if b.held.Load() != 0 || b.srv.Sessions() != 0 {
+			t.Fatal("a first request at the limit took a slot or made a session")
+		}
+		if rec := b.post(t, gone[0], first); rec.Code != http.StatusNotFound {
+			t.Fatalf("a used ID at the limit answered %d, want 404", rec.Code)
+		}
+
+		time.Sleep(sessionIDLifetime + 2*time.Second)
+		synctest.Wait()
+		b.srv.mu.Lock()
+		n := b.srv.used.len()
+		b.srv.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%d used IDs remembered after they all expired", n)
+		}
+		s := b.open(t)
+		if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+			t.Fatalf("a first request once used IDs expired answered %d", rec.Code)
+		}
+		<-b.conns
+	})
+}
+
+// Pruning visits only the IDs that have expired, however many are held.
+func TestPruningVisitsOnlyExpiredIDs(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	u := newUsedIDs(1_000_000, t0)
+	for i := range 100_000 {
+		u.add(fmt.Sprintf("later-%d", i), t0.Add(time.Hour))
+	}
+	for i := range 10 {
+		u.add(fmt.Sprintf("soon-%d", i), t0.Add(time.Second))
+	}
+	if visited := u.prune(t0.Add(5 * time.Second)); visited != 10 {
+		t.Fatalf("pruning visited %d IDs, want only the 10 that expired", visited)
+	}
+	if u.len() != 100_000 || u.has("soon-3") || !u.has("later-3") {
+		t.Fatalf("after pruning: %d IDs, soon-3 %v, later-3 %v", u.len(), u.has("soon-3"), u.has("later-3"))
+	}
+	if visited := u.prune(t0.Add(10 * time.Second)); visited != 0 {
+		t.Fatalf("a prune with nothing expired visited %d IDs", visited)
+	}
+}
+
+// The used-ID set is sized from the HTTPS carrier's own session limit, not
+// the listener's: a broker with room for 32768 WebSocket pipes does not keep
+// two million IDs for the HTTPS sessions it never has.
+func TestUsedIDLimitScalesWithTheHTTPSSessionLimit(t *testing.T) {
+	for _, tc := range []struct{ maxSessions, want int }{{DefaultMaxSessions, 100_000}, {10_000, 640_000}} {
+		if got := usedIDLimit(tc.maxSessions); got != tc.want {
+			t.Errorf("usedIDLimit(%d) = %d, want %d", tc.maxSessions, got, tc.want)
+		}
+	}
+	s := Handler(ServerConfig{Admission: wscarrier.Admission{MaxSessions: wscarrier.DefaultMaxSessions, Done: make(chan struct{})}})
+	if s.used.max != 100_000 {
+		t.Fatalf("a handler on a listener of %d sessions keeps %d IDs, want 100000 from its own %d", wscarrier.DefaultMaxSessions, s.used.max, DefaultMaxSessions)
+	}
+}
+
+// Concurrent first requests for one ID make one session and take one slot; a
+// first request refused a slot leaves nothing behind, and the same ID works
+// once a slot is free.
+func TestConcurrentFirstRequestsMakeOneSession(t *testing.T) {
+	b := newBubbleServer()
+	defer close(b.done)
+	go func() {
+		for range b.conns {
+		}
+	}()
+	first := ackParams{limit: DefaultWindow}.frame()
+	for range 200 {
+		s := b.open(t)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() { defer wg.Done(); b.post(t, s, first) }()
+		}
+		wg.Wait()
+	}
+	if b.srv.Sessions() != 200 || b.held.Load() != 200 {
+		t.Fatalf("200 IDs, 8 concurrent first requests each: %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
+	}
+	b.refuse.Store(true)
+	s := b.open(t)
+	if rec := b.post(t, s, first); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a first request with no slot free answered %d", rec.Code)
+	}
+	b.srv.mu.Lock()
+	used := b.srv.used.has(s.path[len(wscarrier.DefaultPath)+1:])
+	b.srv.mu.Unlock()
+	if used || b.held.Load() != 200 {
+		t.Fatalf("a first request refused a slot left used=%v, %d slots", used, b.held.Load())
+	}
+	b.refuse.Store(false)
+	if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+		t.Fatalf("the same ID once a slot is free answered %d", rec.Code)
+	}
+}
+
+// A first request after the listener closed leaves no session or slot behind.
+func TestFirstRequestAfterTheListenerClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		s := b.open(t)
+		close(b.done)
+		synctest.Wait()
+		b.post(t, s, ackParams{limit: DefaultWindow}.frame())
+		synctest.Wait()
+		if b.srv.Sessions() != 0 || b.held.Load() != 0 {
+			t.Fatalf("a first request after the listener closed left %d sessions, %d slots", b.srv.Sessions(), b.held.Load())
+		}
+	})
+}
+
+// Without a token a session holds a place among those not yet authorized from
+// its first request until its peer is authorized, it closes (its probation
+// ran out, say), or the listener closes -- exactly once -- and a first request
+// that finds no place free waits (503, Retry-After) without a slot.
+func TestSessionsNotYetAuthorizedAreCountedExactly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleServer()
+		first := ackParams{limit: DefaultWindow}.frame()
+		start := func() *pipe {
+			t.Helper()
+			s := b.open(t)
+			if rec := b.post(t, s, first); rec.Code != http.StatusOK {
+				t.Fatalf("a first request answered %d", rec.Code)
+			}
+			return (<-b.conns).(*pipe)
+		}
+		check := func(why string, want int64) {
+			t.Helper()
+			synctest.Wait()
+			if got := b.unauth.Load(); got != want {
+				t.Fatalf("%s: %d places held, want %d", why, got, want)
+			}
+		}
+
+		p := start()
+		check("a session not yet authorized", 1)
+		p.Authorize()
+		p.Authorize()
+		check("authorized (twice)", 0)
+
+		p = start()
+		_ = p.Close()
+		check("closed before it was authorized", 0)
+		p.Authorize()
+		check("authorized after it closed", 0)
+
+		b.full.Store(true)
+		slots := b.held.Load()
+		s := b.open(t)
+		rec := b.post(t, s, first)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("a first request with no place free answered %d (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		if b.held.Load() != slots {
+			t.Fatalf("a refused first request took a slot: %d, was %d", b.held.Load(), slots)
+		}
+		b.full.Store(false)
+
+		start()
+		start()
+		check("two more", 2)
+		close(b.done)
+		check("the listener closed", 0)
+	})
 }

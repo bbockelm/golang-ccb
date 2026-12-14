@@ -46,6 +46,11 @@ const (
 	statLockoutRefusals
 	statLockoutRefusalsObserved
 	statUpstreamReconnects
+	statTierRefusals
+	statASNBudgetRefusals
+	statASNBudgetShrinks
+	statHTTPSAllowanceRefusals
+	statHTTPSAllowanceResets
 	numStats
 )
 
@@ -71,6 +76,11 @@ var statNames = [numStats]string{
 	statLockoutRefusals:         "CCBLockoutRefusals",
 	statLockoutRefusalsObserved: "CCBLockoutRefusalsObserved",
 	statUpstreamReconnects:      "CCBUpstreamReconnects",
+	statTierRefusals:            "CCBUnknownShareRefusals",
+	statASNBudgetRefusals:       "CCBASNBudgetRefusals",
+	statASNBudgetShrinks:        "CCBASNBudgetShrinks",
+	statHTTPSAllowanceRefusals:  "CCBHTTPSAllowanceRefusals",
+	statHTTPSAllowanceResets:    "CCBHTTPSAllowanceResets",
 }
 
 // gaugeID names a gauge.
@@ -83,6 +93,7 @@ const (
 	gaugeStreamingHandshakesActive
 	gaugeOutboundActive
 	gaugeCarriersConnected
+	gaugePendingBytes
 	numGauges
 )
 
@@ -93,6 +104,7 @@ var gaugeNames = [numGauges]string{
 	gaugeStreamingHandshakesActive: "CCBStreamingHandshakesActive",
 	gaugeOutboundActive:            "CCBOutboundActive",
 	gaugeCarriersConnected:         "CCBCarriersConnected",
+	gaugePendingBytes:              "CCBPendingBytes",
 }
 
 // The recent window's defaults, HTCondor's STATISTICS_WINDOW_SECONDS and
@@ -513,6 +525,7 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttr("CCBLockoutsActiveObserved", int64(observed))
 	ad.InsertAttrString("CCBLockoutMode", string(s.limits.rep.currentMode()))
 	s.publishASNTable(ad)
+	s.publishPriorities(ad)
 
 	if hops := s.cfg.nextHops(); len(hops) > 0 {
 		pub := make([]string, len(hops))

@@ -84,8 +84,12 @@ type srcState struct {
 	tracks [numTracks]trackState
 	// liveRegs counts the registrations the source holds; lastVouch is when
 	// one last ended or the source last ran a command as a real identity.
-	liveRegs   int
-	lastVouch  time.Time
+	liveRegs  int
+	lastVouch time.Time
+	// lastReal is when the source last ran a command as a real identity
+	// (vouches), which a registration alone does not show: its identity is
+	// whatever the pool's policy accepts, CLAIMTOBE included.
+	lastReal   time.Time
 	vouchNoted time.Time // the last "would lock out, vouched" record
 }
 
@@ -115,6 +119,11 @@ type ban struct {
 	// log lines and records; a reload of the prefix-to-AS table does not
 	// change them.
 	asns []uint32
+	// tier is the tier addr's block was in when the lockout started, and
+	// asnShrink the level the lockout shrank its ASN budget to, 0 for none
+	// (tiers.go).
+	tier      string
+	asnShrink int
 }
 
 // Journal record types for lockouts.
@@ -143,14 +152,21 @@ type reputation struct {
 	refusals *refusalLog
 	stats    *brokerStats // lockouts started and connections refused
 
-	mu          sync.Mutex
-	pol         *policy
-	journal     audit.AppRecorder
-	saturated   func() bool // the broker's own pending connections are high
+	mu      sync.Mutex
+	pol     *policy
+	journal audit.AppRecorder
+	// saturated reports the broker crowded for ep: a handshake from it cut
+	// off part-way is likelier the broker's doing.
+	saturated   func(ep endpoint) bool
 	sources     map[srcKey]*srcState
 	bans        map[banKey]*ban
 	pendingHits map[srcKey]time.Time // when a source last hit its pending cap
+	// classHits is when each class last hit its class-wide pending cap.
+	classHits map[string]time.Time
 
+	// lockedOut, if set, is told of each lockout as it starts, under the
+	// lock: see limiter.lockedOut.
+	lockedOut func(p *policy, a netip.Addr, source string, observed bool) (tier string, shrink int, fx func())
 	// orgs names the holders of ASNs in log lines; nil when there is no
 	// AS organizations table.
 	orgs atomic.Pointer[ASNOrgTable]
@@ -169,6 +185,7 @@ func newReputation(p *policy, log *slog.Logger, refusals *refusalLog) *reputatio
 		sources:     map[srcKey]*srcState{},
 		bans:        map[banKey]*ban{},
 		pendingHits: map[srcKey]time.Time{},
+		classHits:   map[string]time.Time{},
 		classScores: map[string]*[numTracks]int{},
 	}
 }
@@ -180,9 +197,8 @@ func (r *reputation) setJournal(j audit.AppRecorder) {
 	r.mu.Unlock()
 }
 
-// setSaturated sets how the broker reports its own pending connections as
-// high.
-func (r *reputation) setSaturated(f func() bool) {
+// setSaturated sets how the broker reports itself crowded for a source.
+func (r *reputation) setSaturated(f func(ep endpoint) bool) {
 	r.mu.Lock()
 	r.saturated = f
 	r.mu.Unlock()
@@ -303,6 +319,42 @@ func (r *reputation) levelOf(st *srcState, now time.Time) float64 {
 	return hi
 }
 
+// brokerCrowded reports whether the broker, rather than the peer at ep, may
+// be why ep's handshakes are slow: the broker's own pending connections are
+// high, or the source was at its pending cap within the minute -- the test
+// a saturable penalty uses.
+func (r *reputation) brokerCrowded(ep endpoint) bool {
+	if r.saturated != nil && r.saturated(ep) {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return false
+	}
+	t, hit := r.pendingHits[key]
+	return hit && time.Since(t) < time.Minute
+}
+
+// realVouched reports whether ep's source ran a command as a real identity
+// (not CLAIMTOBE, anonymous or unmapped; see vouches) within its class's
+// VouchTime.
+func (r *reputation) realVouched(ep endpoint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return false
+	}
+	st := r.sources[key]
+	if st == nil || st.lastReal.IsZero() {
+		return false
+	}
+	vt := r.pol.classify(st.addr).lim.VouchTime
+	return vt > 0 && time.Since(st.lastReal) <= vt
+}
+
 // vouchedLocked reports whether a source is immune to lockout: it holds a
 // registration, or held one or ran a command as a real identity within its
 // class's VouchTime.
@@ -358,7 +410,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	if weight <= 0 {
 		return nil
 	}
-	if p.saturable && r.saturated != nil && r.saturated() {
+	if p.saturable && r.saturated != nil && r.saturated(ep) {
 		return nil
 	}
 	// Carriers and address-less peers count toward their class's total, for
@@ -379,10 +431,8 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		// an enforced one would have refused it: neither extends the lockout.
 		return nil
 	}
-	if p.saturable {
-		if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
-			return nil
-		}
+	if p.saturable && r.crowdedLocked(key, now) {
+		return nil
 	}
 	cs[p.track] += weight
 	st := r.entry(key, ep.addr, true)
@@ -438,6 +488,7 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 		asns:     slices.Clone(r.pol.origins(ep.addr)),
 	}
 	var fx effects
+	demoted := r.noteLockedOut(b, key.source)
 	if old, ok := r.bans[bk]; ok {
 		// An expired lockout not yet swept: end it before the new one starts,
 		// so its record is not lost.
@@ -450,7 +501,33 @@ func (r *reputation) scoreLocked(ep endpoint, p penalty, now time.Time) effects 
 	} else {
 		r.stats.inc(statLockouts)
 	}
-	return append(fx, r.startEffect(b, reasons, details))
+	fx = append(fx, r.startEffect(b, reasons, details))
+	if demoted != nil {
+		fx = append(fx, demoted)
+	}
+	return fx
+}
+
+// noteLockedOut tells the lockedOut hook of b starting, and fills in the
+// tier and ASN budget it reports. It returns the demotion's log line and
+// record, if any.
+func (r *reputation) noteLockedOut(b *ban, source string) func() {
+	if r.lockedOut == nil {
+		return nil
+	}
+	var demoted func()
+	b.tier, b.asnShrink, demoted = r.lockedOut(r.pol, b.addr, source, b.observed)
+	return demoted
+}
+
+// crowdedLocked reports whether key's source, or its class, hit its pending
+// cap within the last minute.
+func (r *reputation) crowdedLocked(key srcKey, now time.Time) bool {
+	if t, hit := r.pendingHits[key]; hit && now.Sub(t) < time.Minute {
+		return true
+	}
+	t, hit := r.classHits[key.class]
+	return hit && now.Sub(t) < time.Minute
 }
 
 // banDuration is the strike'th lockout's length: BanTime doubled for every
@@ -523,6 +600,7 @@ func (r *reputation) admitLocked(ep endpoint, now time.Time) (effects, *LimitErr
 		Source: key.source,
 		Limit:  "until " + refuse.until.UTC().Format(time.RFC3339),
 		Track:  refuse.key.track.String(),
+		Until:  refuse.until,
 	}
 }
 
@@ -538,7 +616,9 @@ func (r *reputation) vouch(ep endpoint) {
 		return
 	}
 	if _, key, ok := r.source(ep); ok {
-		r.entry(key, ep.addr, false).lastVouch = time.Now()
+		st := r.entry(key, ep.addr, false)
+		st.lastVouch = time.Now()
+		st.lastReal = st.lastVouch
 	}
 }
 
@@ -583,6 +663,27 @@ func (r *reputation) pendingCapHit(ep endpoint) {
 		return
 	}
 	r.pendingHits[key] = time.Now()
+}
+
+// vouchedFor reports whether ep's source is vouched for now.
+func (r *reputation) vouchedFor(ep endpoint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, key, ok := r.source(ep)
+	if !ok {
+		return false
+	}
+	st := r.sources[key]
+	return st != nil && r.vouchedLocked(st, time.Now())
+}
+
+// classPendingCapHit notes that class hit its class-wide pending cap: for
+// the next minute, handshakes from its sources that time out or are cut off
+// are the class's crowding, as for pendingCapHit.
+func (r *reputation) classPendingCapHit(class string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.classHits[class] = time.Now()
 }
 
 // setPolicy installs a reconfigured policy. Scores, strikes and lockouts
@@ -659,6 +760,7 @@ func (r *reputation) setPolicy(p *policy) {
 func (st *srcState) merge(o *srcState) {
 	st.liveRegs += o.liveRegs
 	st.lastVouch = later(st.lastVouch, o.lastVouch)
+	st.lastReal = later(st.lastReal, o.lastReal)
 	st.vouchNoted = later(st.vouchNoted, o.vouchNoted)
 	for t := range numTracks {
 		a, b := &st.tracks[t], &o.tracks[t]
@@ -714,6 +816,11 @@ func (r *reputation) sweep(now time.Time) {
 	for key, t := range r.pendingHits {
 		if now.Sub(t) >= time.Minute {
 			delete(r.pendingHits, key)
+		}
+	}
+	for class, t := range r.classHits {
+		if now.Sub(t) >= time.Minute {
+			delete(r.classHits, class)
 		}
 	}
 	untracked, unenforced, scores := r.untracked, r.unenforced, r.classScores
@@ -780,6 +887,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 	start, until, strike, observed := b.start, b.until, b.strike, b.observed
 	mode := r.modeName(observed)
 	asns, orgs := b.asns, r.orgs.Load()
+	tier, shrink := b.tier, b.asnShrink
 	return func() {
 		summary := scoreSummary(t, reasons, details)
 		if log != nil {
@@ -787,8 +895,15 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 			if observed {
 				msg = "source would be locked out (observe mode)"
 			}
-			log.Warn(msg, withASN([]any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
-				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}, asns, orgs)...)
+			attrs := []any{"source", src, "class", class, "track", t.String(), "duration", until.Sub(start),
+				"until", until.UTC().Format(time.RFC3339), "strike", strike, "score", summary}
+			if tier != "" {
+				attrs = append(attrs, "tier", tier)
+			}
+			if shrink > 0 {
+				attrs = append(attrs, "asn_budget_halvings", shrink)
+			}
+			log.Warn(msg, withASN(attrs, asns, orgs)...)
 		}
 		if j == nil {
 			return
@@ -809,6 +924,12 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 		}
 		if len(details) > 0 {
 			e.Details[detailName(t)] = countsAd(details)
+		}
+		if tier != "" {
+			e.Details["Tier"] = tier
+		}
+		if shrink > 0 {
+			e.Details["ASNBudgetShrink"] = shrink
 		}
 		addASNDetail(e.Details, asns)
 		j.RecordApp(context.Background(), e)

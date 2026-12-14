@@ -6,7 +6,10 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // pipe is the byte-stream state both ends share: a send buffer of data the peer
@@ -45,6 +48,119 @@ type pipe struct {
 	local, remote net.Addr
 	closeOnce     sync.Once
 	onClose       func()
+
+	// bodyLimit, on the broker's side, is the largest request body it accepts
+	// now; every ACK carries it. 0 on the client's side.
+	bodyLimit uint32
+	// authorized and onAuthorize: see Authorize.
+	authorized  atomic.Bool
+	onAuthorize func()
+	// ticket is the broker-side session's admission; nil on the client's side.
+	ticket *wscarrier.PipeTicket
+	// budget, on the broker's side, counts the bytes in sbuf and rbuf (see
+	// wscarrier.Budget): against the session's admission until its peer is
+	// authorized, then against the broker's budget for authorized sessions;
+	// nil otherwise. It is called with mu held.
+	budget wscarrier.Budget
+	// windowCap, if set, bounds the window: the broker's window for an
+	// authorized session, which shrinks as authorized sessions together
+	// hold more (Server.authorizedWindow). It is called with mu held.
+	windowCap func() uint64
+	// budgetDone is set once the session has ended (dropBudget): nothing
+	// is counted for the pipe after that, even if it is authorized later.
+	budgetDone bool
+	// advertised is the highest receive limit this side has announced; the
+	// limit never goes below it, so a window that shrinks never takes back
+	// room the peer was given.
+	advertised uint64
+}
+
+// windowLocked is the window now. The caller holds p.mu.
+func (p *pipe) windowLocked() uint64 {
+	if p.windowCap != nil {
+		return min(p.window, p.windowCap())
+	}
+	return p.window
+}
+
+// useBudget moves what the pipe holds to b, and bounds its window by
+// windowCap from now on. After dropBudget it does nothing: a session
+// authorized after it ended must not count again.
+func (p *pipe) useBudget(b wscarrier.Budget, windowCap func() uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.budgetDone {
+		return
+	}
+	n := len(p.sbuf) + len(p.rbuf)
+	p.unhold(n)
+	p.budget = b
+	_ = p.hold(n)
+	p.windowCap = windowCap
+	p.notifyLocked()
+}
+
+// dropBudget returns what the pipe holds to its budget, which counts nothing
+// for it from then on: the session has ended.
+func (p *pipe) dropBudget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unhold(len(p.sbuf) + len(p.rbuf))
+	p.budget = nil
+	p.budgetDone = true
+}
+
+// hold reserves n bytes from the budget. The caller holds p.mu.
+func (p *pipe) hold(n int) error {
+	if p.budget == nil || n <= 0 {
+		return nil
+	}
+	return p.budget.Reserve(n)
+}
+
+// unhold releases n bytes to the budget. The caller holds p.mu.
+func (p *pipe) unhold(n int) {
+	if p.budget != nil && n > 0 {
+		p.budget.Release(n)
+	}
+}
+
+// Ticket is the session's admission; see wscarrier.Ticketed.
+func (p *pipe) Ticket() wscarrier.Ticket {
+	if p.ticket == nil {
+		return nil
+	}
+	return p.ticket.Ticket()
+}
+
+// Authorized reports whether the session's peer was authorized when it was
+// admitted (it presented a verified token). See carrier.Authorizer.
+func (p *pipe) Authorized() bool { return p.authorized.Load() }
+
+// Authorize is called once a command over the pipe is authorized; on the
+// broker's side it lifts the session to an authorized peer's window and
+// request-body limit. See carrier.Authorizer.
+func (p *pipe) Authorize() {
+	if p.authorized.CompareAndSwap(false, true) && p.onAuthorize != nil {
+		p.onAuthorize()
+	}
+}
+
+// lift raises the window and the request-body limit, announced from the next
+// ACK on.
+func (p *pipe) lift(window uint64, bodyLimit uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.window = max(p.window, window)
+	p.bodyLimit = max(p.bodyLimit, bodyLimit)
+	p.notifyLocked()
+}
+
+// requestLimit is the largest request body the broker side accepts now.
+func (p *pipe) requestLimit() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return int64(p.bodyLimit)
 }
 
 func newPipe(window, peerWindow uint64, local, remote net.Addr) *pipe {
@@ -87,6 +203,7 @@ func (p *pipe) Read(b []byte) (int, error) {
 		}
 		if len(p.rbuf) > 0 {
 			n := copy(b, p.rbuf)
+			p.unhold(n)
 			p.rbuf = p.rbuf[n:]
 			if len(p.rbuf) == 0 {
 				p.rbuf = nil
@@ -125,8 +242,12 @@ func (p *pipe) Write(b []byte) (int, error) {
 			p.mu.Unlock()
 			return total, err
 		}
-		if room := int(p.window) - len(p.sbuf); room > 0 {
+		if room := int(p.windowLocked()) - len(p.sbuf); room > 0 {
 			n := min(room, len(b))
+			if err := p.hold(n); err != nil {
+				p.mu.Unlock()
+				return total, err
+			}
 			p.sbuf = append(p.sbuf, b[:n]...)
 			b = b[n:]
 			total += n
@@ -152,6 +273,7 @@ func (p *pipe) Close() error {
 		p.mu.Lock()
 		p.closed = true
 		p.closing = true
+		p.unhold(len(p.rbuf))
 		p.rbuf = nil
 		p.notifyLocked()
 		p.mu.Unlock()
@@ -233,6 +355,7 @@ func (p *pipe) onAck(a ackParams) error {
 	}
 	changed := false
 	if a.recvd > p.sbase {
+		p.unhold(int(a.recvd - p.sbase))
 		p.sbuf = p.sbuf[a.recvd-p.sbase:]
 		if len(p.sbuf) == 0 {
 			p.sbuf = nil
@@ -253,15 +376,16 @@ func (p *pipe) onAck(a ackParams) error {
 // onData stores data that starts at offset off. Bytes already received are
 // dropped, as are bytes past the local limit; data that starts past what has
 // been received leaves a gap, and is dropped whole for the peer to send again.
-func (p *pipe) onData(off uint64, b []byte) {
+// It fails, storing nothing, when the budget refuses the bytes.
+func (p *pipe) onData(off uint64, b []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.err != nil || off > p.rrecvd {
-		return
+		return nil
 	}
 	skip := p.rrecvd - off
 	if skip >= uint64(len(b)) {
-		return
+		return nil
 	}
 	b = b[skip:]
 	room := p.limitLocked() - p.rrecvd
@@ -269,13 +393,17 @@ func (p *pipe) onData(off uint64, b []byte) {
 		b = b[:room]
 	}
 	if len(b) == 0 {
-		return
+		return nil
 	}
 	if !p.closed {
+		if err := p.hold(len(b)); err != nil {
+			return err
+		}
 		p.rbuf = append(p.rbuf, b...)
 	}
 	p.rrecvd += uint64(len(b))
 	p.notifyLocked()
+	return nil
 }
 
 // onFin records the peer's FIN: Read reports EOF once every byte before off
@@ -290,14 +418,16 @@ func (p *pipe) onFin(off uint64) {
 }
 
 func (p *pipe) limitLocked() uint64 {
-	return p.rrecvd - uint64(len(p.rbuf)) + p.window
+	return max(p.rrecvd-uint64(len(p.rbuf))+p.windowLocked(), p.advertised)
 }
 
 // ackState is this side's receive state, for an ACK or a POLL.
 func (p *pipe) ackState() ackParams {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return ackParams{recvd: p.rrecvd, limit: p.limitLocked()}
+	limit := p.limitLocked()
+	p.advertised = limit
+	return ackParams{recvd: p.rrecvd, limit: limit, maxBody: p.bodyLimit}
 }
 
 // fail ends the pipe with err. The first failure wins.
