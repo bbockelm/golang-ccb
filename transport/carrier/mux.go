@@ -343,7 +343,7 @@ type MuxListener struct {
 }
 
 // NewMuxListener starts serving yamux sessions over inner. It takes ownership of
-// inner and closes it on Close.
+// inner, and of the pipes it accepts, and closes them on Close.
 func NewMuxListener(inner net.Listener, opts ...MuxOption) *MuxListener {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &MuxListener{
@@ -396,6 +396,8 @@ func (l *MuxListener) acceptPipes() {
 func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID uint64, m *meter) {
 	defer l.wg.Done()
 	defer sess.Close()
+	// The listener's Close ends the session, which nothing else would.
+	defer context.AfterFunc(l.ctx, func() { _ = sess.Close() })()
 	if l.hooks.Open != nil {
 		l.hooks.Open(pipeID)
 	}
@@ -588,6 +590,7 @@ func (l *MuxListener) Accept() (net.Conn, error) {
 	}
 }
 
+// Close stops accepting, and closes every pipe and the streams over it.
 func (l *MuxListener) Close() error {
 	l.closeOnce.Do(func() {
 		l.cancel()

@@ -117,10 +117,27 @@ func sshCarrierBroker(t *testing.T, srv *sshtest.Server, extra func(*SSHCarrierC
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = s.Serve(ctx, ln) }()
+	serveForTest(t, s, ln)
 	return ln.Addr().String(), s
+}
+
+// serveForTest serves s on ln until the test ends, and checks that its carrier
+// pipe ends with it rather than running on into later tests.
+func serveForTest(t *testing.T, s *Server, ln net.Listener) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		deadline := time.Now().Add(10 * time.Second)
+		for carrierPipeCount(s) > 0 {
+			if time.Now().After(deadline) {
+				t.Error("the carrier pipe outlived its broker")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	go func() { _ = s.Serve(ctx, ln) }()
 }
 
 // The baseline: key authentication, the real binary staged and run as the far
@@ -211,9 +228,7 @@ func TestIntegrationProxyJump(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = s.Serve(ctx, ln) }()
+	serveForTest(t, s, ln)
 
 	waitForStagedHelper(t, s)
 }
