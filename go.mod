@@ -7,7 +7,7 @@ require (
 	github.com/bbockelm/golang-ccb/asn v0.8.2
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
-	github.com/htcondor/cedar v0.7.27
+	github.com/htcondor/cedar v0.7.28
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
