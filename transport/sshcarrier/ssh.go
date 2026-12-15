@@ -28,6 +28,11 @@ const (
 	// settleGrace bounds the wait at end-of-stream for the remote command's
 	// exit status.
 	settleGrace = time.Second
+	// closeGrace bounds how long closing a session waits for its close message
+	// to be written. Writing it to a working link only copies a few bytes to
+	// the socket buffer; a link that has not taken them in this long is
+	// stalled.
+	closeGrace = time.Second
 )
 
 // Config describes the SSH session that carries the tunnel.
@@ -442,16 +447,35 @@ func dialThroughJumps(
 			}
 			return nil, fmt.Errorf("sshcarrier: reaching jump host %s: %w", hop, err)
 		}
-		// The previous client stays alive underneath: closing it would close
-		// the channel this one runs over. Closing the outermost client tears
-		// the whole chain down, which is what the carrier does on Close.
+		// The previous client stays alive underneath, carrying this one, and
+		// closes with it (see hopConn). So closing the last client closes
+		// every one before it.
 		client = next
 	}
 	return client, nil
 }
 
+// hopConn is a connection forwarded through a jump host. It owns the client it
+// runs over, so that whatever closes the next client -- its holder, a failed
+// handshake, or its own connection ending -- closes the jump host's too.
+type hopConn struct {
+	net.Conn
+	through *ssh.Client
+	once    sync.Once
+	err     error
+}
+
+// Close closes the jump host's connection, and the forwarded channel with it.
+// It does not close the channel first: that is a write, which a stalled link
+// would block.
+func (c *hopConn) Close() error {
+	c.once.Do(func() { c.err = c.through.Close() })
+	return c.err
+}
+
 // dialVia opens a connection to hop over an existing client's forwarded
-// channel.
+// channel. The new client owns through, and closes it when it closes; on an
+// error the caller still has to.
 func dialVia(
 	ctx context.Context,
 	through *ssh.Client,
@@ -460,10 +484,11 @@ func dialVia(
 	clientCfg func(string) *ssh.ClientConfig,
 	where string,
 ) (*ssh.Client, error) {
-	raw, err := through.DialContext(ctx, "tcp", hop)
+	fwd, err := through.DialContext(ctx, "tcp", hop)
 	if err != nil {
 		return nil, fmt.Errorf("sshcarrier: forwarding to %s: %w", hop, err)
 	}
+	raw := &hopConn{Conn: fwd, through: through}
 	var offered ssh.PublicKey
 	cc := clientCfg(user)
 	cc.HostKeyCallback = capturingHostKey(hostKey, &offered)

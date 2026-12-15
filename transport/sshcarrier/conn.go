@@ -115,13 +115,14 @@ func (c *sessionConn) CloseWrite() error {
 	return c.w.Close()
 }
 
-// Close ends the session and the connection under it, and with them a Write
-// waiting for the far side to read. It sends no EOF of its own: closing the
-// channel ends the command's stdin too.
+// Close ends the session and the connection under it, and with them a Write in
+// flight. It sends no EOF of its own: closing the channel ends the command's
+// stdin too. On a stalled link it gives up on telling the far side after
+// closeGrace, and drops the connection.
 func (c *sessionConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.set()
-		errs := []error{c.sess.Close(), c.client.Close()}
+		errs := []error{closeSession(c.sess), c.client.Close()}
 		// A session that has already ended reports io.EOF from Close; that is
 		// the ordinary path, not a failure worth returning.
 		kept := errs[:0]
@@ -133,6 +134,20 @@ func (c *sessionConn) Close() error {
 		c.closeErr = errors.Join(kept...)
 	})
 	return c.closeErr
+}
+
+// closeSession closes sess, waiting at most closeGrace. Closing writes a
+// message to the link, so on a stalled one it blocks until the client under it
+// is closed, which the caller must then do.
+func closeSession(sess *ssh.Session) error {
+	done := make(chan error, 1)
+	go func() { done <- sess.Close() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(closeGrace):
+		return errors.New("sshcarrier: the link is stalled; the far side was not told of the close")
+	}
 }
 
 func (c *sessionConn) LocalAddr() net.Addr  { return c.addr }
