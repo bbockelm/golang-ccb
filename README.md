@@ -170,6 +170,11 @@ it: the daemon registers at startup and advertises a contact through it.
 CCB_ADDRESS = ccb.example.org:9618
 ```
 
+An address with a shared-port id, such as `ccb.example.org:9618?sock=collector3`
+for a CCB hosted in a collector behind `condor_shared_port`, reaches the broker
+on its own port too, whatever the id. Machines already configured that way need
+no change when the broker takes the CCB's place.
+
 If several of these machines share a private network and should reach *each
 other* directly rather than through the broker, give them a common
 `PRIVATE_NETWORK_NAME`; daemons that agree on it use their private addresses

@@ -735,6 +735,11 @@ func New(cfg Config) (*Server, error) {
 	s.srv = cedarserver.New(cfg.Security)
 	s.srv.Authorizer = cfg.Authorizer
 	s.srv.AdmitConnection = s.AdmitConnection
+	// A client given the broker's address with ?sock= (as for a CCB behind
+	// condor_shared_port) sends SHARED_PORT_CONNECT first. Every id reaches
+	// this broker, so a pool's CCB addresses keep working when it replaces a
+	// collector-hosted CCB.
+	s.srv.AcceptSharedPortID = func(string) bool { return true }
 	pending := pendingSaturated(s.srv)
 	lim.rep.setSaturated(func(ep endpoint) bool { return pending() || lim.pendingBytesExcused(ep) })
 	// A pending connection's CEDAR frame buffers count against its source's
