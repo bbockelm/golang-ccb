@@ -134,6 +134,7 @@ func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn,
 	req := &request{id: reqID, connectID: connectID, replyCh: make(chan replyResult, 1)}
 	s.requests[reqID] = req
 	s.mu.Unlock()
+	rt.assigned(reqID)
 	defer func() {
 		s.mu.Lock()
 		delete(s.requests, reqID)
@@ -158,6 +159,7 @@ func (s *Server) handleStandardRequest(ctx context.Context, c *cedarserver.Conn,
 	select {
 	case res := <-req.replyCh:
 		rt.result().Await = time.Since(forwarded)
+		rt.answered(res)
 		if res.success {
 			err := s.replySuccess(ctx, c, false)
 			if err == nil {

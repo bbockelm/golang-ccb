@@ -302,24 +302,41 @@ func (s *Server) remoteTrace(ctx context.Context, t rpctrace.TraceContext, trust
 }
 
 // requestTrace accumulates one request's RequestResult, for the Request hook,
-// the request's app.ccb.request record and the broker's statistics. The
-// request's handler owns it, so an untraced request allocates nothing for
+// the request's app.ccb.request record, the broker's statistics and its log.
+// The request's handler owns it, so an untraced request allocates nothing for
 // it. A nil *requestTrace records nothing, and every method is a no-op on
 // it. It is used from the request's own goroutine only.
 type requestTrace struct {
 	finish func(RequestResult) // nil when untraced
 	audit  *requestAudit       // nil when not recorded
 	stats  *brokerStats        // nil when the broker keeps none
+	log    *resultLog          // nil when not logged
 	op     string
 	res    RequestResult
 	done   bool
+
+	// For the log.
+	remote   string // the requester's address
+	id       uint64 // the request id sent to the target, once assigned
+	answer   string // what the target reported, for a standard request
+	reason   string // what was malformed, or the error the target gave
+	limitErr error
 }
+
+// What a target reported about a standard request, for requestTrace.answer.
+const (
+	answerConnected = "connected"
+	answerFailed    = "failed"
+)
 
 // traceRequest starts tracing, recording and counting a request in rt,
 // returning the context to serve it under. c is nil for a relay hop, which
 // arrived on no command.
 func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Conn, rt *requestTrace) context.Context {
-	*rt = requestTrace{stats: s.stats, op: op}
+	*rt = requestTrace{stats: s.stats, log: s.results, op: op}
+	if c != nil {
+		rt.remote = c.RemoteAddr
+	}
 	if tr := s.cfg.Tracing; tr != nil && tr.Request != nil {
 		r := TracedRequest{Op: op}
 		if c != nil {
@@ -356,21 +373,47 @@ func (rt *requestTrace) end(o TraceOutcome) {
 		rt.audit.record(rt.res)
 	}
 	rt.stats.requestEnded(rt.op, &rt.res)
+	rt.log.record(rt)
+}
+
+// assigned records the id the request was forwarded to its target under.
+func (rt *requestTrace) assigned(id uint64) {
+	if rt != nil {
+		rt.id = id
+	}
+}
+
+// answered records the target's report on a standard request.
+func (rt *requestTrace) answered(res replyResult) {
+	if rt == nil {
+		return
+	}
+	if res.success {
+		rt.answer = answerConnected
+		return
+	}
+	rt.answer, rt.reason = answerFailed, res.errMsg
 }
 
 // malformed ends a request the broker could not act on, naming what was
 // wrong with it for the record.
 func (rt *requestTrace) malformed(reason string) {
-	if rt != nil && !rt.done && rt.audit != nil {
-		rt.audit.reason = reason
+	if rt != nil && !rt.done {
+		rt.reason = reason
+		if rt.audit != nil {
+			rt.audit.reason = reason
+		}
 	}
 	rt.end(TraceBadRequest)
 }
 
 // limited ends a request a rate limit or cap refused; err says which.
 func (rt *requestTrace) limited(err error) {
-	if rt != nil && !rt.done && rt.audit != nil {
-		rt.audit.limitErr = err
+	if rt != nil && !rt.done {
+		rt.limitErr = err
+		if rt.audit != nil {
+			rt.audit.limitErr = err
+		}
 	}
 	rt.end(TraceLimited)
 }
@@ -391,7 +434,11 @@ func (rt *requestTrace) asked(requested, name, returnAddr, route string, streami
 // relayFor records a relay hop's requester: the outer broker that forwarded
 // it (peer), and who that broker said the connection is for.
 func (rt *requestTrace) relayFor(peer string, meta ccb.InboundMeta) {
-	if rt == nil || rt.audit == nil {
+	if rt == nil {
+		return
+	}
+	rt.remote = peer
+	if rt.audit == nil {
 		return
 	}
 	a := rt.audit

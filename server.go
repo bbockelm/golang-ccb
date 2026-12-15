@@ -467,6 +467,7 @@ type UpstreamConfig struct {
 type Server struct {
 	cfg      Config
 	log      *slog.Logger
+	results  *resultLog
 	srv      *cedarserver.Server
 	outbound outboundTransport // how an outbound proxy reaches a target (direct dial or next-hop CCB)
 
@@ -656,6 +657,7 @@ func New(cfg Config) (*Server, error) {
 		limits:           lim,
 		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource, !cfg.CarrierPipeProbationOff),
 		stats:            st,
+		results:          &resultLog{log: cfg.Logger},
 		cfg:              cfg,
 		log:              cfg.Logger,
 		targets:          map[uint64]*target{},
