@@ -54,6 +54,11 @@ type sessionConn struct {
 	// thing it is reporting on.
 	settle func()
 
+	// writeMu keeps CloseWrite out of a Write in flight: an ssh.Channel does
+	// not allow the two at once. Close must not take it, because closing the
+	// channel is what ends a Write waiting for the far side to read.
+	writeMu sync.Mutex
+
 	closeOnce sync.Once
 	closeErr  error
 	closed    atomicBool
@@ -65,7 +70,9 @@ func (c *sessionConn) Read(p []byte) (int, error) {
 }
 
 func (c *sessionConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
 	n, err := c.w.Write(p)
+	c.writeMu.Unlock()
 	return n, c.filter(err)
 }
 
@@ -101,13 +108,20 @@ func (c *sessionConn) filter(err error) error {
 
 // CloseWrite ends this side's sending without disturbing what is still
 // arriving. Closing the session's stdin is an EOF on the channel, not a
-// teardown.
-func (c *sessionConn) CloseWrite() error { return c.w.Close() }
+// teardown. It waits for a Write in flight.
+func (c *sessionConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.w.Close()
+}
 
+// Close ends the session and the connection under it, and with them a Write
+// waiting for the far side to read. It sends no EOF of its own: closing the
+// channel ends the command's stdin too.
 func (c *sessionConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.set()
-		errs := []error{c.w.Close(), c.sess.Close(), c.client.Close()}
+		errs := []error{c.sess.Close(), c.client.Close()}
 		// A session that has already ended reports io.EOF from Close; that is
 		// the ordinary path, not a failure worth returning.
 		kept := errs[:0]
