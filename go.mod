@@ -7,14 +7,14 @@ require (
 	github.com/bbockelm/golang-ccb/asn v0.8.2
 	github.com/coder/websocket v1.8.16
 	github.com/hashicorp/yamux v0.1.2
-	github.com/htcondor/cedar v0.7.26
+	github.com/htcondor/cedar v0.7.27-0.20261215022908-f1771e6c151d
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.51.0
-	golang.org/x/term v0.48.0
+	golang.org/x/term v0.49.0
 	golang.org/x/time v0.16.0
 )
 
@@ -49,7 +49,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
 	google.golang.org/grpc v1.85.0 // indirect
@@ -64,5 +64,5 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/pkg/errors v0.9.1 // indirect
-	golang.org/x/crypto v0.60.0
+	golang.org/x/crypto v0.61.0
 )

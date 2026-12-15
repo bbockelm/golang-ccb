@@ -38,16 +38,22 @@ func TestGoCCBUnderCondorMaster(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy  string
 		privateSchedd bool
+		sock          string
 	}{
-		{"integrity", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = OPTIONAL", false},
-		{"encryption", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED", false},
-		{"schedccb", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED\nSEC_DEFAULT_CRYPTO_METHODS = AES, BLOWFISH, 3DES", true},
+		{"integrity", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = OPTIONAL", false, ""},
+		{"encryption", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED", false, ""},
+		{"schedccb", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED\nSEC_DEFAULT_CRYPTO_METHODS = AES, BLOWFISH, 3DES", true, ""},
+		{"sock", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED", false, "collector3"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { testGoCCBUnderCondorMaster(t, tc.policy, tc.privateSchedd) })
+		t.Run(tc.name, func(t *testing.T) { testGoCCBUnderCondorMaster(t, tc.policy, tc.privateSchedd, tc.sock) })
 	}
 }
 
-func testGoCCBUnderCondorMaster(t *testing.T, policy string, privateSchedd bool) {
+// testGoCCBUnderCondorMaster runs the pool. A non-empty sock gives the
+// startd the broker's address with ?sock=<sock>, as glideins are given a
+// CCB behind condor_shared_port: the startd sends SHARED_PORT_CONNECT to
+// the broker's own port before registering.
+func testGoCCBUnderCondorMaster(t *testing.T, policy string, privateSchedd bool, sock string) {
 	if _, err := exec.LookPath("condor_master"); err != nil {
 		t.Skip("condor_master not found in PATH, skipping integration test")
 	}
@@ -82,6 +88,10 @@ func testGoCCBUnderCondorMaster(t *testing.T, policy string, privateSchedd bool)
 	collectorPort := freePort(t)
 	ccbPort := freePort(t)
 	ccbAddr := fmt.Sprintf("127.0.0.1:%d", ccbPort)
+	startdCCBAddr := ccbAddr
+	if sock != "" {
+		startdCCBAddr += "?sock=" + sock
+	}
 
 	extra := fmt.Sprintf(`
 # --- No shared port: give the collector a fixed, statically-nameable port ---
@@ -139,7 +149,7 @@ CONTINUE = TRUE
 PREEMPT = FALSE
 KILL = FALSE
 RUNBENCHMARKS = FALSE
-`, collectorPort, ccbBin, ccbAddr, ccbAddr, ccbAddr, policy, passwordDir, filepath.Join(passwordDir, "POOL"))
+`, collectorPort, ccbBin, ccbAddr, ccbAddr, startdCCBAddr, policy, passwordDir, filepath.Join(passwordDir, "POOL"))
 	if privateSchedd {
 		// The negotiator, on the default network, reaches the schedd only
 		// through the Go CCB.
