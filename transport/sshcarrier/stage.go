@@ -206,7 +206,7 @@ func upload(ctx context.Context, client *ssh.Client, remote string, body []byte)
 	if err != nil {
 		return fmt.Errorf("sshcarrier: opening a staging session: %w", err)
 	}
-	defer func() { _ = sess.Close() }()
+	defer func() { _ = closeSession(sess) }()
 
 	sess.Stdin = bytes.NewReader(body)
 	var errOut bytes.Buffer
@@ -231,7 +231,7 @@ func runCommand(ctx context.Context, client *ssh.Client, cmd string) (string, er
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = sess.Close() }()
+	defer func() { _ = closeSession(sess) }()
 	var out, errOut bytes.Buffer
 	sess.Stdout = &out
 	sess.Stderr = &errOut

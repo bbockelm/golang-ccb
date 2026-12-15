@@ -22,6 +22,8 @@ type testSSHServer struct {
 	hostKey   ssh.PublicKey
 	clientKey ssh.Signer
 	ln        net.Listener
+	// gone receives once for each client connection that has ended.
+	gone chan struct{}
 }
 
 func newTestSSHServer(t *testing.T, handle execHandler) *testSSHServer {
@@ -71,7 +73,7 @@ func newTestSSHServerWith(t *testing.T, handle execHandler, tweak func(*ssh.Serv
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &testSSHServer{addr: ln.Addr().String(), hostKey: hostPub, clientKey: clientSigner, ln: ln}
+	s := &testSSHServer{addr: ln.Addr().String(), hostKey: hostPub, clientKey: clientSigner, ln: ln, gone: make(chan struct{}, 16)}
 	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
@@ -80,7 +82,10 @@ func newTestSSHServerWith(t *testing.T, handle execHandler, tweak func(*ssh.Serv
 			if err != nil {
 				return
 			}
-			go serveConn(nc, cfg, handle)
+			go func() {
+				serveConn(nc, cfg, handle)
+				s.gone <- struct{}{}
+			}()
 		}
 	}()
 	return s
