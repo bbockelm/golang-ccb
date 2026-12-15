@@ -91,6 +91,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 
 	s.mu.Lock()
 	s.nextReq++
+	rt.assigned(s.nextReq)
 	reqID := fmt.Sprintf("%d", s.nextReq)
 	sess := &proxySession{
 		connectID:     connectID,

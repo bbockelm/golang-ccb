@@ -258,7 +258,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 |---|---|---|
 | `CCB` | — | path to the binary, for `condor_master` |
 | `CCB_ARGS` | — | `-listen <addr>` and `-public <host:port>` (see below) |
-| `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs |
+| `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs. `CCB_DEBUG = general:debug` adds a `request finished` line with each request's result, at most 20 every 10 seconds; a `request results omitted` line counts the rest |
 | `ENABLE_CCB_SERVER` | `True` | set `False` on the collector so the pool has one broker |
 | `CCB_ADVERTISE` | `true`; `false` on an inside broker | send the broker's ad to the collector ([docs/MONITORING.md](docs/MONITORING.md)) |
 
