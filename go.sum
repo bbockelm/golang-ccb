@@ -1,5 +1,5 @@
-github.com/PelicanPlatform/classad v0.54.1 h1:9vmdgovAWb+YqRpMqkhvXAygpq5M9EgBhBOjlO/iQek=
-github.com/PelicanPlatform/classad v0.54.1/go.mod h1:PEBQZp1N+KqUcAPMWhHqdCq+P5OSEYT2V14SeiXVM04=
+github.com/PelicanPlatform/classad v0.55.0 h1:GyyuOg7SPaZmoTsF1coaAW1CXn9+nflHZm5bX5bm/kw=
+github.com/PelicanPlatform/classad v0.55.0/go.mod h1:PEBQZp1N+KqUcAPMWhHqdCq+P5OSEYT2V14SeiXVM04=
 github.com/bbockelm/golang-ccb/asn v0.8.2 h1:4i4YbQh/14On21NLVHPGA2F0uXm0jxY+uwFGlIEiRMQ=
 github.com/bbockelm/golang-ccb/asn v0.8.2/go.mod h1:HDkp0TPESC2+do8M2EGx+S5Rt36RoL0fu6+scdKE2NA=
 github.com/bbockelm/gosssd v0.0.4 h1:VfPc8eqINew99vwq3+si4FC+tpcauXrSntGmaii4zqY=
@@ -42,10 +42,10 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
 github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
-github.com/htcondor/cedar v0.7.27-0.20261215022908-f1771e6c151d h1:ag5M+RYHBsc7lwebrqs4S2w/e6i1zOB/JOOq7kdUHxs=
-github.com/htcondor/cedar v0.7.27-0.20261215022908-f1771e6c151d/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
-github.com/htcondor/golang-htcondor v0.32.0 h1:w1wmtjq9OHrpabZOW9BPlz2wxTbbIEbREpdx4C353VA=
-github.com/htcondor/golang-htcondor v0.32.0/go.mod h1:rgm+PjHgWt2oVzHOnfZGBa3Q+W22X3W95K+AsTTZtuQ=
+github.com/htcondor/cedar v0.7.27 h1:Bg9lPtzjyR0aLipY98bvfL5zUErvKzUxCu1fR7f6Leo=
+github.com/htcondor/cedar v0.7.27/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
+github.com/htcondor/golang-htcondor v0.37.0 h1:svo6VXy93awrhf6g5+e0zCmF3qKJEKuLEUnTnwtPSVU=
+github.com/htcondor/golang-htcondor v0.37.0/go.mod h1:LkCPE8QbSAchNO/CQsVFg9isGBMC8UGUZpY14UvAEFw=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
 github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
 github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=
