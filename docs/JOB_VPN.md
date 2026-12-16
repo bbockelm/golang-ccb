@@ -18,15 +18,17 @@ running.
 
 ## 1. The exit
 
-On the outside broker:
+The exit is the outside broker the execution points already use for HTCondor's
+own connections ([ADMIN_TUNNELING.md §4.1](ADMIN_TUNNELING.md#41-the-outside-broker)).
+Add to its configuration, which has `CCB_OUTBOUND_PROXY = true` already:
 
 ```
-CCB_OUTBOUND_PROXY = true
-CCB_VPN_EXIT       = true
+CCB_VPN_EXIT = true
 ```
 
-Jobs then reach every public IPv4 address. `CCB_OUTBOUND_TARGET_ALLOWLIST` does
-not apply to them, and is still all that daemons may reach.
+Jobs then reach every public IPv4 address but the broker's own.
+`CCB_OUTBOUND_TARGET_ALLOWLIST` does not apply to them, and is still all that
+daemons may reach. These knobs are read when the broker starts:
 
 | Knob | Meaning |
 |---|---|
@@ -44,8 +46,16 @@ What the list does not name is refused once there is a list, and besides that:
 - The broker's own addresses are refused unless an entry is exactly that
   address.
 
-An entry that does not parse, in either list, stops the broker from starting. A name cannot be
-an allowed address: the exit sees addresses only.
+An entry that does not parse, in either list, stops the broker from starting. A
+name cannot be an allowed address: the exit sees addresses only.
+
+The broker's own addresses are those of its host's interfaces and the one in
+`-public`. An address it is reached at that is neither, such as a load
+balancer's or a NAT's, is not known to it.
+
+Jobs' connections come from the broker's address, as the pool's do. A service
+that trusts that address trusts every job, and the pool's other hosts are within
+reach of jobs where they have public addresses.
 
 Any peer authorized to use the broker as an outbound proxy (`ALLOW_DAEMON`) can
 send it jobs' traffic. An outside broker without `CCB_VPN_EXIT`, or too old to
@@ -54,6 +64,21 @@ have it, refuses that traffic, and jobs are told so when they start.
 A tunnel whose broker is not authorized is limited to
 `CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` connections and closed after
 `CCB_CARRIER_PIPE_PROBATION`, so the two brokers must authenticate.
+
+### What jobs may use of it
+
+Jobs' connections are counted apart from the pool's own, and get at most half of
+any broker-wide limit on relays, proxy requests or bandwidth. Within that:
+
+| Knob | Meaning |
+|---|---|
+| `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | connections jobs open per second, all jobs together (500, burst 2000) |
+| `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | connections jobs have open at once (4096, or half of `CCB_LIMIT_MAX_SPLICES_TOTAL` if that is less) |
+| `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | bytes per second, both directions together (no limit but half of `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`, if that is set) |
+
+Set the bandwidth: without either knob jobs can fill the broker's link. The same
+limits apply on the jobs' host, to the jobs there. `CCB_LIMIT_ENABLE = false`
+turns them all off. See [RATE_LIMITS.md](RATE_LIMITS.md#jobs-flows).
 
 ## 2. The broker on the jobs' host
 

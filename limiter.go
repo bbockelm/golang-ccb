@@ -64,6 +64,8 @@ const (
 	scopeTier
 	scopeTierTotal
 	scopeASN
+	// scopeJobs is the part of a broker-wide limit that jobs' flows may use.
+	scopeJobs
 )
 
 func (s limitScope) String() string {
@@ -76,6 +78,8 @@ func (s limitScope) String() string {
 		return "unknown-share"
 	case scopeASN:
 		return "per-asn"
+	case scopeJobs:
+		return "jobs'"
 	default:
 		return "broker-wide"
 	}
@@ -167,6 +171,21 @@ type endpoint struct {
 	noSource bool
 	// exempt counts the endpoint against nothing.
 	exempt bool
+	// job marks an end of a job's flow (forJob).
+	job bool
+}
+
+// forJob is the endpoint as an end of a job's flow. The broker that carries
+// jobs' flows also carries the pool's own connections, so the two are counted
+// apart: a source's or a class's limits apply to each separately, and of what
+// the whole broker may do, jobs may use at most half (jobRate, jobCap). No
+// endpoint is exempt: the peer is another broker, and the flow a stranger's.
+func (ep endpoint) forJob() endpoint {
+	if ep.exempt {
+		ep = endpoint{noSource: true}
+	}
+	ep.job = true
+	return ep
 }
 
 // compiledClass is a NetworkClass ready to match.
@@ -283,6 +302,7 @@ type bucketKey struct {
 	scope  limitScope
 	class  string
 	source string
+	job    bool // jobs' flows have buckets of their own
 }
 
 type bucket struct {
@@ -329,6 +349,7 @@ type countKey struct {
 	scope  limitScope
 	class  string
 	source string
+	job    bool // jobs' flows are counted apart
 }
 
 // limiter enforces a Limits policy.
@@ -568,6 +589,45 @@ func totalRate(t *TotalLimits, kind limitKind) Rate {
 	return Rate{}
 }
 
+// jobRate is what jobs' flows may use of the broker's rate for kind: what is
+// set for them, and at most half of the whole.
+func jobRate(t *TotalLimits, kind limitKind) Rate {
+	var own Rate
+	switch kind {
+	case kindProxyConnect:
+		own = t.JobFlow
+	case kindBandwidth:
+		own = t.JobBandwidth
+	}
+	whole := totalRate(t, kind)
+	if !whole.Limited() {
+		return own
+	}
+	burst, half := Rate.opBurst, Rate{PerSecond: whole.PerSecond / 2}
+	if kind == kindBandwidth {
+		burst = Rate.byteBurst
+		half.Burst = max(minBandwidthBurst, burst(whole)/2)
+	} else {
+		half.Burst = max(1, burst(whole)/2)
+	}
+	if !own.Limited() {
+		return half
+	}
+	return Rate{PerSecond: min(own.PerSecond, half.PerSecond), Burst: min(burst(own), half.Burst)}
+}
+
+// jobCap is jobRate for what is held at once.
+func jobCap(t *TotalLimits, kind limitKind) int {
+	if kind != kindSplices {
+		return 0
+	}
+	own, whole := t.MaxJobFlows, totalCap(t, kind)
+	if whole == 0 || own > 0 && own <= whole/2 {
+		return own
+	}
+	return max(1, whole/2)
+}
+
 // bucketsFor returns the buckets an operation of kind by eps draws on,
 // creating them as needed. The caller holds l.mu.
 func (l *limiter) bucketsFor(kind limitKind, eps []endpoint) []*bucket {
@@ -581,19 +641,22 @@ func (l *limiter) bucketsFor(kind limitKind, eps []endpoint) []*bucket {
 		seen[k] = true
 		out = append(out, l.bucket(k, r))
 	}
-	anyCounted := false
+	anyCounted, job := false, false
 	for _, ep := range eps {
 		if ep.exempt {
 			continue
 		}
-		anyCounted = true
+		anyCounted, job = true, job || ep.job
 		c := p.classify(ep.addr)
 		if !ep.noSource && ep.addr.IsValid() {
 			if r := rateFor(&c.lim, kind, scopeSource); r.Limited() {
-				add(l.sourceBucketKey(kind, c, ep.addr), r)
+				add(l.sourceBucketKey(kind, c, ep), r)
 			}
 		}
-		add(bucketKey{kind: kind, scope: scopeClass, class: c.name}, rateFor(&c.lim, kind, scopeClass))
+		add(bucketKey{kind: kind, scope: scopeClass, class: c.name, job: ep.job}, rateFor(&c.lim, kind, scopeClass))
+	}
+	if job {
+		add(bucketKey{kind: kind, scope: scopeJobs}, jobRate(&p.limits.Total, kind))
 	}
 	if anyCounted {
 		add(bucketKey{kind: kind, scope: scopeTotal}, totalRate(&p.limits.Total, kind))
@@ -603,8 +666,8 @@ func (l *limiter) bucketsFor(kind limitKind, eps []endpoint) []*bucket {
 
 // sourceBucketKey keys a per-source bucket, folding sources beyond
 // MaxTrackedSources into one overflow bucket per class.
-func (l *limiter) sourceBucketKey(kind limitKind, c *compiledClass, a netip.Addr) bucketKey {
-	k := bucketKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, a)}
+func (l *limiter) sourceBucketKey(kind limitKind, c *compiledClass, ep endpoint) bucketKey {
+	k := bucketKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr), job: ep.job}
 	if _, ok := l.buckets[k]; ok {
 		return k
 	}
@@ -779,15 +842,15 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 	// The checks for the unknown tier's slice of a class's pending cap, and
 	// for an unknown source's ASN budget.
 	var prio []pendingPriority
-	anyCounted := false
+	anyCounted, job := false, false
 	for _, ep := range eps {
 		if ep.exempt {
 			continue
 		}
-		anyCounted = true
+		anyCounted, job = true, job || ep.job
 		c := p.classify(ep.addr)
 		if !ep.noSource && ep.addr.IsValid() {
-			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr)},
+			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr), job: ep.job},
 				capFor(&c.lim, kind, scopeSource))
 		}
 		switch {
@@ -799,7 +862,7 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			// TCP pending connections count against MaxPendingClass too;
 			// pending pipes are bounded broker-wide by the carrier's own
 			// limit on pipes not yet authorized.
-			classKey := countKey{kind: kind, scope: scopeClass, class: c.name}
+			classKey := countKey{kind: kind, scope: scopeClass, class: c.name, job: ep.job}
 			add(classKey, capFor(&c.lim, kind, scopeClass))
 			if kind == kindPending && ep.addr.IsValid() {
 				pr := l.pendingPriorityFor(p, c, ep, classKey, now)
@@ -809,6 +872,9 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 				prio = append(prio, pr)
 			}
 		}
+	}
+	if job {
+		add(countKey{kind: kind, scope: scopeJobs}, jobCap(&p.limits.Total, kind))
 	}
 	if anyCounted && !kind.perSourceOnly() {
 		add(countKey{kind: kind, scope: scopeTotal}, totalCap(&p.limits.Total, kind))

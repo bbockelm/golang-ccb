@@ -337,7 +337,19 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
 	s.notePipeAuthorized(c)
+	// The limits come after the ad: whose they are depends on the target.
+	ad, err := ccb.ReadControlAd(ctx, c.Stream)
+	if err != nil {
+		rt.malformed(auditUnreadable)
+		return fmt.Errorf("proxy-connect: reading ad: %w", err)
+	}
+	target := ccb.AdString(ad, ccb.AttrMyAddress) // "address to dial" (§4.1)
+	jobFlow := isJobTarget(target) && target != jobTargetCheck
+	rt.result().jobFlow = jobFlow
 	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
+	if jobFlow {
+		reqEp = reqEp.forJob()
+	}
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
 		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
@@ -351,13 +363,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer func() { releaseSplice() }()
-	ad, err := ccb.ReadControlAd(ctx, c.Stream)
-	if err != nil {
-		rt.malformed(auditUnreadable)
-		return fmt.Errorf("proxy-connect: reading ad: %w", err)
-	}
 
-	target := ccb.AdString(ad, ccb.AttrMyAddress) // "address to dial" (§4.1)
 	connectID := ccb.AdString(ad, ccb.AttrClaimID)
 	name := ccb.AdString(ad, ccb.AttrName)
 	rt.asked(target, name, "", "", false)
@@ -392,7 +398,6 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
 	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
-	rt.result().jobFlow = isJobTarget(target) && target != jobTargetCheck
 	// Jobs choose where their flows go and how many there are, so each one
 	// is not worth a line in an ordinary log.
 	info, warn := slog.LevelInfo, slog.LevelWarn
@@ -413,7 +418,11 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// the target; the exit that dials accounts for the target.
 	eps := []endpoint{reqEp}
 	if direct {
-		eps = append(eps, s.limits.endpointFor(targetConn.RemoteAddr()))
+		targetEp := s.limits.endpointFor(targetConn.RemoteAddr())
+		if jobFlow {
+			targetEp = targetEp.forJob()
+		}
+		eps = append(eps, targetEp)
 		// Trade the requester-only hold for one covering both ends, so a
 		// splice whose ends share a class counts once there. Released first:
 		// held across the acquire, it would count this splice against itself.

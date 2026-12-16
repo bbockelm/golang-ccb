@@ -143,6 +143,11 @@ const (
 	knobProxyConnTotalB   = "CCB_LIMIT_PROXY_CONNECT_TOTAL_BURST"
 	knobBandwidthTotal    = "CCB_LIMIT_BANDWIDTH_TOTAL_RATE"
 	knobBandwidthTotalB   = "CCB_LIMIT_BANDWIDTH_TOTAL_BURST"
+	knobJobFlow           = "CCB_LIMIT_JOB_FLOW_TOTAL_RATE"
+	knobJobFlowB          = "CCB_LIMIT_JOB_FLOW_TOTAL_BURST"
+	knobJobBandwidth      = "CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE"
+	knobJobBandwidthB     = "CCB_LIMIT_JOB_BANDWIDTH_TOTAL_BURST"
+	knobMaxJobFlows       = "CCB_LIMIT_MAX_JOB_FLOWS_TOTAL"
 	knobBanMode           = "CCB_LIMIT_BAN_MODE"
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
@@ -422,6 +427,7 @@ func applyBrokerKnobs(lookup func(string) (string, bool), l *Limits) error {
 		{knobMaxBanned, &l.MaxBannedSources},
 		{knobMaxRegistrations, &l.Total.MaxRegistrations},
 		{knobMaxSplicesTotal, &l.Total.MaxSplices},
+		{knobMaxJobFlows, &l.Total.MaxJobFlows},
 	} {
 		if v, ok := lookup(k.name); ok {
 			n, err := parseCount(v, 0, math.MaxInt32)
@@ -448,6 +454,8 @@ func applyBrokerKnobs(lookup func(string) (string, bool), l *Limits) error {
 		{knobRequestTotal, knobRequestTotalB, false, &l.Total.Request},
 		{knobProxyConnectTotal, knobProxyConnTotalB, false, &l.Total.ProxyConnect},
 		{knobBandwidthTotal, knobBandwidthTotalB, true, &l.Total.Bandwidth},
+		{knobJobFlow, knobJobFlowB, false, &l.Total.JobFlow},
+		{knobJobBandwidth, knobJobBandwidthB, true, &l.Total.JobBandwidth},
 	} {
 		if err := applyRate(lookup, k.rate, k.burst, k.bytes, k.dst); err != nil {
 			return err
@@ -548,7 +556,8 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
+		knobBandwidthTotal, knobBandwidthTotalB,
+		knobJobFlow, knobJobFlowB, knobJobBandwidth, knobJobBandwidthB, knobMaxJobFlows, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
 		knobASNDownload, knobASNDownloadDir, knobASNDownloadURLV4, knobASNDownloadURLV6, knobASNDownloadInterval,
 		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval,
 		knobUnknownShare, knobASNShare}

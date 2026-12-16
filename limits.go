@@ -210,6 +210,12 @@ type TotalLimits struct {
 	Connect, Register, Request, ProxyConnect Rate
 	MaxRegistrations, MaxSplices             int
 	Bandwidth                                Rate
+	// JobFlow and JobBandwidth limit what jobs' flows do of ProxyConnect and
+	// Bandwidth, and MaxJobFlows caps what they hold of MaxSplices. Whatever
+	// they say, jobs' flows get at most half of each, so that the pool's own
+	// connections through the broker have the rest.
+	JobFlow, JobBandwidth Rate
+	MaxJobFlows           int
 	// MaxPendingBytes caps the bytes held for pending connections and carrier
 	// pipes not yet authorized, broker-wide. Near it, new ones are refused
 	// (see pendingBytesRefuseAt).
@@ -336,6 +342,14 @@ const DefaultMaxPendingPipes = 1024
 // each one's ID is kept: under 5% of the used-ID set.
 var DefaultPipeChurn = Rate{PerSecond: 50, Burst: 2000}
 
+// Defaults for jobs' flows. Opening one costs the broker about a millisecond
+// of CPU and an audit record, so 500 a second leave it most of a processor. One
+// that a stalled destination backs up holds 1 MiB (the carrier's stream
+// window), so 4096 hold at most 4 GiB.
+var DefaultJobFlow = Rate{PerSecond: 500, Burst: 2000}
+
+const DefaultMaxJobFlows = 4096
+
 // DefaultLimits returns the broker's default policy.
 //
 // The per-source rates are set well above what one well-behaved host does --
@@ -367,7 +381,8 @@ func DefaultLimits() Limits {
 			VouchTime:                DefaultVouchTime,
 			HTTPSSessions:            DefaultHTTPSSessions,
 		},
-		Total:        TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal},
+		Total: TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal,
+			JobFlow: DefaultJobFlow, MaxJobFlows: DefaultMaxJobFlows},
 		MaxWait:      5 * time.Second,
 		BanMode:      BanEnforce,
 		UnknownShare: DefaultUnknownShare,
@@ -391,7 +406,8 @@ func (l *Limits) validate() error {
 	if err := l.ASNDownload.Validate(); err != nil {
 		return err
 	}
-	for _, r := range []Rate{l.Total.Connect, l.Total.Register, l.Total.Request, l.Total.ProxyConnect, l.Total.Bandwidth} {
+	for _, r := range []Rate{l.Total.Connect, l.Total.Register, l.Total.Request, l.Total.ProxyConnect, l.Total.Bandwidth,
+		l.Total.JobFlow, l.Total.JobBandwidth} {
 		if err := r.validate("total"); err != nil {
 			return err
 		}
@@ -399,7 +415,7 @@ func (l *Limits) validate() error {
 	if !percent(l.UnknownShare) || !percent(l.ASNShare) {
 		return fmt.Errorf("ccbserver: the unknown and per-ASN shares are per cent, 0 to 100")
 	}
-	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxPendingBytes < 0 ||
+	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxJobFlows < 0 || l.Total.MaxPendingBytes < 0 ||
 		l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
 		l.BanMemory < 0 || l.MaxBannedSources < 0 {
 		return fmt.Errorf("ccbserver: limits must not be negative")
@@ -556,7 +572,9 @@ func (l *Limits) Describe() []string {
 		rateText("connect", t.Connect, false), rateText("register", t.Register, false),
 		rateText("request", t.Request, false), rateText("proxy_connect", t.ProxyConnect, false),
 		capText("registrations", t.MaxRegistrations), capText("splices", t.MaxSplices),
-		rateText("bandwidth", t.Bandwidth, true), byteCapText("pending_bytes", t.MaxPendingBytes)))
+		rateText("bandwidth", t.Bandwidth, true),
+		rateText("job_flow", jobRate(&t, kindProxyConnect), false), capText("job_flows", jobCap(&t, kindSplices)),
+		rateText("job_bandwidth", jobRate(&t, kindBandwidth), true), byteCapText("pending_bytes", t.MaxPendingBytes)))
 	mode := l.BanMode
 	if mode == "" {
 		mode = BanOff

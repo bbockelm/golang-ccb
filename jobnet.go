@@ -98,9 +98,8 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 	rt.jobFlow(f)
 	log := s.log.With("network", f.Network, "dst", f.Dst.String(), "uid", f.UID, "session", f.Label)
 
-	// A job has no address the limits know, like a daemon behind a carrier:
-	// its flows count against the default class and the broker's totals.
-	ep := endpoint{noSource: true}
+	// A job has no address the limits know, like a daemon behind a carrier.
+	ep := endpoint{noSource: true}.forJob()
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), ep); err != nil {
 		rt.limited(err)
 		return err
@@ -131,7 +130,7 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 	if direct {
 		// As for CCB_PROXY_CONNECT: the broker that dials charges the
 		// target's network too.
-		eps = append(eps, s.limits.endpointFor(target.RemoteAddr()))
+		eps = append(eps, s.limits.endpointFor(target.RemoteAddr()).forJob())
 		release()
 		if release, err = s.limits.acquire(kindSplices, eps...); err != nil {
 			release = func() {}

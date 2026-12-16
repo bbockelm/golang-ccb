@@ -74,6 +74,7 @@ replaced. 0 means no limit, for rates and caps alike.
 | Unanswered requests to one daemon | 100 | |
 | Control messages from one daemon | 50/s, burst 500 | Heartbeats come every 20 minutes and results one per request, so only a broken daemon reaches it. |
 | Relayed connections, broker-wide | descriptor limit ÷ 4 | A relay holds two descriptors. This leaves half the descriptors for registrations and new connections, so a relay flood cannot stop the broker accepting. |
+| Jobs' flows, all together | 500/s, burst 2000; 4096 at once | Opening one costs about a millisecond of CPU, and one that is backed up holds up to 1 MiB. See [Jobs' flows](#jobs-flows). |
 | Queue wait | 5 s | Smooths a burst into the configured rate instead of refusing most of it. |
 | HTTPS carrier sessions per source | For a block not known, 4 at first and at most 64; for a known one, a fair share once the HTTPS limit is three quarters full | An HTTPS session costs more than a WebSocket one, and is the fallback for the few nodes that cannot upgrade. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | Share of blocks not known, past three quarters of a shared limit | 15% | Leaves the pool's own blocks most of a limit a flood fills. See [Automatic admission priorities](#automatic-admission-priorities). |
@@ -100,6 +101,22 @@ a class with connection, pending and relay limits sized for the whole cluster.
 `htc-ccb` logs the policy in force at startup and after every reconfig, one
 line per class. A reconfig whose limits do not parse keeps the previous
 policy and logs why.
+
+## Jobs' flows
+
+A broker that carries jobs' traffic ([JOB_VPN.md](JOB_VPN.md)) counts each TCP
+connection or UDP flow of a job as an outbound proxy request and a relayed
+connection, apart from those of daemons:
+
+- A source's or a class's limits apply to jobs' flows and to everything else
+  separately. A class whose jobs have used up its relays can still relay for its
+  daemons.
+- Of each broker-wide limit on proxy requests, relays and bandwidth, jobs get
+  what the `CCB_LIMIT_JOB_*` and `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` knobs say and
+  never more than half, even with those set to 0.
+
+A refusal by these is reported as the `jobs'` limit. In the job the connection
+is refused.
 
 ## Carrier pipes
 
@@ -1196,6 +1213,9 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_BANDWIDTH_CLASS_RATE`, `_BURST` | class | Bytes/s relayed with an end in the class. |
 | `CCB_LIMIT_BANDWIDTH_SPLICE_RATE`, `_BURST` | class | Bytes/s for each single relay; of a relay's two ends, the lower applies. |
 | `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`, `_BURST` | | Bytes/s relayed, broker-wide. |
+| `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | | Flows opened for jobs. Default 500, burst 2000. |
+| `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | | Jobs' flows at once. Default 4096. |
+| `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | | Bytes/s relayed for jobs. |
 | `CCB_LIMIT_TARGET_REQUEST_RATE`, `_BURST` | class | Requests forwarded to one registered daemon, by the daemon's class. |
 | `CCB_LIMIT_TARGET_MAX_PENDING_REQUESTS` | class | Requests one daemon may leave unanswered. |
 | `CCB_LIMIT_TARGET_MESSAGE_RATE`, `_BURST` | class | Control messages read from one daemon. |
