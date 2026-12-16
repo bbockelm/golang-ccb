@@ -51,6 +51,7 @@ type session struct {
 	flows        atomic.Int64 // open now
 	flowsOpened  atomic.Int64
 	flowsRefused atomic.Int64
+	lookups      chan struct{} // the DNS queries being answered
 }
 
 const (
@@ -60,6 +61,10 @@ const (
 	// the exit to reach their destination. The stack drops a SYN past it,
 	// which the job's kernel sends again a second later.
 	maxOpening = 64
+	// maxLookups is how many DNS queries of one session are answered at once.
+	// One past it is dropped, and its sender asks again.
+	maxLookups = 64
+
 	// flowBuffer is what one flow may hold in the stack in each direction.
 	// The job's kernel is the only other end, a few microseconds away, so it
 	// need hold only what the relay is slow to take.
@@ -70,7 +75,8 @@ const (
 )
 
 func newSession(s *Server, uid uint32, label string, plan vpnwire.Plan, t tun, udpToo bool) (_ *session, err error) {
-	sess := &session{srv: s, label: label, uid: uid, plan: plan, tun: t, udp: udpToo}
+	sess := &session{srv: s, label: label, uid: uid, plan: plan, tun: t, udp: udpToo,
+		lookups: make(chan struct{}, maxLookups)}
 	sess.ctx, sess.end = context.WithCancel(context.Background())
 	sess.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
@@ -108,6 +114,15 @@ func newSession(s *Server, uid uint32, label string, plan vpnwire.Plan, t tun, u
 			return nil, failed("configuring TCP", terr)
 		}
 	}
+
+	// Lookups come from a new port each, so they share one socket rather than
+	// being a flow each.
+	dns, err := gonet.DialUDP(sess.stack, &tcpip.FullAddress{NIC: nicID,
+		Addr: tcpip.AddrFrom4(plan.DNS.As4()), Port: dnsPort}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, fmt.Errorf("vpn: serving DNS: %w", err)
+	}
+	go sess.serveDNS(dns, 0)
 
 	tf := tcp.NewForwarder(sess.stack, 0, maxOpening, sess.openTCP)
 	sess.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tf.HandlePacket)
@@ -177,7 +192,8 @@ func (sess *session) takeFlow() (release func(), ok bool) {
 // once the exit has reached the destination, and is refused if it cannot.
 func (sess *session) openTCP(r *tcp.ForwarderRequest) {
 	dst := destination(r.ID())
-	if sess.local(dst.Addr()) {
+	dns := sess.isDNS(dst)
+	if !dns && sess.local(dst.Addr()) {
 		r.Complete(true)
 		return
 	}
@@ -199,6 +215,12 @@ func (sess *session) openTCP(r *tcp.ForwarderRequest) {
 		r.Complete(false)
 		return gonet.NewTCPConn(&wq, ep), nil
 	}
+	if dns {
+		if c, err := accept(); err == nil {
+			sess.serveDNSStream(c)
+		}
+		return
+	}
 	_ = sess.srv.cfg.Network.Relay(sess.ctx, sess.flow("tcp", dst), accept)
 	if !answered {
 		r.Complete(true)
@@ -209,7 +231,8 @@ func (sess *session) openTCP(r *tcp.ForwarderRequest) {
 // answer that the port is unreachable.
 func (sess *session) openUDP(r *udp.ForwarderRequest) bool {
 	dst := destination(r.ID())
-	if !sess.udp || sess.local(dst.Addr()) {
+	dns := sess.isDNS(dst)
+	if !dns && (!sess.udp || sess.local(dst.Addr())) {
 		return false
 	}
 	release, ok := sess.takeFlow()
@@ -228,6 +251,10 @@ func (sess *session) openUDP(r *udp.ForwarderRequest) bool {
 	go func() {
 		defer release()
 		defer func() { _ = c.Close() }()
+		if dns {
+			sess.serveDNS(c, strayDNSIdle)
+			return
+		}
 		_ = sess.srv.cfg.Network.Relay(sess.ctx, sess.flow("udp", dst), func() (net.Conn, error) {
 			return vpnwire.NewDatagramStream(c), nil
 		})

@@ -21,6 +21,10 @@ import (
 	"github.com/bbockelm/golang-ccb/vpn"
 )
 
+// defaultVPNDNS resolves jobs' names when CCB_VPN_DNS is not set. Both are
+// public resolvers, which every exit can reach under its default policy.
+const defaultVPNDNS = "8.8.8.8, 1.1.1.1"
+
 // vpnSocket is the socket jobs' networks are opened on, CCB_VPN_SOCKET. The
 // zero value is a broker without one.
 type vpnSocket struct {
@@ -84,11 +88,16 @@ func (v *vpnSocket) configure(cfg *config.Config, log *logging.Logger) error {
 			"path", v.path, "error", v.err)
 		return nil
 	}
+	resolvers, err := parseResolvers(configString(cfg, "CCB_VPN_DNS", defaultVPNDNS))
+	if err != nil {
+		return fmt.Errorf("CCB_VPN_DNS: %w", err)
+	}
 	allow, err := parseVPNUsers(configString(cfg, "CCB_VPN_USERS", ""))
 	if err != nil {
 		return fmt.Errorf("CCB_VPN_USERS: %w", err)
 	}
 	v.cfg = vpn.Config{
+		Resolvers:          resolvers,
 		AllowUID:           allow,
 		MaxSessions:        configInt(cfg, "CCB_VPN_MAX_SESSIONS", vpn.DefaultMaxSessions),
 		MaxSessionsPerUser: configInt(cfg, "CCB_VPN_MAX_SESSIONS_PER_USER", vpn.DefaultMaxSessionsPerUser),
@@ -122,6 +131,29 @@ func (v *vpnSocket) start(ctx context.Context, srv *ccbserver.Server, log *slog.
 		}
 	}()
 	return func() { <-done }, nil
+}
+
+// parseResolvers reads a list of IPv4 addresses, each with a port or not.
+func parseResolvers(v string) ([]netip.AddrPort, error) {
+	var out []netip.AddrPort
+	for _, e := range ccb.SplitBrokerList(v) {
+		ap, err := netip.ParseAddrPort(e)
+		if err != nil {
+			a, aerr := netip.ParseAddr(e)
+			if aerr != nil {
+				return nil, fmt.Errorf("%q is not an IPv4 address", e)
+			}
+			ap = netip.AddrPortFrom(a, 53)
+		}
+		if !ap.Addr().Is4() || ap.Port() == 0 {
+			return nil, fmt.Errorf("%q is not an IPv4 address", e)
+		}
+		out = append(out, ap)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no resolver is named")
+	}
+	return out, nil
 }
 
 // parseVPNUsers reads a list of user names and numeric ids, "*" being every

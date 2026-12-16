@@ -50,6 +50,9 @@ type Network interface {
 // Config configures a Server.
 type Config struct {
 	Network Network
+	// Resolvers are the DNS servers jobs' names are looked up with, over TCP
+	// from the exit. At least one is needed.
+	Resolvers []netip.AddrPort
 	// AllowUID reports whether a user may open sessions. Nil allows none.
 	AllowUID func(uid uint32) bool
 	// MaxSessions caps the sessions open at once, MaxSessionsPerUser those
@@ -66,6 +69,7 @@ type Config struct {
 type Server struct {
 	cfg Config
 	log *slog.Logger
+	dns *resolver
 
 	mu       sync.Mutex
 	sessions int
@@ -76,6 +80,9 @@ type Server struct {
 func New(cfg Config) (*Server, error) {
 	if cfg.Network == nil {
 		return nil, errors.New("vpn: Network is required")
+	}
+	if len(cfg.Resolvers) == 0 {
+		return nil, errors.New("vpn: at least one resolver is required")
 	}
 	for p, def := range map[*int]int{&cfg.MaxSessions: DefaultMaxSessions,
 		&cfg.MaxSessionsPerUser: DefaultMaxSessionsPerUser, &cfg.MaxFlows: DefaultMaxFlows} {
@@ -95,7 +102,8 @@ func New(cfg Config) (*Server, error) {
 	if cfg.peerUID == nil {
 		cfg.peerUID = peerUID
 	}
-	return &Server{cfg: cfg, log: cfg.Logger, perUser: map[uint32]int{}}, nil
+	return &Server{cfg: cfg, log: cfg.Logger, dns: newResolver(cfg.Network.Dial, cfg.Resolvers),
+		perUser: map[uint32]int{}}, nil
 }
 
 // How long a client has to send its hello, and the exit to say that it carries

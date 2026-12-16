@@ -166,6 +166,9 @@ func startServer(t testing.TB, cfg Config) (path string, stop func()) {
 		me := uint32(os.Getuid())
 		cfg.AllowUID = func(uid uint32) bool { return uid == me }
 	}
+	if len(cfg.Resolvers) == 0 {
+		cfg.Resolvers = []netip.AddrPort{testResolver}
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}

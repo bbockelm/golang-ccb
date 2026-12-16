@@ -47,7 +47,7 @@ func hasVPNStats(srv *ccbserver.Server) bool {
 // Without CCB_VPN_SOCKET nothing is created, read or published, whatever the
 // other knobs say.
 func TestVPNOff(t *testing.T) {
-	for _, knobs := range []string{"", "CCB_VPN_SOCKET =", "CCB_VPN_USERS = no-such-user-here"} {
+	for _, knobs := range []string{"", "CCB_VPN_SOCKET =", "CCB_VPN_DNS = nonsense\nCCB_VPN_USERS = *"} {
 		cfg := proxyConfig(t, knobs)
 		v := bindVPNEarly(cfg, false, "")
 		if v.ln != nil || v.path != "" || v.err != nil {
@@ -140,7 +140,8 @@ func TestVPNSocketUnavailable(t *testing.T) {
 
 func TestVPNKnobs(t *testing.T) {
 	path := filepath.Join(shortDir(t), "s")
-	for _, bad := range []string{"CCB_VPN_USERS = no-such-user-here"} {
+	for _, bad := range []string{"CCB_VPN_DNS = dns.example.org", "CCB_VPN_DNS = ::1", "CCB_VPN_DNS = ,",
+		"CCB_VPN_USERS = no-such-user-here"} {
 		cfg := proxyConfig(t, "CCB_VPN_SOCKET = "+path+"\n"+bad)
 		v := bindVPNEarly(cfg, false, "")
 		if v.err != nil {
@@ -151,6 +152,11 @@ func TestVPNKnobs(t *testing.T) {
 		}
 		v.close()
 	}
+	got, err := parseResolvers("8.8.8.8, 10.0.0.1:5353")
+	if err != nil || fmt.Sprint(got) != "[8.8.8.8:53 10.0.0.1:5353]" {
+		t.Errorf("parseResolvers = %v, %v", got, err)
+	}
+
 	me := uint32(os.Geteuid())
 	for _, tc := range []struct {
 		list    string
