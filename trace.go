@@ -90,11 +90,14 @@ const (
 	// forwarded a request down this broker's registration, and this broker
 	// relays it to the next hop. It arrives on no command of its own.
 	OpInboundRelay = "inbound_relay"
+	// OpJobFlow is a connection a job opened through this broker's VPN
+	// (jobnet.go). It arrives on no command either.
+	OpJobFlow = "job_flow"
 )
 
 // TracedRequest describes a request as it starts.
 type TracedRequest struct {
-	// Op is OpRequest, OpProxyConnect or OpInboundRelay.
+	// Op is OpRequest, OpProxyConnect, OpInboundRelay or OpJobFlow.
 	Op string
 	// Peer is the identity the requester is authorized as, or "" for an
 	// inbound relay hop (whose requester authenticated to another broker).
@@ -229,6 +232,10 @@ type RequestResult struct {
 	// does not permit (see outboundTargetAllowed); the statistics count it
 	// as HTCondor's CCB does.
 	targetRefused bool
+
+	// jobFlow marks job traffic: a flow of this broker's VPN, or an outbound
+	// proxy request carrying one from another broker's.
+	jobFlow bool
 }
 
 // TracedRelay describes a splice as it starts.
@@ -485,7 +492,7 @@ func (s *Server) splice(ctx context.Context, r TracedRelay, requester, target en
 	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
 		finish = tr.Relay(ctx, r)
 	}
-	outbound := r.Op == OpProxyConnect
+	outbound := r.Op == OpProxyConnect || r.Op == OpJobFlow
 	s.stats.relayStarted(outbound)
 	var n relayBytes
 	ended := s.activity.relayStarted(requester, target, outbound, &n)

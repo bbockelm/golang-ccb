@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -103,6 +104,17 @@ type Config struct {
 	// the actual TCP dial (the exit); a next-hop forwarder defers egress control
 	// to the exit. Only meaningful with OutboundProxy.
 	OutboundTargetAllowlist []string
+
+	// VPNExit has this broker dial the flows of jobs on the networks of
+	// other brokers' VPNs (jobexit.go), which reach it as CCB_PROXY_CONNECTs.
+	// Those go by VPNTargetAllowlist, not OutboundTargetAllowlist. It needs
+	// OutboundProxy. Mirrors config CCB_VPN_EXIT.
+	VPNExit bool
+
+	// VPNTargetAllowlist is where jobs may connect. Empty is every public
+	// IPv4 address. An address that is not public needs an entry of its own:
+	// see jobExitPolicy. Mirrors config CCB_VPN_TARGET_ALLOWLIST.
+	VPNTargetAllowlist []netip.Prefix
 
 	// OutboundNextHop, if set, makes this an "inside" CCB: instead of dialing an
 	// outbound target directly, it forwards the CCB_PROXY_CONNECT to this next-hop
@@ -473,6 +485,9 @@ type Server struct {
 	srv      *cedarserver.Server
 	outbound outboundTransport // how an outbound proxy reaches a target (direct dial or next-hop CCB)
 
+	jobNet  atomic.Pointer[JobNetwork] // set once this broker serves jobs a network
+	jobExit jobExitPolicy              // where the jobs this broker dials for may connect
+
 	mu         sync.Mutex
 	nextID     uint64
 	nextReq    uint64
@@ -618,13 +633,22 @@ type replyResult struct {
 	errMsg  string
 }
 
+func (c *Config) check() error {
+	switch {
+	case c.PublicAddress == "":
+		return fmt.Errorf("ccbserver: PublicAddress is required")
+	case c.Security == nil:
+		return fmt.Errorf("ccbserver: Security is required")
+	case c.VPNExit && !c.OutboundProxy:
+		return fmt.Errorf("ccbserver: VPNExit needs OutboundProxy")
+	}
+	return nil
+}
+
 // New creates a CCB Server.
 func New(cfg Config) (*Server, error) {
-	if cfg.PublicAddress == "" {
-		return nil, fmt.Errorf("ccbserver: PublicAddress is required")
-	}
-	if cfg.Security == nil {
-		return nil, fmt.Errorf("ccbserver: Security is required")
+	if err := cfg.check(); err != nil {
+		return nil, err
 	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 60 * time.Second
@@ -672,6 +696,7 @@ func New(cfg Config) (*Server, error) {
 		carrierExhausted: make(chan struct{}),
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
+		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, public: cfg.PublicAddress},
 	}
 	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
 	if s.pipes.holdPending {

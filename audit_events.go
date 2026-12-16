@@ -23,8 +23,9 @@ const (
 type AuditEvents struct {
 	// Registrations records each CCB_REGISTER (app.ccb.register).
 	Registrations bool
-	// Requests records each CCB_REQUEST, CCB_PROXY_CONNECT and relay hop
-	// forwarded down this broker's upstream registration (app.ccb.request).
+	// Requests records each CCB_REQUEST, CCB_PROXY_CONNECT, relay hop
+	// forwarded down this broker's upstream registration, and flow of a job
+	// through this broker's VPN (app.ccb.request).
 	Requests bool
 }
 

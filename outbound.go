@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,9 @@ type tcpDirectTransport struct{ s *Server }
 func (t *tcpDirectTransport) describe() string { return "direct" }
 
 func (t *tcpDirectTransport) connect(ctx context.Context, target string, _ int) (net.Conn, error) {
+	if isJobTarget(target) {
+		return t.s.connectJobTarget(ctx, target)
+	}
 	dialAddr, sharedPortID, err := t.s.outboundTargetAllowed(target)
 	if err != nil {
 		return nil, err
@@ -368,10 +372,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 
 	// Decrementing TTL (like TCP): the originator set it; intermediate brokers only
 	// decrement. Fall back to our configured default when the request carries none.
-	ttl := s.cfg.OutboundTTL
-	if ttl <= 0 {
-		ttl = 8
-	}
+	ttl := s.outboundTTL()
 	if v, ok := ccb.AdInt(ad, ccb.AttrCCBTTL); ok {
 		ttl = int(v)
 	}
@@ -391,10 +392,17 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
 	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
+	rt.result().jobFlow = isJobTarget(target) && target != jobTargetCheck
+	// Jobs choose where their flows go and how many there are, so each one
+	// is not worth a line in an ordinary log.
+	info, warn := slog.LevelInfo, slog.LevelWarn
+	if isJobTarget(target) {
+		info, warn = slog.LevelDebug, slog.LevelDebug
+	}
 	if err != nil {
 		rt.result().targetRefused = errors.As(err, new(targetRefused))
 		rt.end(TraceUnreachable)
-		s.log.Warn("proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
+		s.log.Log(ctx, warn, "proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
 			"via", s.outbound.describe(), "error", err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
@@ -428,7 +436,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	}
 	rt.end(TraceOK)
 	c.FinishTrace() // the handler returns only when the relay closes
-	s.log.Info("proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
+	s.log.Log(ctx, info, "proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
 	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
 		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
@@ -438,9 +446,9 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	args := append([]any{"remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name}, st.LogArgs()...)
 	if st.OK() {
-		s.log.Info("proxy-connect splice closed", args...)
+		s.log.Log(ctx, info, "proxy-connect splice closed", args...)
 	} else {
-		s.log.Warn("proxy-connect splice failed", args...)
+		s.log.Log(ctx, warn, "proxy-connect splice failed", args...)
 	}
 	return cedarserver.KeepOpen()
 }
