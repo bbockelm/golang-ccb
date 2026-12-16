@@ -42,6 +42,7 @@ A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 | `transport/fstun/` | the filesystem carrier |
 | `internal/proxytest/` | the in-process `CONNECT` proxy the fast tests use |
 | `test/e2e-squid/` | the container tier: a real squid, a node with no route out |
+| `test/load/` | a load generator: a large pool's registrations and requests, restarts, rate limits and lockouts |
 | `packaging/` | nfpm configuration, the RPM build, the no-cgo check |
 
 Dependencies of note: [`cedar`](https://github.com/htcondor/cedar) for the
