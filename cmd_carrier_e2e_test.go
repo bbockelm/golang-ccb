@@ -473,9 +473,26 @@ ALLOW_READ = *
 		t.Fatal(err)
 	}
 
-	command := fmt.Sprintf("cmd:'%s' -carrier-stdio -listen %s -public %s", bin, insideAddr, insideAddr)
+	// The inside broker saves its state to dir as it stops, so dir can be
+	// removed only once it has: the script that runs it leaves a file behind
+	// when it ends. A broker killed for taking too long leaves none.
+	scripts := t.TempDir()
+	script, ended := filepath.Join(scripts, "inside"), filepath.Join(scripts, "ended")
+	if err := os.WriteFile(script, fmt.Appendf(nil, "#!/bin/sh\ntrap : TERM\n'%s' \"$@\"\n: > '%s'\n", bin, ended), 0o755); err != nil { //nolint:gosec // it must be executable
+		t.Fatal(err)
+	}
+	command := fmt.Sprintf("cmd:'%s' -carrier-stdio -listen %s -public %s", script, insideAddr, insideAddr)
 	outsideAddr, stopOut := startOutsideCCB(t, command, append(os.Environ(), "CONDOR_CONFIG="+cfgPath))
-	defer stopOut()
+	defer func() {
+		stopOut()
+		for range 100 {
+			if _, err := os.Stat(ended); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Log("the inside broker did not end by itself")
+	}()
 
 	// The inside broker is up once it is serving its own EPs.
 	deadline := time.Now().Add(60 * time.Second)
