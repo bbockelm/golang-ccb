@@ -204,7 +204,9 @@ not a requirement.
   produces, so it is what keeps a site proxy from reclaiming it as idle. Too
   slow fails silently -- the pipe is dropped and re-established on next use, so
   every connection still succeeds while the node spends a fresh proxy
-  connection each time it goes quiet. The message read limit is lifted when a
+  connection each time it goes quiet. A ping not answered within `min(10 s,
+  CCB_CARRIER_KEEPALIVE)` ends the session only if nothing else came from the
+  peer meanwhile. The message read limit is lifted when a
   token is required (authenticated peer; yamux bounds its own windows) and
   bounded at 1 MiB when it is not — yamux's default stream window is 256 KiB,
   so that is ample headroom while still bounding per-connection buffers —

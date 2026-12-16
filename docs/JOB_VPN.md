@@ -115,11 +115,11 @@ CCB_VPN_SOCKET        = /run/htc-ccb/vpn.sock
 | Knob | Meaning |
 |---|---|
 | `CCB_VPN_SOCKET` | the unix socket `htc-ccb-vpn` hands interfaces to. An absolute path, in a directory made if it is missing. Unset, the default, turns all of this off |
-| `CCB_VPN_USERS` | who may use it: names, uids, or `*` (root and the broker's own user). Checked against the caller's uid, as the kernel reports it |
-| `CCB_VPN_DNS` | the resolvers jobs' names are looked up at, through the exit and over TCP: IPv4 addresses, each with an optional port (`8.8.8.8, 1.1.1.1`) |
+| `CCB_VPN_USERS` | who may use it: names, uids, or `*` for every user. Checked against the caller's uid, as the kernel reports it. Unset, the default, is root and the broker's own user |
+| `CCB_VPN_DNS` | the resolvers jobs' names are looked up at, through the exit and over TCP: IPv4 addresses, each with an optional port (`8.8.8.8, 1.1.1.1`, the default) |
 | `CCB_VPN_MAX_SESSIONS` | jobs, or commands under `htc-ccb-vpn exec`, at once (256) |
 | `CCB_VPN_MAX_SESSIONS_PER_USER` | the same for one uid (128) |
-| `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One that has ended counts until the job has taken all that came over it |
+| `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One that has ended counts until the job has taken all that came over it, or for 5 minutes |
 | `CCB_VPN_MAX_MEMORY` | MiB the connections of all jobs may hold in the broker (2048). Each counts as 768 KiB, and past half of the whole a job gets no more than an equal part. A connection past it is refused |
 | `CCB_VPN_OWN_TUNNEL` | give jobs' traffic a second tunnel to the same outside broker (`false`) |
 
@@ -238,7 +238,11 @@ other as a reset.
 
 Names are answered at the gateway, whatever protocol they are asked over. Only
 IPv4 addresses are given out; a question for an IPv6 address gets an empty
-answer.
+answer. A job has at most 64 questions answered at once; one past that over
+UDP is dropped. The broker asks the resolvers at most 1024 questions at once
+for all jobs, and past half of that a job gets no more than an equal part.
+Answers of up to 4 KiB are kept, 4096 of them, for as long as their TTL says
+and at most an hour; that a name does not exist, at most five minutes.
 
 `http_proxy` and the like naming a proxy on the host's network do not work in a
 job, as that network is not there.
