@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,7 +88,7 @@ func (t *target) tryRegister(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ad := map[string]any{ccb.AttrCommand: ccb.CommandRegister, ccb.AttrName: "load " + t.src.String()}
+	ad := map[string]any{ccb.AttrCommand: ccb.CommandRegister, ccb.AttrName: t.name()}
 	old := t.contact
 	if old != "" {
 		ad[ccb.AttrCCBID], ad[ccb.AttrClaimID] = old, t.cookie
@@ -118,6 +119,19 @@ func (t *target) tryRegister(ctx context.Context) error {
 	t.cl, t.contact, t.cookie = cl, contact, ccb.AdString(reply, ccb.AttrClaimID)
 	t.mu.Unlock()
 	return nil
+}
+
+// name is what the broker logs t as: its address, or this machine's name if
+// the system chooses the address.
+func (t *target) name() string {
+	if t.src.IsValid() {
+		return "load " + t.src.String()
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown host"
+	}
+	return "load " + host
 }
 
 // run keeps t registered until ctx ends, as a daemon's CCB client does: after

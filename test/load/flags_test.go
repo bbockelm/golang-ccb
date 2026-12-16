@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,5 +45,20 @@ func TestParseAttacks(t *testing.T) {
 func TestSource(t *testing.T) {
 	if got := source(targetNet, 300).String(); got != "127.1.1.45" {
 		t.Errorf("source 300 = %s, want 127.1.1.45", got)
+	}
+}
+
+// With no address of its own, a daemon is named after the machine: a broker's
+// log then says which of several machines it is on.
+func TestTargetName(t *testing.T) {
+	host, err := os.Hostname()
+	if err != nil {
+		t.Skip(err)
+	}
+	if got, want := (&target{}).name(), "load "+host; got != want {
+		t.Errorf("no address: name %q, want %q", got, want)
+	}
+	if got, want := (&target{src: netip.MustParseAddr("127.1.2.3")}).name(), "load 127.1.2.3"; got != want {
+		t.Errorf("with an address: name %q, want %q", got, want)
 	}
 }
