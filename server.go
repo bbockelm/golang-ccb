@@ -1138,6 +1138,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 		t.id = s.nextID
 		t.cookie = cookie
 	}
+	// Requests can find the target from here on. Holding its write lock keeps
+	// them behind the registration reply, which the daemon must see first.
+	t.writeMu.Lock()
 	s.targets[t.id] = t
 	rec := &ReconnectRecord{
 		CCBID:     t.id,
@@ -1174,7 +1177,9 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	rr := rt.result()
 	rr.CCBID, rr.Reconnect, rr.Carrier = t.id, reused, t.carrierID != 0
 	rt.assigned(contact, refused)
-	if err := t.write(ctx, reply); err != nil {
+	err = ccb.WriteControlAd(ctx, t.stream, reply)
+	t.writeMu.Unlock()
+	if err != nil {
 		s.removeTarget(t)
 		return fmt.Errorf("register: reply: %w", err)
 	}
