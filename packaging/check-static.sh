@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fail if a built htc-ccb binary was linked against C.
+# Fail if a built htc-ccb or htc-ccb-vpn binary was linked against C.
 #
 # Usage: packaging/check-static.sh <binary> [<binary>...]
 #

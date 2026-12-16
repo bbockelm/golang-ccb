@@ -1,8 +1,8 @@
 name: Release
 
-# Builds htc-ccb for linux and darwin (amd64 + arm64), packages an RPM per
-# Linux architecture, and attaches everything to the GitHub release when a v*
-# tag is pushed.
+# Builds htc-ccb for linux and darwin (amd64 + arm64), and htc-ccb-vpn for
+# linux, packages an RPM per Linux architecture, and attaches everything to the
+# GitHub release when a v* tag is pushed.
 #
 # A manual run (workflow_dispatch) builds and uploads the same artifacts as a
 # workflow artifact WITHOUT publishing a release, so the packaging can be
@@ -71,6 +71,13 @@ jobs:
             GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
               -o "${stage}/htc-ccb" ./cmd/htc-ccb
             cp README.md docs/ADMIN_TUNNELING.md "${stage}/"
+            if [[ "${os}" == linux ]]; then
+              # It makes Linux interfaces and namespaces; there is nothing
+              # for it to do elsewhere.
+              GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
+                -o "${stage}/htc-ccb-vpn" ./cmd/htc-ccb-vpn
+              cp docs/JOB_VPN.md "${stage}/"
+            fi
             cp packaging/htc-ccb.conf "${stage}/htc-ccb.conf.example"
           done
           ls -l dist
@@ -78,7 +85,7 @@ jobs:
       # Reads the build settings recorded in each binary, so a step that lost
       # CGO_ENABLED fails here instead of on an administrator's worker node.
       - name: Check every binary is static and cgo-free
-        run: packaging/check-static.sh dist/htc-ccb_*/htc-ccb
+        run: packaging/check-static.sh dist/htc-ccb_*/htc-ccb dist/htc-ccb_*_linux_{amd64,arm64}/htc-ccb-vpn
 
       - name: Package tarballs
         env:
@@ -107,12 +114,12 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p build
           for arch in amd64 arm64; do
+            mkdir -p "build/${arch}"
             GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
-              -o "build/htc-ccb-${arch}" ./cmd/htc-ccb
+              -o "build/${arch}" ./cmd/htc-ccb ./cmd/htc-ccb-vpn
             NFPM="$RUNNER_TEMP/bin/nfpm" \
-              packaging/build-rpm.sh "build/htc-ccb-${arch}" "${arch}" "${VERSION}" dist
+              packaging/build-rpm.sh "build/${arch}" "${arch}" "${VERSION}" dist
           done
           (cd dist && sha256sum *.rpm >> SHA256SUMS.txt)
           ls -l dist/*.rpm

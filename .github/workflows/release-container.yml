@@ -121,3 +121,16 @@ jobs:
               exit 1
               ;;
           esac
+          # And the other binary, which runs nothing it cannot give a network.
+          out="$(docker run --rm --platform linux/amd64 --entrypoint /usr/local/bin/htc-ccb-vpn "${image}" \
+            exec -socket /none -- /usr/local/bin/htc-ccb 2>&1 || true)"
+          echo "${out}"
+          case "${out}" in
+            *"htc-ccb is not serving its VPN socket"*)
+              echo "ok: htc-ccb-vpn exec'd"
+              ;;
+            *)
+              echo "::error::htc-ccb-vpn did not run in the published image"
+              exit 1
+              ;;
+          esac
