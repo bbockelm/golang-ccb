@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/hashicorp/yamux"
+	"github.com/bbockelm/golang-ccb/transport/carrier/internal/yamux"
 )
 
 // Budget counts bytes held for a pipe whose peer is not yet authorized. Its

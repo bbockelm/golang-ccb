@@ -488,6 +488,19 @@ func (rt *requestTrace) result() *RequestResult {
 // activity of its two ends, and reporting it to the Relay hook when one is
 // set.
 func (s *Server) splice(ctx context.Context, r TracedRelay, requester, target endpoint, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	return s.relay(ctx, r, requester, target, func(n *relayBytes) spliceStats {
+		return spliceConnsCounting(c1, c2, s.stats, n, lims...)
+	})
+}
+
+// spliceJob is splice for a job's flow, which ends with ctx too.
+func (s *Server) spliceJob(ctx context.Context, r TracedRelay, requester, target endpoint, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	return s.relay(ctx, r, requester, target, func(n *relayBytes) spliceStats {
+		return relayJob(ctx, c1, c2, s.stats, n, lims...)
+	})
+}
+
+func (s *Server) relay(ctx context.Context, r TracedRelay, requester, target endpoint, run func(*relayBytes) spliceStats) spliceStats {
 	var finish func(RelayResult)
 	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
 		finish = tr.Relay(ctx, r)
@@ -496,7 +509,7 @@ func (s *Server) splice(ctx context.Context, r TracedRelay, requester, target en
 	s.stats.relayStarted(outbound)
 	var n relayBytes
 	ended := s.activity.relayStarted(requester, target, outbound, &n)
-	st := spliceConnsCounting(c1, c2, s.stats, &n, lims...)
+	st := run(&n)
 	ended()
 	s.stats.relayEnded(outbound, st.OK())
 	if finish != nil {

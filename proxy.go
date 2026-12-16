@@ -378,6 +378,10 @@ type spliceStats struct {
 	// grace rather than ending when the data does. Naming it here turns an
 	// otherwise mysterious 30-second stall into a one-line diagnosis.
 	NoHalfClose bool
+
+	// HalfOpen reports, with Truncated, that the relay was a job's, and that
+	// nothing moved for a long time after its other direction ended.
+	HalfOpen bool
 }
 
 // OK reports a relay that ended cleanly: both directions reached EOF and
@@ -390,6 +394,8 @@ func (s spliceStats) Reason() string {
 	switch {
 	case s.Err != nil:
 		return s.Side + ": " + s.Err.Error()
+	case s.HalfOpen:
+		return "nothing moved for long with only " + s.Side + " still open"
 	case s.Truncated && s.NoHalfClose:
 		return "drain grace expired with " + s.Side + " still copying; the transport cannot half-close, so the peer was never told the sender had finished"
 	case s.Truncated:

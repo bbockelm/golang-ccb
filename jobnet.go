@@ -125,7 +125,12 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 		log.Debug("job flow failed", "via", s.outbound.describe(), "error", err)
 		return err
 	}
-	defer func() { _ = target.Close() }()
+	relaying := false
+	defer func() {
+		if !relaying {
+			reset(target)
+		}
+	}()
 	eps := []endpoint{ep}
 	if direct {
 		// As for CCB_PROXY_CONNECT: the broker that dials charges the
@@ -144,12 +149,8 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 		return err
 	}
 	rt.end(TraceOK)
-	// The session ending ends its flows.
-	defer context.AfterFunc(ctx, func() {
-		_ = inside.Close()
-		_ = target.Close()
-	})()
-	st := s.splice(ctx, TracedRelay{Op: OpJobFlow}, ep, s.limits.endpointFor(target.RemoteAddr()),
+	relaying = true
+	st := s.spliceJob(ctx, TracedRelay{Op: OpJobFlow}, ep, s.limits.endpointFor(target.RemoteAddr()),
 		inside, target, s.limits.bandwidthFor(eps...)...)
 	if log.Enabled(ctx, slog.LevelDebug) {
 		log.Debug("job flow closed", st.LogArgs()...)

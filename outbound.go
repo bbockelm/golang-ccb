@@ -17,6 +17,8 @@ import (
 	"github.com/htcondor/cedar/client/sharedport"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
+
+	"github.com/bbockelm/golang-ccb/transport/carrier"
 )
 
 // outboundTransport yields a connected byte pipe to a target for the proxy relay.
@@ -115,14 +117,29 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 	if ttl <= 0 {
 		return nil, fmt.Errorf("outbound proxy TTL expired")
 	}
+	dial := t.dial
+	var job net.Conn // the stream a job's flow is being opened on
+	if dial != nil && isJobTarget(target) {
+		dial = func(ctx context.Context, broker string) (net.Conn, error) {
+			c, err := t.dial(ctx, broker)
+			if err == nil {
+				carrier.Background(c)
+				job = c
+			}
+			return c, err
+		}
+	}
 	conn, err := ccb.OutboundConnect(ctx, t.broker, target, ccb.OutboundOptions{
 		Security: t.sec,
 		Name:     "ccb-inside-forwarder",
 		Timeout:  t.timeout,
-		Dial:     t.dial,
+		Dial:     dial,
 		TTL:      ttl - 1, // next hop refuses once the originator's budget is spent
 	})
 	if err != nil {
+		if job != nil {
+			reset(job) // or the next hop would go on to open the flow
+		}
 		return nil, fmt.Errorf("next-hop %s: %w", t.broker, err)
 	}
 	return conn, nil
@@ -386,6 +403,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 				"remote", c.RemoteAddr, "user", c.AuthorizationUser())
 			return s.replyFailure(ctx, c, "not permitted to send jobs' traffic through this broker (CCB_VPN_ALLOW)")
 		}
+		carrier.Background(c.Stream.GetConnection())
 		// It is the jobs' limits this request counts against, not those it was
 		// let in under.
 		releaseSplice()
@@ -441,6 +459,11 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.passJobExitAnswer(ctx, c, targetConn, rt)
 	}
 
+	splice, hangUp := s.splice, func(c net.Conn) { _ = c.Close() }
+	if job {
+		splice, hangUp = s.spliceJob, reset
+	}
+
 	// An exit CCB knows where it actually connected, so the target's network
 	// is charged too: its caps and bandwidth limits protect that network from
 	// the relay. A forwarding broker's connection goes to its next hop, not
@@ -458,7 +481,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		releaseSplice()
 		both, err := s.limits.acquire(kindSplices, eps...)
 		if err != nil {
-			_ = targetConn.Close()
+			hangUp(targetConn)
 			rt.limited(err)
 			return s.replyFailure(ctx, c, err.Error())
 		}
@@ -469,14 +492,14 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// connector) while the requester socket still has broker-session crypto, THEN
 	// splice the raw sockets (crypto off both sides) and relay opaque bytes.
 	if err := s.replySuccess(ctx, c, false); err != nil {
-		_ = targetConn.Close()
+		hangUp(targetConn)
 		return err
 	}
 	rt.end(TraceOK)
 	c.FinishTrace() // the handler returns only when the relay closes
 	s.log.Log(ctx, info, "proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
-	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
+	st := splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
 		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
 	// A relay that only ever logs its start cannot be used to tell a transport
 	// failure from an application one. The counterpart carries how much crossed

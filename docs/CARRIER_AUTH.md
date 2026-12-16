@@ -373,9 +373,9 @@ until the pipe's peer is authorized as above; then, and from the start when a
 token is required, unlimited. The HTTPS carrier does the same with its window
 (1 MiB, then 8 MiB) and request bodies (1 MiB, then 4 MiB). Pipes not yet
 authorized have a limit of their own, `CCB_CARRIER_MAX_UNAUTHORIZED` (default
-1024). What a peer sends before it is authorized is CEDAR's handshake, in yamux
-frames of a few KiB, so 1 MiB is ample headroom while bounding per-connection
-buffer growth.
+1024). yamux's default `MaxStreamWindowSize` is 256 KiB, and a frame
+payload cannot exceed the receive window, so 1 MiB is ~4x headroom over the
+largest legitimate message while bounding per-connection buffer growth.
 
 ---
 
