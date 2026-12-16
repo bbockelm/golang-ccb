@@ -26,6 +26,10 @@ type Pipe struct {
 
 	streams atomic.Int64
 	once    sync.Once
+	// done is closed when the session ends, and before its streams fail when
+	// this end ends it.
+	done     chan struct{}
+	doneOnce sync.Once
 
 	// broken is why this end gave up on the path, if it did.
 	broken atomic.Pointer[pathError]
@@ -59,32 +63,42 @@ func (p *Pipe) OpenStream(ctx context.Context) (carrier.Stream, error) {
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("wtcarrier: opening a stream: %w", p.explain(err))
+		return nil, p.ended(err)
 	}
 	// The stream exists for the peer once its header is sent, which the first
 	// write does, an empty one too.
 	if _, err := st.Write(nil); err != nil {
 		st.CancelRead(codeClosed)
 		st.CancelWrite(codeClosed)
-		return nil, fmt.Errorf("wtcarrier: opening a stream: %w", p.explain(err))
+		return nil, p.ended(err)
 	}
 	return p.newStream(st), nil
 }
 
-// explain prefers the reason this end gave up on the path to the error a
-// stream reports for it.
-func (p *Pipe) explain(err error) error {
+// ended closes the pipe after err, which says that its session is over, and
+// returns the reason for a caller. A stream can learn of the end before the
+// session's context does, and the caller is to find the pipe closed.
+func (p *Pipe) ended(err error) error {
+	_ = p.Close()
 	if b := p.broken.Load(); b != nil {
-		return b
+		err = b
 	}
-	return err
+	return fmt.Errorf("wtcarrier: the session has ended: %w", err)
 }
 
 // NumStreams is the number of streams this end has not closed.
 func (p *Pipe) NumStreams() int { return int(p.streams.Load()) }
 
 // Done is closed when the session has ended.
-func (p *Pipe) Done() <-chan struct{} { return p.sess.Context().Done() }
+func (p *Pipe) Done() <-chan struct{} { return p.done }
+
+func newPipe(sess *webtransport.Session, conn *quic.Conn, local, remote net.Addr, adm *admitted) *Pipe {
+	p := &Pipe{sess: sess, conn: conn, local: local, remote: remote, adm: adm, done: make(chan struct{})}
+	context.AfterFunc(sess.Context(), p.markDone)
+	return p
+}
+
+func (p *Pipe) markDone() { p.doneOnce.Do(func() { close(p.done) }) }
 
 // Close ends the session, its streams and the connection.
 func (p *Pipe) Close() error {
@@ -94,6 +108,7 @@ func (p *Pipe) Close() error {
 
 func (p *Pipe) closeWith(code webtransport.SessionErrorCode, msg string) {
 	p.once.Do(func() {
+		p.markDone()
 		_ = p.sess.CloseWithError(code, msg)
 		// The session is all the connection is for.
 		_ = p.conn.CloseWithError(quic.ApplicationErrorCode(code), msg)
@@ -206,6 +221,15 @@ func (s *stream) CloseWrite() error {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	return s.Stream.Close()
+}
+
+// Abort resets both directions; see carrier.Aborter.
+func (s *stream) Abort() {
+	s.once.Do(func() {
+		s.CancelRead(codeAborted)
+		s.CancelWrite(codeAborted)
+		s.p.streams.Add(-1)
+	})
 }
 
 // Close ends both directions. What was written is still delivered, unless a

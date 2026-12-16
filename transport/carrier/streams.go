@@ -35,6 +35,22 @@ type Stream interface {
 	StreamID() uint32
 }
 
+// Aborter is a connection that can be ended as broken rather than finished.
+// Abort fails whatever is blocked on it at either end, and the peer's reads
+// fail with an error that is not io.EOF, even if not everything written before
+// has arrived.
+type Aborter interface{ Abort() }
+
+// AborterOf returns the Aborter behind c, which may have come from a
+// MuxListener, or nil if it has none, as yamux's streams do not.
+func AborterOf(c net.Conn) Aborter {
+	if pc, ok := c.(*pipeConn); ok {
+		c = pc.Conn
+	}
+	a, _ := c.(Aborter)
+	return a
+}
+
 // session is what MuxListener and MuxDialer need of the thing that carries a
 // pipe's streams: yamux, or the pipe itself.
 type session interface {

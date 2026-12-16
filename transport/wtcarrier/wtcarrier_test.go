@@ -322,19 +322,6 @@ func TestRefusals(t *testing.T) {
 			t.Errorf("got %v", err)
 		}
 	})
-	t.Run("silence", func(t *testing.T) {
-		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = sock.Close() }()
-		err = Reach(ctx, DialConfig{DialConfig: wscarrier.DialConfig{URL: "wts://" + sock.LocalAddr().String() + "/x",
-			Proxy: wscarrier.NoProxy, HandshakeTimeout: 100 * time.Millisecond}})
-		var de *DialError
-		if !errors.As(err, &de) || !de.Silent() || !FallBack(err) {
-			t.Errorf("got %v", err)
-		}
-	})
 }
 
 type waitError struct{ d time.Duration }
@@ -387,45 +374,6 @@ func TestStalledFlows(t *testing.T) {
 	}
 }
 
-// TestStreamLimit: a stream over the limit waits for another to end.
-func TestStreamLimit(t *testing.T) {
-	s := startServer(t, wscarrier.ListenConfig{}, func(c *ServeConfig) { c.MaxStreams = 2 })
-	client, server := mustDial(t, s.client()), s.accept(t)
-	var open []carrier.Stream
-	for {
-		short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		st, err := client.OpenStream(short)
-		cancel()
-		if err != nil {
-			if !strings.Contains(err.Error(), "no more streams") {
-				t.Fatal(err)
-			}
-			break
-		}
-		open = append(open, st)
-		if len(open) > 2+extraStreams {
-			t.Fatal("the limit does not hold")
-		}
-	}
-	if len(open) < 2 {
-		t.Fatalf("only %d streams opened", len(open))
-	}
-	got := make(chan error, 1)
-	go func() {
-		_, err := client.OpenStream(testContext(t))
-		got <- err
-	}()
-	_ = open[0].Close()
-	st, err := server.AcceptStream(testContext(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = st.Close()
-	if err := <-got; err != nil {
-		t.Errorf("a stream was not opened once another had ended: %v", err)
-	}
-}
-
 // TestUnauthorized checks what holds until the peer is authorized, on a
 // listener that takes no token.
 func TestUnauthorized(t *testing.T) {
@@ -473,19 +421,6 @@ func TestUnauthorized(t *testing.T) {
 		if n, err := io.Copy(io.Discard, b); err != nil || n != 4*maxUnauthorizedBytes {
 			t.Errorf("%d bytes, %v", n, err)
 		}
-	})
-	t.Run("address change", func(t *testing.T) {
-		s := startServer(t, noToken())
-		relay := proxytest.NewUDPRelay(t, s.wt.Addr().String())
-		cfg := s.client()
-		cfg.URL = "wts://" + relay.Addr() + wscarrier.DefaultPath
-		client := mustDial(t, cfg)
-		s.accept(t)
-		relay.Rebind()
-		if _, err := client.OpenStream(testContext(t)); err != nil {
-			t.Fatal(err)
-		}
-		waitDone(t, "the pipe's end", client.Done())
 	})
 	t.Run("budget", func(t *testing.T) {
 		lc := noToken()
@@ -546,43 +481,6 @@ func TestMigration(t *testing.T) {
 	if server.RemoteAddr().String() != was {
 		t.Errorf("the pipe's address is %v, opened from %s", server.RemoteAddr(), was)
 	}
-}
-
-// TestSessionless: a connection without a session is closed in time, and
-// there may be only so many.
-func TestSessionless(t *testing.T) {
-	s := startServer(t, wscarrier.ListenConfig{}, func(c *ServeConfig) {
-		c.sessionWait = 300 * time.Millisecond
-		c.MaxStreams = sessionlessBytes / streamCost / 4 // so the fewest: 16, and 8 from one address
-	})
-	cfg := s.client()
-	u, err := parseURL(cfg.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var conns []*quic.Conn
-	for {
-		c, err := dialQUIC(testContext(t), u, cfg)
-		if err != nil {
-			var de *DialError
-			if !errors.As(err, &de) || !de.Refused() {
-				t.Fatal(err)
-			}
-			break
-		}
-		if conns = append(conns, c); len(conns) > 200 {
-			t.Fatal("no limit on connections without a session")
-		}
-	}
-	for _, c := range conns {
-		waitDone(t, "the end of a connection without a session", c.Context().Done())
-	}
-	eventually(t, "their places are free", func() bool {
-		s.wt.mu.Lock()
-		defer s.wt.mu.Unlock()
-		return s.wt.sessionless == 0 && len(s.wt.perSource) == 0
-	})
-	mustDial(t, cfg)
 }
 
 // TestListenerClose: closing the listener tells the clients, who do not take

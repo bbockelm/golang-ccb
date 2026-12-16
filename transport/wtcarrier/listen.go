@@ -64,8 +64,6 @@ type ServeConfig struct {
 	// DefaultMaxStreams.
 	MaxStreams int
 	Logger     *slog.Logger
-
-	sessionWait time.Duration // for tests
 }
 
 // Server accepts WebTransport sessions. The pipes go to Admission.Deliver.
@@ -92,9 +90,6 @@ func Serve(cfg ServeConfig) (*Server, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
-	}
-	if cfg.sessionWait <= 0 {
-		cfg.sessionWait = sessionWait
 	}
 	s := &Server{cfg: cfg, adm: cfg.Admission, log: cfg.Logger, perSource: make(map[string]int)}
 	s.tr = &quic.Transport{
@@ -280,7 +275,7 @@ func (g *guard) admitted() *admitted {
 // at the address it was admitted from. What it sends is counted against its
 // admission as it arrives.
 func (g *guard) watch(c *quic.Conn) {
-	deadline := time.NewTimer(g.s.cfg.sessionWait)
+	deadline := time.NewTimer(sessionWait)
 	defer deadline.Stop()
 	tick := time.NewTicker(watchEvery)
 	defer tick.Stop()
@@ -400,7 +395,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	p := &Pipe{sess: sess, conn: g.conn, local: sess.LocalAddr(), remote: g.addr(), adm: a}
+	p := newPipe(sess, g.conn, sess.LocalAddr(), g.addr(), a)
 	s.mu.Lock()
 	s.sessions++
 	s.mu.Unlock()

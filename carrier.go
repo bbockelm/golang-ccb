@@ -591,7 +591,15 @@ func (c *carrierClient) dial(ctx context.Context, brokerAddr string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	return md.Open(ctx)
+	conn, err := md.Open(ctx)
+	if err != nil && c.wt != nil && md.Closed() && ctx.Err() == nil {
+		// The session ended under this caller: the next may be a fallback.
+		if md, err = c.session(ctx); err != nil {
+			return nil, err
+		}
+		return md.Open(ctx)
+	}
+	return conn, err
 }
 
 // session returns a live yamux client session, establishing (or re-establishing)

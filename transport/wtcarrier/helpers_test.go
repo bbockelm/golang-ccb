@@ -33,13 +33,20 @@ type testServer struct {
 
 func startServer(t *testing.T, lc wscarrier.ListenConfig, change ...func(*ServeConfig)) *testServer {
 	t.Helper()
-	serverTLS, clientTLS := proxytest.SelfSignedTLS(t)
 	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	lc.Addr = "127.0.0.1:0"
+	return startServerOn(t, sock, lc, change...)
+}
+
+func startServerOn(t *testing.T, sock net.PacketConn, lc wscarrier.ListenConfig, change ...func(*ServeConfig)) *testServer {
+	t.Helper()
+	serverTLS, clientTLS := proxytest.SelfSignedTLS(t)
+	clientTLS.ServerName = "127.0.0.1"
 	var adm wscarrier.Admission
-	lc.Addr, lc.TLS = "127.0.0.1:0", serverTLS
+	lc.TLS = serverTLS
 	if lc.Verify == nil && !lc.AllowUnauthenticated {
 		lc.Verify = verifyTestToken
 	}

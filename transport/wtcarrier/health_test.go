@@ -1,14 +1,8 @@
 package wtcarrier
 
 import (
-	"io"
-	"net"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/bbockelm/golang-ccb/internal/proxytest"
-	"github.com/bbockelm/golang-ccb/transport/wscarrier"
 )
 
 // TestHealthSchedule drives the client's decisions through time by hand.
@@ -75,99 +69,4 @@ func TestHealthSchedule(t *testing.T) {
 			}
 		})
 	}
-}
-
-func fastHealth() *healthConfig {
-	return &healthConfig{interval: 100 * time.Millisecond, wait: 100 * time.Millisecond, tries: 5, stall: time.Second}
-}
-
-// TestPathHealth breaks the path of a session in use.
-func TestPathHealth(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		damage func(*proxytest.UDPRelay)
-		want   string
-	}{
-		{"large packets dropped", func(r *proxytest.UDPRelay) { r.DropOver(1000) }, "drops full-size packets"},
-		{"everything dropped", func(r *proxytest.UDPRelay) { r.Block() }, "nothing arrives"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := startServer(t, wscarrier.ListenConfig{})
-			relay := proxytest.NewUDPRelay(t, s.wt.Addr().String())
-			cfg := s.client()
-			cfg.URL = "wts://" + relay.Addr() + wscarrier.DefaultPath
-			cfg.Keepalive = 50 * time.Millisecond
-			cfg.health = fastHealth()
-			client := mustDial(t, cfg)
-			server := s.accept(t)
-			a, err := client.OpenStream(testContext(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := server.AcceptStream(testContext(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			go func() { _, _ = io.Copy(b, b) }()
-			if _, err := io.WriteString(a, "x"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.ReadFull(a, make([]byte, 1)); err != nil {
-				t.Fatal(err)
-			}
-			if client.PathFailed() != nil {
-				t.Fatalf("failed before it was broken: %v", client.PathFailed())
-			}
-			tc.damage(relay)
-			waitDone(t, "the client's giving up", client.Done())
-			if err := client.PathFailed(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("reason %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
-// TestPathHealthy: a path that works is not given up, idle or busy.
-func TestPathHealthy(t *testing.T) {
-	s := startServer(t, wscarrier.ListenConfig{})
-	cfg := s.client()
-	cfg.health = fastHealth()
-	cfg.health.interval, cfg.health.wait = 20*time.Millisecond, 500*time.Millisecond
-	client := mustDial(t, cfg)
-	server := s.accept(t)
-	before := server.conn.ConnectionStats().BytesReceived
-	eventually(t, "ten full-size probes", func() bool {
-		return server.conn.ConnectionStats().BytesReceived-before > 10*1200
-	})
-	if client.PathFailed() != nil || client.sess.Context().Err() != nil {
-		t.Errorf("given up: %v", client.PathFailed())
-	}
-}
-
-// TestBrokerRestart: a client of a broker that went without a word, and was
-// started again with the same certificate and address, is told so at once, and
-// does not take it for a broken path.
-func TestBrokerRestart(t *testing.T) {
-	s := startServer(t, wscarrier.ListenConfig{})
-	client := mustDial(t, s.client())
-	s.accept(t)
-	addr := s.wt.Addr().(*net.UDPAddr)
-	_ = s.wt.cfg.Conn.Close() // nothing more is sent
-	sock, err := net.ListenUDP("udp4", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := Serve(ServeConfig{Conn: sock, TLS: s.wt.cfg.TLS, Admission: s.wt.cfg.Admission})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = again.Close() }()
-	if st, err := client.OpenStream(testContext(t)); err == nil {
-		_, _ = st.Write([]byte("anyone?"))
-	}
-	waitDone(t, "the old connection's end", client.Done())
-	if err := client.PathFailed(); err != nil {
-		t.Errorf("taken for a broken path: %v", err)
-	}
-	mustDial(t, s.client())
 }

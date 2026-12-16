@@ -44,8 +44,9 @@ type DialConfig struct {
 	// MaxStreams is how many streams the broker may have open at once; 0 is
 	// DefaultMaxStreams.
 	MaxStreams int
-
-	health *healthConfig // for tests
+	// ListenPacket opens the socket a connection is made from, which closes
+	// with it, given "udp4" or "udp6". Nil is a UDP socket on any port.
+	ListenPacket func(network string) (net.PacketConn, error)
 }
 
 // ErrProxied is a dial to an endpoint that the proxy settings send through an
@@ -171,11 +172,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Pipe, error) {
 		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 		return nil, err
 	}
-	health := defaultHealth(cfg.keepalive())
-	if cfg.health != nil {
-		health = *cfg.health
-	}
-	go p.watchPath(health)
+	go p.watchPath(defaultHealth(cfg.keepalive()))
 	return p, nil
 }
 
@@ -242,13 +239,13 @@ func dialQUIC(ctx context.Context, u *url.URL, cfg DialConfig) (*quic.Conn, erro
 	tc.NextProtos = []string{http3.NextProtoH3}
 	qc := quicConfig(cfg.MaxStreams)
 	qc.HandshakeIdleTimeout = timeout
-	qc.KeepAlivePeriod = cfg.keepalive()
+	// watchPath's questions keep the connection from being idle.
 	qc.MaxIdleTimeout = min(max(clientIdle, 3*cfg.keepalive()), serverIdle)
 	// The next address is for one that cannot be sent to at all, which is
 	// known at once. Silence from one uses up the time.
 	for _, a := range addrs {
 		var conn *quic.Conn
-		if conn, err = dialAddr(ctx, a, tc, qc); err == nil {
+		if conn, err = cfg.dialAddr(ctx, a, tc, qc); err == nil {
 			return conn, nil
 		}
 		if ctx.Err() != nil {
@@ -281,12 +278,16 @@ func resolve(ctx context.Context, u *url.URL) ([]netip.AddrPort, error) {
 
 // dialAddr makes a connection from a UDP socket of its own, which closes with
 // it.
-func dialAddr(ctx context.Context, a netip.AddrPort, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+func (cfg DialConfig) dialAddr(ctx context.Context, a netip.AddrPort, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 	network := "udp6"
 	if a.Addr().Is4() {
 		network = "udp4"
 	}
-	sock, err := net.ListenUDP(network, nil)
+	listen := cfg.ListenPacket
+	if listen == nil {
+		listen = func(network string) (net.PacketConn, error) { return net.ListenUDP(network, nil) }
+	}
+	sock, err := listen(network)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +333,7 @@ func openSession(ctx context.Context, conn *quic.Conn, u *url.URL, hdr http.Head
 		}
 		return nil, de
 	}
-	p := &Pipe{sess: sess, conn: conn, local: conn.LocalAddr(), remote: conn.RemoteAddr()}
+	p := newPipe(sess, conn, conn.LocalAddr(), conn.RemoteAddr(), nil)
 	// The connection is for this session, and ends with it.
 	context.AfterFunc(sess.Context(), func() { _ = p.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
 	return p, nil

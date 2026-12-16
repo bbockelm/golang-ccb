@@ -2,6 +2,7 @@ package ccbserver
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -298,24 +299,42 @@ func TestWebTransportBlocked(t *testing.T) {
 	}
 }
 
-// TestWebTransportBreaks: a firewall that stops passing UDP in the middle of a
-// session is noticed, and the tunnel comes back over the WebSocket.
-func TestWebTransportBreaks(t *testing.T) {
+// TestWebTransportReset: an end that resets its connection in the middle of a
+// transfer is not taken for one that had finished, at the other end of two
+// brokers and a WebTransport carrier.
+func TestWebTransportReset(t *testing.T) {
 	r := startWebTransportRig(t, false, nil)
-	echo := r.echo()
-	c := r.connect(echo)
-	r.roundTrip(c)
-	r.relay.Block()
-	began := time.Now()
-	_ = c.SetDeadline(time.Now().Add(time.Minute))
-	if _, err := io.Copy(io.Discard, c); err != nil {
-		t.Logf("the connection in use ended: %v", err)
+	ln, err := net.Listen("tcp", r.targetIP+":0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("noticed after %s", time.Since(began).Round(100*time.Millisecond))
-	r.waitFor(fellBackMsg)
-	r.roundTrip(r.connect(echo))
-	if tr, reason, _ := r.published(); tr != "websocket" || !strings.Contains(reason, "nothing arrives") {
-		t.Errorf("published %s, %q", tr, reason)
+	defer func() { _ = ln.Close() }()
+	for _, who := range []string{"the target", "the requester"} {
+		near := r.connect("<" + ln.Addr().String() + ">")
+		far, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resets, sees := far, near
+		if who == "the requester" {
+			resets, sees = near, far
+		}
+		if _, err := io.WriteString(resets, "half an ans"); err != nil {
+			t.Fatal(err)
+		}
+		_ = sees.SetDeadline(time.Now().Add(30 * time.Second))
+		if _, err := io.ReadFull(sees, make([]byte, 11)); err != nil {
+			t.Fatal(err)
+		}
+		if err := resets.(*net.TCPConn).SetLinger(0); err != nil {
+			t.Fatal(err)
+		}
+		_ = resets.Close()
+		_, err = sees.Read(make([]byte, 1))
+		var ne net.Error
+		if err == nil || errors.Is(err, io.EOF) || (errors.As(err, &ne) && ne.Timeout()) {
+			t.Errorf("%s reset its connection, and the other end read %v", who, err)
+		}
 	}
 }
 

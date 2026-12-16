@@ -68,6 +68,7 @@ var errStreamsOnly = errors.New("wtcarrier: a WebTransport pipe carries streams,
 const (
 	codeClosed     = 0 // closed by the application
 	codeBrokenPath = 1 // the path stopped carrying full-size packets
+	codeAborted    = 2 // of a stream: see carrier.Aborter
 )
 
 // wtConfig asks for no WebTransport flow control, which sessions sharing a
