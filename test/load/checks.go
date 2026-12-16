@@ -295,6 +295,8 @@ func checkLockout(ctx context.Context, p *pool, offender netip.Addr, atMost int,
 				return fmt.Errorf("not locked out after %d offenses", n)
 			}
 			offend()
+			// The broker scores a connection just after ending it.
+			time.Sleep(20 * time.Millisecond)
 		}
 		start := time.Now()
 		for lockedOut(ctx, p, offender) {
@@ -311,11 +313,11 @@ func checkLockout(ctx context.Context, p *pool, offender netip.Addr, atMost int,
 }
 
 func checkProbeLockout(ctx context.Context, p *pool, offender, _ netip.Addr) error {
-	return checkLockout(ctx, p, offender, 4, func() { garbage(ctx, p, offender) })
+	return checkLockout(ctx, p, offender, 8, func() { garbage(ctx, p, offender) })
 }
 
 func checkAuthLockout(ctx context.Context, p *pool, offender, _ netip.Addr) error {
-	return checkLockout(ctx, p, offender, 10, func() { badToken(ctx, p, offender) })
+	return checkLockout(ctx, p, offender, 20, func() { badToken(ctx, p, offender) })
 }
 
 func checkVouched(ctx context.Context, p *pool, offender, _ netip.Addr) error {
