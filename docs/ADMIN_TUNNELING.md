@@ -914,6 +914,22 @@ address is still counted at the first. A tunnel holds at most
 end. A higher number also reserves more memory for each tunnel whose broker is
 not yet authorized.
 
+**When to turn it on.** It is off by default, and the WebSocket is the right
+carrier for most nodes. WebTransport helps when:
+
+- jobs move much data over a long path that loses few packets: at an 80 ms round
+  trip it carried about four times as much as the WebSocket;
+- small messages wait behind bulk transfers in the same tunnel, on a slow uplink
+  or a path with loss: with 64 uploads on 2 Mbit/s, a request and its answer took
+  0.5 seconds in place of 10.
+
+It does not help behind an HTTP proxy. It costs more CPU for each byte: about 1.5
+times as much on a fast path without loss, and on a slow uplink up to ten times
+as much at the sender and twice as much at the receiver. With 0.1% loss neither
+carrier moves bulk data fast.
+[TRANSPORTS.md](TRANSPORTS.md#34-the-webtransport-carrier-transportwtcarrier) has
+the measurements and their limits.
+
 ---
 
 ## 5. A proxy that requires authentication
