@@ -66,5 +66,4 @@ load pool -broker ccb.example.org:9618 -token-file token -targets 200 -duration 
 The daemons and access points then use the host's own address, and the
 connections back stay inside the process, so this can run in many batch jobs
 at once to load one broker from many networks. `-restarts`, `-attack` and
-`-config` are refused: they are for a broker the generator started. Use a
-broker set up for the purpose, with a signing key of its own.
+`-config` are refused: they are for a broker the generator started.
