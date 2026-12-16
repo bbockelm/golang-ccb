@@ -32,6 +32,7 @@ not apply to them, and is still all that daemons may reach.
 |---|---|
 | `CCB_VPN_EXIT` | carry jobs' traffic (`false`) |
 | `CCB_VPN_TARGET_ALLOWLIST` | where jobs may connect, as IPv4 addresses and CIDR blocks. Empty, the default, is every public address |
+| `CCB_VPN_BLOCKED_PORTS` | ports jobs may not connect to, over TCP or UDP, at any address, those on the allow-list included (`25`). `none` blocks no port |
 
 What the list does not name is refused once there is a list, and besides that:
 
@@ -43,8 +44,8 @@ What the list does not name is refused once there is a list, and besides that:
 - The broker's own addresses are refused unless an entry is exactly that
   address.
 
-An entry that does not parse stops the broker from starting. A name cannot be
-an entry: the exit sees addresses only.
+An entry that does not parse, in either list, stops the broker from starting. A name cannot be
+an allowed address: the exit sees addresses only.
 
 Any peer authorized to use the broker as an outbound proxy (`ALLOW_DAEMON`) can
 send it jobs' traffic. An outside broker without `CCB_VPN_EXIT`, or too old to

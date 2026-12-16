@@ -76,6 +76,19 @@ func TestPluginPrivateRefused(t *testing.T) {
 	}
 }
 
+// The exit refuses jobs port 25, at an address they otherwise reach. It looks
+// to them like any refusal: the connection fails at once.
+func TestPluginMailRefused(t *testing.T) {
+	if out := mustDocker(t, "exec", "exit", "sh", "-c", fetch(webAddr+":25")); !strings.HasPrefix(out, greeting) {
+		t.Fatalf("the exit itself cannot reach port 25: %q", out)
+	}
+	out, err := job(fetch(webAddr) + "; " + fetch(webAddr+":25") + " 2>&1; " + fetch("10.88.0.10") + " 2>&1; true")
+	wantFetch(t, out, err)
+	if strings.Count(out, greeting) != 1 || strings.Count(out, "Connection refused") != 2 {
+		t.Errorf("got %s", out)
+	}
+}
+
 // Every lookup leaves from the exit. A container whose lookups would not is
 // not started.
 func TestPluginDNS(t *testing.T) {

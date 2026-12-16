@@ -24,6 +24,7 @@ func runRole(role string) {
 	switch role {
 	case "web":
 		go serveUDP()
+		go func() { log.Fatal(http.ListenAndServe(":25", web{})) }()
 		log.Fatal(http.ListenAndServe(":80", web{}))
 	case "dns":
 		log.Fatal(serveDNS())

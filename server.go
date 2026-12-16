@@ -116,6 +116,11 @@ type Config struct {
 	// see jobExitPolicy. Mirrors config CCB_VPN_TARGET_ALLOWLIST.
 	VPNTargetAllowlist []netip.Prefix
 
+	// VPNBlockedPorts are ports jobs may not connect to over TCP or UDP, at
+	// any address. Nil is DefaultVPNBlockedPorts; to block none, make it
+	// empty and not nil. Mirrors config CCB_VPN_BLOCKED_PORTS.
+	VPNBlockedPorts []uint16
+
 	// OutboundNextHop, if set, makes this an "inside" CCB: instead of dialing an
 	// outbound target directly, it forwards the CCB_PROXY_CONNECT to this next-hop
 	// CCB broker (a Sinful) and splices the resulting pipe -- the recursive
@@ -650,6 +655,9 @@ func New(cfg Config) (*Server, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
+	if cfg.VPNBlockedPorts == nil {
+		cfg.VPNBlockedPorts = DefaultVPNBlockedPorts
+	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 60 * time.Second
 	}
@@ -696,7 +704,7 @@ func New(cfg Config) (*Server, error) {
 		carrierExhausted: make(chan struct{}),
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
-		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, public: cfg.PublicAddress},
+		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, blocked: cfg.VPNBlockedPorts, public: cfg.PublicAddress},
 	}
 	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
 	if s.pipes.holdPending {

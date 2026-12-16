@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -20,9 +21,12 @@ import (
 // ownPolicy is a policy for a broker with the given addresses of its own.
 func ownPolicy(t *testing.T, allow string, own ...string) *jobExitPolicy {
 	t.Helper()
-	ps, err := ParseJobAllowlist(strings.Fields(allow))
-	if err != nil {
-		t.Fatal(err)
+	var ps []netip.Prefix
+	if allow != "" {
+		var err error
+		if ps, err = ParseJobAllowlist(strings.Fields(allow)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mine := map[netip.Addr]bool{}
 	for _, a := range own {
@@ -66,12 +70,12 @@ func TestJobExitPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := ownPolicy(t, tc.allow, own, ownPrivate)
 			for _, a := range tc.allowed {
-				if err := p.check(t.Context(), netip.MustParseAddr(a)); err != nil {
+				if err := p.check(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(a), 80)); err != nil {
 					t.Errorf("%s: %v", a, err)
 				}
 			}
 			for _, a := range append(tc.refused, never...) {
-				if p.check(t.Context(), netip.MustParseAddr(a)) == nil {
+				if p.check(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(a), 80)) == nil {
 					t.Errorf("%s is allowed", a)
 				}
 			}
@@ -85,30 +89,106 @@ func TestJobExitPolicyOwnAddresses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		own, err := map[netip.Addr]bool(nil), errors.New("no such host")
 		p := &jobExitPolicy{ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) { return own, err }}
-		other, mine := netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("93.184.216.1")
-		if p.check(t.Context(), other) == nil {
+		mine := netip.MustParseAddr("93.184.216.1")
+		otherPort, minePort := netip.MustParseAddrPort("8.8.8.8:80"), netip.AddrPortFrom(mine, 80)
+		if p.check(t.Context(), otherPort) == nil {
 			t.Error("allowed before the broker's own addresses are known")
 		}
 		own, err = map[netip.Addr]bool{mine: true}, nil
 		time.Sleep(jobOwnAddressesRetry)
-		if e := p.check(t.Context(), other); e != nil {
+		if e := p.check(t.Context(), otherPort); e != nil {
 			t.Error(e)
 		}
-		if p.check(t.Context(), mine) == nil {
+		if p.check(t.Context(), minePort) == nil {
 			t.Error("the broker's own address is allowed")
 		}
 		own, err = nil, errors.New("no such host")
 		time.Sleep(jobOwnAddressesEvery)
-		if p.check(t.Context(), mine) == nil {
+		if p.check(t.Context(), minePort) == nil {
 			t.Error("the broker's own address is allowed once it cannot be read again")
 		}
-		if e := p.check(t.Context(), other); e != nil {
+		if e := p.check(t.Context(), otherPort); e != nil {
 			t.Error(e)
 		}
 	})
 }
 
+func TestParseJobPorts(t *testing.T) {
+	for in, want := range map[string]string{"25": "[25]", "25 1 65535": "[25 1 65535]", "none": "[]", "NONE": "[]"} {
+		if got, err := ParseJobPorts(strings.Fields(in)); err != nil || got == nil || fmt.Sprint(got) != want {
+			t.Errorf("%q: %v, %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"", "0", "65536", "-1", "smtp", "25-30", "none 25", "25 none", "25/tcp"} {
+		if got, err := ParseJobPorts(strings.Fields(bad)); err == nil {
+			t.Errorf("%q is accepted, as %v", bad, got)
+		}
+	}
+}
+
+// A blocked port is refused over TCP and UDP, at addresses the allow-list
+// names too, and only to jobs.
+func TestJobBlockedPorts(t *testing.T) {
+	host := nonLoopbackIPv4(t)
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	allow, _ := ParseJobAllowlist([]string{host})
+	at := func(port uint16) string {
+		return netip.AddrPortFrom(netip.MustParseAddr(host), port).String()
+	}
+	for _, tc := range []struct {
+		name    string
+		blocked []uint16
+		refused []uint16
+		allowed bool // port, where something listens
+	}{
+		{"default", nil, []uint16{25}, true},
+		{"others", []uint16{port, 465}, []uint16{port, 465}, false},
+		{"none", []uint16{}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv, _ := startAuditServer(t, AuditEvents{}, func(c *Config) {
+				c.OutboundProxy, c.VPNExit, c.VPNTargetAllowlist, c.VPNBlockedPorts = true, true, allow, tc.blocked
+			})
+			for _, p := range tc.refused {
+				for _, target := range []string{jobTargetTCP, jobTargetUDP} {
+					_, err := srv.outbound.connect(t.Context(), target+at(p), 8)
+					if !errors.As(err, new(targetRefused)) || !strings.Contains(err.Error(), "CCB_VPN_BLOCKED_PORTS") {
+						t.Errorf("%s%s: %v", target, at(p), err)
+					}
+				}
+			}
+			c, err := srv.outbound.connect(t.Context(), jobTargetTCP+at(port), 8)
+			if (err == nil) != tc.allowed {
+				t.Errorf("to port %d: %v", port, err)
+			}
+			if err == nil {
+				_ = c.Close()
+			}
+			if tc.blocked != nil { // connecting a UDP socket needs no server
+				c, err := srv.outbound.connect(t.Context(), jobTargetUDP+at(25), 8)
+				if err != nil {
+					t.Errorf("to port 25: %v", err)
+				} else {
+					_ = c.Close()
+				}
+			}
+			// A daemon's is refused only for want of a server.
+			if _, err := srv.outbound.connect(t.Context(), "<"+at(25)+">", 8); err != nil && strings.Contains(err.Error(), "refused by") {
+				t.Errorf("a daemon's connection to port 25: %v", err)
+			}
+		})
+	}
+}
+
 func TestParseJobAllowlist(t *testing.T) {
+	if _, err := ParseJobAllowlist(nil); err == nil {
+		t.Error("a list of nothing is accepted")
+	}
 	got, err := ParseJobAllowlist([]string{"10.1.2.3", "10.1.2.3/8"})
 	if err != nil || len(got) != 2 || got[0].String() != "10.1.2.3/32" || got[1].String() != "10.0.0.0/8" {
 		t.Errorf("got %v, %v", got, err)

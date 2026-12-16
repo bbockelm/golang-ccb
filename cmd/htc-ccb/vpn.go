@@ -11,7 +11,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/golang-htcondor/config"
@@ -184,31 +183,44 @@ func parseVPNUsers(v string) (func(uint32) bool, error) {
 	return func(uid uint32) bool { return allowed[uid] }, nil
 }
 
-// configureVPN reads the knobs of both ends of jobs' networks: the one that
-// serves jobs on v, and the one that dials for them.
-func configureVPN(cfg *config.Config, v *vpnSocket, outboundProxy bool, log *logging.Logger) (exit bool, allow []netip.Prefix, err error) {
-	if err := v.configure(cfg, log); err != nil {
-		return false, nil, err
-	}
-	return vpnExit(cfg, outboundProxy, log)
+// vpnExit is how a broker dials for jobs: ccbserver.Config's VPN fields.
+type vpnExit struct {
+	on      bool
+	allow   []netip.Prefix
+	blocked []uint16
 }
 
-// vpnExit reads the knobs of a broker that dials for jobs.
-func vpnExit(cfg *config.Config, outboundProxy bool, log *logging.Logger) (exit bool, allow []netip.Prefix, err error) {
+// configureVPN reads the knobs of both ends of jobs' networks: the one that
+// serves jobs on v, and the one that dials for them.
+func configureVPN(cfg *config.Config, v *vpnSocket, outboundProxy bool, log *logging.Logger) (vpnExit, error) {
+	if err := v.configure(cfg, log); err != nil {
+		return vpnExit{}, err
+	}
+	return configureVPNExit(cfg, outboundProxy, log)
+}
+
+// configureVPNExit reads the knobs of a broker that dials for jobs.
+func configureVPNExit(cfg *config.Config, outboundProxy bool, log *logging.Logger) (vpnExit, error) {
 	if !configBool(cfg, "CCB_VPN_EXIT", false) {
-		return false, nil, nil
+		return vpnExit{}, nil
 	}
 	if !outboundProxy {
-		return false, nil, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
+		return vpnExit{}, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
 	}
-	list := ccb.SplitBrokerList(configString(cfg, "CCB_VPN_TARGET_ALLOWLIST", ""))
-	if allow, err = ccbserver.ParseJobAllowlist(list); err != nil {
-		return false, nil, fmt.Errorf("CCB_VPN_TARGET_ALLOWLIST: %w", err)
-	}
+	x := vpnExit{on: true, blocked: ccbserver.DefaultVPNBlockedPorts}
+	var err error
 	where := "every public IPv4 address"
-	if len(list) > 0 {
-		where = strings.Join(list, ", ")
+	if v := configString(cfg, "CCB_VPN_TARGET_ALLOWLIST", ""); v != "" {
+		if x.allow, err = ccbserver.ParseJobAllowlist(ccb.SplitBrokerList(v)); err != nil {
+			return vpnExit{}, fmt.Errorf("CCB_VPN_TARGET_ALLOWLIST: %w", err)
+		}
+		where = v
 	}
-	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where)
-	return true, allow, nil
+	if v := configString(cfg, "CCB_VPN_BLOCKED_PORTS", ""); v != "" {
+		if x.blocked, err = ccbserver.ParseJobPorts(ccb.SplitBrokerList(v)); err != nil {
+			return vpnExit{}, fmt.Errorf("CCB_VPN_BLOCKED_PORTS: %w", err)
+		}
+	}
+	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where, "blocked_ports", fmt.Sprint(x.blocked))
+	return x, nil
 }

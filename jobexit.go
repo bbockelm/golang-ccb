@@ -3,10 +3,13 @@ package ccbserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,7 +69,7 @@ func (s *Server) connectJobTarget(ctx context.Context, target string) (net.Conn,
 	if err != nil {
 		return nil, targetRefused{fmt.Errorf("bad job target %q", target)}
 	}
-	if err := s.jobExit.check(ctx, dst.Addr()); err != nil {
+	if err := s.jobExit.check(ctx, dst); err != nil {
 		return nil, targetRefused{err}
 	}
 	dctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
@@ -77,7 +80,7 @@ func (s *Server) connectJobTarget(ctx context.Context, target string) (net.Conn,
 		if err != nil {
 			return fmt.Errorf("bad dial address %q: %w", address, err)
 		}
-		return s.jobExit.check(dctx, ap.Addr())
+		return s.jobExit.check(dctx, ap)
 	}
 	d := net.Dialer{Control: chainDialControl(control, s.cfg.DialControl)}
 	conn, err := d.DialContext(dctx, network, dst.String())
@@ -106,7 +109,13 @@ func jobExitAnswer(x JobExit) (net.Conn, error) {
 	return near, nil
 }
 
-// jobExitPolicy decides where jobs may connect. The zero allow-list is every
+// DefaultVPNBlockedPorts are the ports jobs may not connect to by default:
+// mail servers take mail from strangers on 25, and judge whoever sends it by
+// the address it comes from, which is the exit's.
+var DefaultVPNBlockedPorts = []uint16{25}
+
+// jobExitPolicy decides where jobs may connect: to no port in blocked, at any
+// address, and to the addresses of the allow-list. The zero allow-list is every
 // public address. With entries, it is the addresses they cover, and:
 //
 //   - loopback, link-local, multicast, broadcast and unspecified addresses
@@ -119,8 +128,9 @@ func jobExitAnswer(x JobExit) (net.Conn, error) {
 //
 // The network a job sees is IPv4, so nothing else is allowed.
 type jobExitPolicy struct {
-	allow  []netip.Prefix
-	public string // the broker's public address, a host:port or a sinful
+	allow   []netip.Prefix
+	blocked []uint16
+	public  string // the broker's public address, a host:port or a sinful
 
 	mu   sync.Mutex
 	own  map[netip.Addr]bool
@@ -164,8 +174,11 @@ func covers(ps []netip.Prefix, a netip.Addr) bool {
 	return false
 }
 
-func (p *jobExitPolicy) check(ctx context.Context, a netip.Addr) error {
-	a = a.Unmap()
+func (p *jobExitPolicy) check(ctx context.Context, dst netip.AddrPort) error {
+	a := dst.Addr().Unmap()
+	if slices.Contains(p.blocked, dst.Port()) {
+		return fmt.Errorf("job traffic to port %d refused by CCB_VPN_BLOCKED_PORTS", dst.Port())
+	}
 	if !a.Is4() {
 		return fmt.Errorf("job traffic to %s refused: only IPv4 is carried", a)
 	}
@@ -268,6 +281,9 @@ func ownAddresses(ctx context.Context, public string) (map[netip.Addr]bool, erro
 // addresses and CIDR blocks. Jobs' names are resolved before their flows
 // reach the exit, so a name cannot be an entry.
 func ParseJobAllowlist(entries []string) ([]netip.Prefix, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("no address is named")
+	}
 	var out []netip.Prefix
 	for _, e := range entries {
 		p, err := netip.ParsePrefix(e)
@@ -282,6 +298,26 @@ func ParseJobAllowlist(entries []string) ([]netip.Prefix, error) {
 			return nil, fmt.Errorf("%q is not an IPv4 address or CIDR block", e)
 		}
 		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// ParseJobPorts parses the entries of Config.VPNBlockedPorts: port numbers, or
+// the one word "none".
+func ParseJobPorts(entries []string) ([]uint16, error) {
+	if len(entries) == 1 && strings.EqualFold(entries[0], "none") {
+		return []uint16{}, nil
+	}
+	if len(entries) == 0 {
+		return nil, errors.New(`no port is named; "none" blocks no port`)
+	}
+	out := make([]uint16, 0, len(entries))
+	for _, e := range entries {
+		n, err := strconv.ParseUint(e, 10, 16)
+		if err != nil || n == 0 {
+			return nil, fmt.Errorf("%q is not a port", e)
+		}
+		out = append(out, uint16(n))
 	}
 	return out, nil
 }

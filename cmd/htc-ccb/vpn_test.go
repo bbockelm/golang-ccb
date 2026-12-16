@@ -191,17 +191,27 @@ func TestVPNExitKnobs(t *testing.T) {
 		proxy bool
 		exit  bool
 		allow string
+		ports string
 		fails bool
 	}{
-		{"CCB_VPN_TARGET_ALLOWLIST = nonsense", true, false, "[]", false},
-		{"CCB_VPN_EXIT = true", true, true, "[]", false},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 10.1.0.0/16, 8.8.8.8", true, true, "[10.1.0.0/16 8.8.8.8/32]", false},
-		{"CCB_VPN_EXIT = true", false, false, "[]", true},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = *.example.org", true, false, "[]", true},
+		{"CCB_VPN_TARGET_ALLOWLIST = nonsense\nCCB_VPN_BLOCKED_PORTS = nonsense", true, false, "[]", "[]", false},
+		{"CCB_VPN_EXIT = true", true, true, "[]", "[25]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 10.1.0.0/16, 8.8.8.8", true, true, "[10.1.0.0/16 8.8.8.8/32]", "[25]", false},
+		{"CCB_VPN_EXIT = true", false, false, "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = *.example.org", true, false, "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = ,", true, false, "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS =", true, true, "[]", "[25]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = 25, 465 587", true, true, "[]", "[25 465 587]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = None", true, true, "[]", "[]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = ,", true, false, "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = smtp", true, false, "[]", "[]", true},
 	} {
-		exit, allow, err := vpnExit(proxyConfig(t, tc.knobs), tc.proxy, testLogger(t))
-		if exit != tc.exit || fmt.Sprint(allow) != tc.allow || (err != nil) != tc.fails {
-			t.Errorf("%q: %v %v %v", tc.knobs, exit, allow, err)
+		x, err := configureVPNExit(proxyConfig(t, tc.knobs), tc.proxy, testLogger(t))
+		if x.on != tc.exit || fmt.Sprint(x.allow) != tc.allow || fmt.Sprint(x.blocked) != tc.ports || (err != nil) != tc.fails {
+			t.Errorf("%q: %+v %v", tc.knobs, x, err)
+		}
+		if x.on && x.blocked == nil {
+			t.Errorf("%q: the ports are left to the server's default", tc.knobs)
 		}
 	}
 }

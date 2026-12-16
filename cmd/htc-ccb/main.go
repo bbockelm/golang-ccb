@@ -268,7 +268,7 @@ func run() error {
 	// directly, so it needs no CCB client credentials.
 	outboundProxy := configBool(d.Config(), "CCB_OUTBOUND_PROXY", false)
 	outboundAllowlist := ccb.SplitBrokerList(configString(d.Config(), "CCB_OUTBOUND_TARGET_ALLOWLIST", ""))
-	jobExit, jobAllowlist, err := configureVPN(cfg, jobs, outboundProxy, log)
+	jobExit, err := configureVPN(cfg, jobs, outboundProxy, log)
 	if err != nil {
 		return err
 	}
@@ -323,8 +323,9 @@ func run() error {
 		ReconnectAllowAnyIP:              configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
 		OutboundProxy:                    outboundProxy,
 		OutboundTargetAllowlist:          outboundAllowlist,
-		VPNExit:                          jobExit,
-		VPNTargetAllowlist:               jobAllowlist,
+		VPNExit:                          jobExit.on,
+		VPNTargetAllowlist:               jobExit.allow,
+		VPNBlockedPorts:                  jobExit.blocked,
 		OutboundNextHops:                 nextHops,
 		OutboundNextHopSecurity:          nextHopSec,
 		Upstream:                         upstream,
