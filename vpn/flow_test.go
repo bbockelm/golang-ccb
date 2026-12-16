@@ -5,6 +5,7 @@ package vpn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -14,10 +15,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/security"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
 
 	ccbserver "github.com/bbockelm/golang-ccb"
 	"github.com/bbockelm/golang-ccb/vpn/vpnwire"
@@ -214,7 +218,8 @@ func hostIPv4(t *testing.T) string {
 }
 
 // What a connection's far end sees of how it ends is what the near end did,
-// through the broker's own relay.
+// through the broker's own relay, or through a broker whose exit is across a
+// tunnel. A reset is seen before the relay would give up on the other side.
 func TestEndsAsTheOtherSideDid(t *testing.T) {
 	host := hostIPv4(t)
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
@@ -226,51 +231,134 @@ func TestEndsAsTheOtherSideDid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := ccbserver.New(ccbserver.Config{PublicAddress: "192.0.2.1:9618", Security: &security.SecurityConfig{Authentication: security.SecurityNever},
-		OutboundProxy: true, VPNExit: true, VPNTargetAllowlist: allow, Logger: slog.New(slog.DiscardHandler)})
+	exit := ccbserver.Config{OutboundProxy: true, VPNExit: true, VPNTargetAllowlist: allow,
+		VPNAuthorizer: func(string, string) bool { return true }}
+	t.Run("own exit", func(t *testing.T) {
+		endsAsTheOtherSideDid(t, ln, startBroker(t, exit))
+	})
+	t.Run("through another broker", func(t *testing.T) {
+		far := startBroker(t, exit)
+		local := startBroker(t, ccbserver.Config{OutboundNextHop: "<" + far.PublicAddress() + ">", OutboundNextHopSecurity: plaintext()})
+		endsAsTheOtherSideDid(t, ln, local)
+	})
+	t.Run("across a tunnel", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunnel := "tcp://" + l.Addr().String()
+		_ = l.Close()
+		exit.CarrierListen = tunnel
+		startBroker(t, exit)
+		local := startBroker(t, ccbserver.Config{OutboundNextHop: tunnel, OutboundNextHopSecurity: plaintext()})
+		endsAsTheOtherSideDid(t, ln, local)
+	})
+}
+
+func plaintext() *security.SecurityConfig {
+	return &security.SecurityConfig{AuthMethods: []security.AuthMethod{}, Authentication: security.SecurityNever,
+		Encryption: security.SecurityNever, Integrity: security.SecurityNever,
+		RemoteVersion: fmt.Sprintf("$CondorVersion: %s 2026-06-21 BuildID: test $", ccb.StreamingMinVersion)}
+}
+
+// startBroker serves a broker until the test ends.
+func startBroker(t *testing.T, cfg ccbserver.Config) *ccbserver.Server {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, _ := startServer(t, Config{Network: srv.JobNetwork()})
+	cfg.PublicAddress, cfg.Security, cfg.Logger = l.Addr().String(), plaintext(), slog.New(slog.DiscardHandler)
+	cfg.RequestTimeout = 5 * time.Second
+	srv, err := ccbserver.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.Serve(ctx, l) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return srv
+}
+
+// dialAbortable connects from the job, keeping the endpoint so that the job
+// can reset the connection.
+func (j *job) dialAbortable(dst netip.AddrPort) (*gonet.TCPConn, tcpip.Endpoint) {
+	j.t.Helper()
+	var wq waiter.Queue
+	ep, terr := j.stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if terr != nil {
+		j.t.Fatal(terr)
+	}
+	entry, connected := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&entry)
+	defer wq.EventUnregister(&entry)
+	terr = ep.Connect(fullAddr(dst))
+	if _, ok := terr.(*tcpip.ErrConnectStarted); ok {
+		select {
+		case <-connected:
+		case <-time.After(10 * time.Second):
+			j.t.Fatal("the connection was not made")
+		}
+		terr = ep.LastError()
+	}
+	if terr != nil {
+		j.t.Fatal(terr)
+	}
+	c := gonet.NewTCPConn(&wq, ep)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	j.t.Cleanup(func() { _ = c.Close() })
+	return c, ep
+}
+
+func endsAsTheOtherSideDid(t *testing.T, ln net.Listener, broker *ccbserver.Server) {
+	path, _ := startServer(t, Config{Network: broker.JobNetwork()})
 	j := startJob(t, path, vpnwire.Hello{})
 	dst := netip.MustParseAddrPort(ln.Addr().String())
 
 	for _, tc := range []struct {
 		name  string
-		end   func(job *gonet.TCPConn, server *net.TCPConn) (far net.Conn)
+		end   func(job *gonet.TCPConn, ep tcpip.Endpoint, server *net.TCPConn) (far net.Conn)
 		reset bool
 	}{
-		{"the server resets", func(job *gonet.TCPConn, server *net.TCPConn) net.Conn {
+		{"the server resets", func(job *gonet.TCPConn, _ tcpip.Endpoint, server *net.TCPConn) net.Conn {
 			_ = server.SetLinger(0)
 			_ = server.Close()
 			return job
 		}, true},
-		{"the server ends", func(job *gonet.TCPConn, server *net.TCPConn) net.Conn {
+		{"the job resets", func(_ *gonet.TCPConn, ep tcpip.Endpoint, server *net.TCPConn) net.Conn {
+			ep.Abort()
+			return server
+		}, true},
+		{"the server ends", func(job *gonet.TCPConn, _ tcpip.Endpoint, server *net.TCPConn) net.Conn {
 			_ = server.CloseWrite()
 			return job
 		}, false},
-		{"the job ends", func(job *gonet.TCPConn, server *net.TCPConn) net.Conn {
+		{"the job ends", func(job *gonet.TCPConn, _ tcpip.Endpoint, server *net.TCPConn) net.Conn {
 			_ = job.CloseWrite()
 			return server
 		}, false},
-		{"the session ends", func(_ *gonet.TCPConn, server *net.TCPConn) net.Conn {
+		{"the session ends", func(_ *gonet.TCPConn, _ tcpip.Endpoint, server *net.TCPConn) net.Conn {
 			_ = j.conn.Close()
 			return server
 		}, true},
 	} {
-		c := j.mustDial(dst).(*gonet.TCPConn)
+		c, ep := j.dialAbortable(dst)
 		s, err := ln.Accept()
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = s.SetDeadline(time.Now().Add(10 * time.Second))
 		for _, d := range [][2]net.Conn{{c, s}, {s, c}} {
+			_ = d[1].SetDeadline(time.Now().Add(10 * time.Second))
 			_, _ = d[0].Write([]byte("part"))
 			if _, err := io.ReadFull(d[1], make([]byte, 4)); err != nil {
 				t.Fatalf("%s: %v", tc.name, err)
 			}
 		}
-		_, err = tc.end(c, s.(*net.TCPConn)).Read(make([]byte, 1))
+		far := tc.end(c, ep, s.(*net.TCPConn))
+		// Well before the relay's 5 s wait for what is still on its way.
+		_ = far.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = far.Read(make([]byte, 1))
 		var timeout net.Error
 		if err == nil || errors.Is(err, io.EOF) == tc.reset || errors.As(err, &timeout) && timeout.Timeout() {
 			t.Errorf("%s: the far end read %v; a reset is %v", tc.name, err, tc.reset)

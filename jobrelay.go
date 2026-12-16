@@ -250,8 +250,8 @@ type jobHalfEnd struct {
 	src, dst net.Conn
 	err      error
 	// dstFailed is that dst took no more of what src sends. Where the kernel
-	// does the copying it does not say which of them failed, and this is the
-	// guess that loses nothing.
+	// does the copying it does not say which of them failed: it is dst unless
+	// src has ended, the guess that loses nothing.
 	dstFailed bool
 	noHalf    bool // dst cannot half-close
 }
@@ -261,7 +261,7 @@ func copyJobHalf(pace context.Context, dst, src net.Conn, n *atomic.Int64, side 
 	r := newThrottledReader(pace, src, lims)
 	if len(lims) == 0 && tcpBoth(dst, src) {
 		e.err = copyCounting(dst, src, n, r, false)
-		e.dstFailed = e.err != nil
+		e.dstFailed = e.err != nil && !tcpReadEnded(src)
 	} else {
 		w := &writeNoter{Conn: dst}
 		e.err = copyCounting(w, src, n, r, true)
