@@ -360,19 +360,33 @@ func TestPackets(t *testing.T) {
 }
 
 // UDP that is not carried is refused, rather than lost: to anywhere when the
-// exit has none, and to the job's own subnet.
+// exit has none, and to the job's own subnet whether it has or not.
 func TestUDPRefused(t *testing.T) {
-	path, _ := startServer(t, Config{Network: newFakeNet()})
-	send, recv := rawJob(t, path)
-	for _, dst := range []string{"93.184.216.34", "10.77.0.9", "10.77.0.1"} {
-		p := ipv4Packet(dst, header.UDPProtocolNumber, header.UDPMinimumSize)
-		header.UDP(p[header.IPv4MinimumSize:]).Encode(&header.UDPFields{SrcPort: 4000, DstPort: 123, Length: header.UDPMinimumSize})
-		send(p)
-		ip := header.IPv4(recv())
-		ic := header.ICMPv4(ip.Payload())
-		if ic.Type() != header.ICMPv4DstUnreachable || ic.Code() != header.ICMPv4PortUnreachable {
-			t.Errorf("UDP to %s: answered % x, want port unreachable", dst, []byte(ip))
+	for _, exitUDP := range []bool{false, true} {
+		n := newFakeNet()
+		dsts := []string{"10.77.0.9", "10.77.0.1"}
+		if exitUDP {
+			n.udp = func(_ netip.AddrPort, c net.Conn) { echo(c) }
+		} else {
+			dsts = append(dsts, "93.184.216.34")
 		}
+		path, _ := startServer(t, Config{Network: n})
+		send, recv := rawJob(t, path)
+		for _, dst := range dsts {
+			p := ipv4Packet(dst, header.UDPProtocolNumber, header.UDPMinimumSize)
+			header.UDP(p[header.IPv4MinimumSize:]).Encode(&header.UDPFields{SrcPort: 4000, DstPort: 123, Length: header.UDPMinimumSize})
+			send(p)
+			ip := header.IPv4(recv())
+			ic := header.ICMPv4(ip.Payload())
+			if ic.Type() != header.ICMPv4DstUnreachable || ic.Code() != header.ICMPv4PortUnreachable {
+				t.Errorf("exit UDP %v: UDP to %s: answered % x, want port unreachable", exitUDP, dst, []byte(ip))
+			}
+		}
+		n.mu.Lock()
+		if len(n.flows) != 0 {
+			t.Errorf("exit UDP %v: flows %v went to the exit", exitUDP, n.flows)
+		}
+		n.mu.Unlock()
 	}
 }
 

@@ -523,3 +523,24 @@ func TestJobIdentity(t *testing.T) {
 		}
 	})
 }
+
+// An exit that names nobody who may send jobs' traffic refuses all of it.
+func TestJobExitWithoutSenders(t *testing.T) {
+	serverSec, clientSec := tokenSecurity(t)
+	synctest.Test(t, func(t *testing.T) {
+		exit := newBubbleBroker(t, Limits{}, func(c *Config) {
+			c.OutboundProxy, c.VPNExit, c.Security = true, true, serverSec()
+		})
+		exit.srv.outbound = &pipeOutbound{srv: exit.srv}
+		for _, target := range []string{jobTargetTCP + "93.184.216.34:80", jobTargetUDP + "93.184.216.34:53", jobTargetCheck} {
+			c, err := ccb.OutboundConnect(t.Context(), "192.0.2.100:9618", target,
+				ccb.OutboundOptions{Security: clientSec("h-1"), Dial: exit.dialer("198.51.100.1")})
+			if err == nil {
+				_ = c.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "CCB_VPN_ALLOW") {
+				t.Errorf("%s: %v", target, err)
+			}
+		}
+	})
+}

@@ -678,7 +678,7 @@ func TestSessionEndResets(t *testing.T) {
 			_ = server.Close()
 			time.Sleep(time.Second)
 			_, err = io.ReadAll(a)
-			if tc.want == io.EOF && err == nil {
+			if errors.Is(tc.want, io.EOF) && err == nil {
 				err = io.EOF
 			}
 			if !errors.Is(err, tc.want) {
