@@ -567,6 +567,63 @@ data and heard nothing for three seconds asks at once.
 after the other, not side by side: a WebSocket opened and not used counts
 against the client's address at the broker.
 
+**Measured** with `test/carrierbench`: eight bulk flows in each direction at
+1 Gbit/s with a 20 ms queue, and a small request and its answer on a flow of its
+own. "Two WebSockets" has the bulk flows on one and the small flow on the other;
+the broker opens one. "8 MiB" is the yamux stream window, which the broker has at
+256 KiB. CPU is seconds per GB, client and server.
+
+| Round trip, loss | Carrier | Mbit/s up / down | Delay, median / p99 | CPU |
+|---|---|---|---|---|
+| 20 ms, 0 | WebSocket | 639 / 640 | 25 / 31 ms | 2.1 / 2.7 |
+| | WebSocket, 8 MiB | 730 / 691 | 73 / 104 ms | 2.7 / 2.5 |
+| | two WebSockets | 649 / 648 | 22 / 27 ms | 2.3 / 2.7 |
+| | two WebSockets, 8 MiB | 733 / 729 | 29 / 42 ms | 2.7 / 2.6 |
+| | WebTransport | 904 / 882 | 32 / 33 ms | 3.5 / 3.7 |
+| 20 ms, 0.1% | WebSocket | 16 / 17 | 960 / 1495 ms | 8.7 / 7.1 |
+| | WebSocket, 8 MiB | 20 / 21 | 11.1 / 23.4 s | 6.9 / 6.1 |
+| | two WebSockets | 23 / 16 | 23 / 48 ms | 11.0 / 9.6 |
+| | two WebSockets, 8 MiB | 23 / 21 | 23 / 45 ms | 9.1 / 8.3 |
+| | WebTransport | 25 / 28 | 29 / 43 ms | 23.9 / 24.8 |
+| 80 ms, 0 | WebSocket | 202 / 202 | 82 / 87 ms | 2.4 / 2.7 |
+| | WebSocket, 8 MiB | 257 / 279 | 116 / 151 ms | 2.2 / 2.3 |
+| | two WebSockets | 201 / 202 | 82 / 88 ms | 2.4 / 2.9 |
+| | two WebSockets, 8 MiB | 249 / 281 | 82 / 90 ms | 2.4 / 2.4 |
+| | WebTransport | 846 / 718 | 82 / 97 ms | 3.7 / 4.3 |
+| 80 ms, 0.1% | WebSocket | 8 / 11 | 4.7 / 7.0 s | 10.5 / 6.5 |
+| | WebSocket, 8 MiB (2 runs) | 6 / 5 | 47 / 90 s | 6.7 / 6.8 |
+| | two WebSockets | 8 / 10 | 83 / 91 ms | 17.6 / 15.1 |
+| | two WebSockets, 8 MiB | 10 / 12 | 83 / 153 ms | 20.5 / 13.5 |
+| | WebTransport | 13 / 8 | 101 / 147 ms | 49.4 / 50.7 |
+
+Uploads alone on a slow uplink, 40 ms round trip with a 100 ms queue; the
+throughput is the same for all. The two WebSockets have a window of 1 MiB here;
+one WebSocket with that window has a delay within 5% of the one shown.
+
+| Uplink, uploads | Carrier | Delay, median / p99 | CPU |
+|---|---|---|---|
+| 2 Mbit/s, 64 | WebSocket | 9.8 / 9.8 s | 8.7 / 65.2 |
+| | two WebSockets | 113 / 132 ms | 22.6 / 68.3 |
+| | WebTransport | 480 / 550 ms | 81.6 / 91.3 |
+| 10 Mbit/s, 64 | WebSocket | 2.2 / 2.3 s | 5.3 / 36.1 |
+| | two WebSockets | 119 / 138 ms | 7.2 / 36.2 |
+| | WebTransport | 189 / 213 ms | 59.0 / 66.6 |
+| 50 Mbit/s, 256 | WebSocket | 1.8 / 1.8 s | 3.7 / 15.6 |
+| | two WebSockets | 119 / 139 ms | 3.3 / 15.7 |
+| | WebTransport | 177 / 200 ms | 26.3 / 32.8 |
+
+The median delay over two WebSockets is as low as over WebTransport or lower in
+all of these networks, for less CPU. WebTransport carries more on paths without
+loss, and most on long ones: at 80 ms about four times as much as a WebSocket
+with the broker's window, which is what limits that one, and about three times
+as much as one with 8 MiB. With 0.1% loss all of them carry little.
+
+Limits of these numbers: they are medians of three runs, and runs differ
+(WebTransport at 80 ms without loss: 594 to 949 Mbit/s up). Both ends ran on one
+otherwise idle machine (Linux 7.0, arm64), in network namespaces with `netem`
+between them, not over a real network. TCP used CUBIC; the kernel had no BBR,
+and QUIC has NewReno only.
+
 ---
 
 ## 4. Carrier B — Filesystem tunnel (detailed)
