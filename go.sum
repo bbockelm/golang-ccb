@@ -44,8 +44,8 @@ github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8
 github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
 github.com/htcondor/cedar v0.7.28 h1:+ICxmqj06s0GvnrJkAPeEOqd3S4WjOCxdC0kf2fTvug=
 github.com/htcondor/cedar v0.7.28/go.mod h1:4l97LWUyovaM4eGkMJu6Ao/w8s7KpKxsRyaxoeZo0RM=
-github.com/htcondor/golang-htcondor v0.37.1 h1:FkT4/QQ+K1+bnx0gSqfGWk0JCUUyObLula/+ouBpQ1c=
-github.com/htcondor/golang-htcondor v0.37.1/go.mod h1:LkCPE8QbSAchNO/CQsVFg9isGBMC8UGUZpY14UvAEFw=
+github.com/htcondor/golang-htcondor v0.38.0 h1:ihSeghjC+ABji7rOQopV66hTYz1mKVCf/IRFNjaXksw=
+github.com/htcondor/golang-htcondor v0.38.0/go.mod h1:LkCPE8QbSAchNO/CQsVFg9isGBMC8UGUZpY14UvAEFw=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
 github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
 github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=

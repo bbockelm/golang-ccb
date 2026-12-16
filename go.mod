@@ -62,7 +62,7 @@ require (
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/htcondor/golang-htcondor v0.37.1
+	github.com/htcondor/golang-htcondor v0.38.0
 	github.com/pkg/errors v0.9.1 // indirect
 	golang.org/x/crypto v0.61.0
 )
