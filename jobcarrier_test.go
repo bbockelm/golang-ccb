@@ -136,7 +136,9 @@ func TestCarrierEndsMidTransfer(t *testing.T) {
 		if _, err := io.Copy(io.Discard, to); err == nil || errors.Is(err, io.EOF) {
 			t.Errorf("download %v: the receiver saw a clean end (%v)", download, err)
 		}
-		<-stopped
+		if err := <-stopped; err == nil {
+			t.Errorf("download %v: the sender's write did not fail", download)
+		}
 	}
 }
 

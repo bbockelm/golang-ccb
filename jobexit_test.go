@@ -499,7 +499,7 @@ func TestJobExitPolicyNamedAddress(t *testing.T) {
 		mine := netip.MustParseAddr("93.184.216.1")
 		otherPort, minePort := netip.MustParseAddrPort("8.8.8.8:80"), netip.AddrPortFrom(mine, 80)
 		var mu sync.Mutex
-		answer, err, stall := []netip.Addr(nil), error(errors.New("no such host")), false
+		answer, err, stall := []netip.Addr(nil), errors.New("no such host"), false
 		p := &jobExitPolicy{public: "<ccb.example.org:9618>",
 			ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) { return map[netip.Addr]bool{}, nil },
 			lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
