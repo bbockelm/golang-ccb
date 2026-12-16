@@ -3,6 +3,7 @@ package ccbserver
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -107,6 +108,80 @@ func TestSQLiteStoreFlushesOnClose(t *testing.T) {
 	recs, _ := st2.Load(context.Background())
 	if len(recs) != 1 || recs[0].CCBID != 7 {
 		t.Errorf("Close did not flush pending write: %+v", recs)
+	}
+}
+
+// TestSQLiteStoreKeepsWhatItCouldNotWrite: while something else holds the
+// database, Put does not wait, and nothing is lost when writing fails.
+func TestSQLiteStoreKeepsWhatItCouldNotWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.db")
+	unused, shared := openSharedTestStore(t, path, time.Hour)
+	defer func() { _ = shared.Close() }()
+	defer func() { _ = unused.(*sqliteStore).Close() }()
+	logs := &logCatcher{}
+	st, err := openReconnectStore(shared.SharedDB(), shared.Seal, shared.Unseal, time.Millisecond, 500*time.Millisecond, slog.New(logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.(*sqliteStore).Close() }()
+
+	// A session cache snapshot, as far as the store can tell.
+	busy, err := shared.SharedDB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(id uint64, cookie string) {
+		st.Put(ReconnectRecord{CCBID: id, Cookie: cookie, UpdatedAt: time.Unix(1, 0)})
+	}
+	put(1, "old")
+	put(2, "kept")
+	waitFor(t, "a write to fail", func() bool { return logs.saw("ccb reconnect store: write failed, will retry") })
+	const n = 5000 // a pool's worth, with the database still held
+	for id := uint64(3); id <= n; id++ {
+		put(id, "c")
+	}
+	put(1, "new")
+	if err := busy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "every record to be written", func() bool {
+		return logs.saw("ccb reconnect store: caught up after failed writes")
+	})
+	recs, err := st.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != n {
+		t.Errorf("%d records written, want %d", len(recs), n)
+	}
+	for _, r := range recs {
+		if want := map[uint64]string{1: "new", 2: "kept"}[r.CCBID]; want != "" && r.Cookie != want {
+			t.Errorf("ccbid %d has cookie %q, want %q", r.CCBID, r.Cookie, want)
+		}
+	}
+}
+
+// TestSQLiteStorePutBack: what could not be written is pending again, but does
+// not replace an operation that came while it was being written.
+func TestSQLiteStorePutBack(t *testing.T) {
+	s := &sqliteStore{pending: map[uint64]storeOp{}}
+	for id := uint64(1); id <= 3; id++ {
+		s.Put(ReconnectRecord{CCBID: id, Cookie: "old"})
+	}
+	if got := s.take(2); len(got) != 2 || len(s.pending) != 1 {
+		t.Fatalf("took %d of 3 and left %d, want 2 and 1", len(got), len(s.pending))
+	} else {
+		s.putBack(got)
+	}
+	batch := s.take(3)
+	s.Put(ReconnectRecord{CCBID: 1, Cookie: "new"})
+	s.Delete(2)
+	if left := s.putBack(batch); left != 3 {
+		t.Errorf("%d pending, want 3", left)
+	}
+	if s.pending[1].rec.Cookie != "new" || !s.pending[2].del || s.pending[3].rec.Cookie != "old" {
+		t.Errorf("wrong operations pending: %+v", s.pending)
 	}
 }
 
