@@ -70,6 +70,9 @@ type Session struct {
 	// background is what the session's background streams share.
 	background background
 
+	// received counts the frames read from the peer.
+	received atomic.Uint64
+
 	// recvDoneCh is closed when recv() exits to avoid a race
 	// between stream registration and stream shutdown
 	recvDoneCh chan struct{}
@@ -373,8 +376,14 @@ func (s *Session) keepalive() {
 	for {
 		select {
 		case <-time.After(s.config.KeepAliveInterval):
+			before := s.received.Load()
 			_, err := s.Ping()
 			if err != nil {
+				if s.received.Load() != before && !errors.Is(err, ErrSessionShutdown) {
+					// The peer is sending: the ping, or its answer,
+					// waits behind what is on its way.
+					continue
+				}
 				if !errors.Is(err, ErrSessionShutdown) {
 					s.logger.Printf("[ERR] yamux: keepalive failed: %v", err)
 					s.exitErr(ErrKeepAliveTimeout)
@@ -560,6 +569,8 @@ func (s *Session) recvLoop() error {
 			}
 			return err
 		}
+
+		s.received.Add(1)
 
 		// Verify the version
 		if hdr.Version() != protoVersion {

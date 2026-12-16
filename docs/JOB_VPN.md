@@ -121,6 +121,14 @@ CCB_VPN_SOCKET        = /run/htc-ccb/vpn.sock
 | `CCB_VPN_MAX_SESSIONS_PER_USER` | the same for one uid (128) |
 | `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One that has ended counts until the job has taken all that came over it |
 | `CCB_VPN_MAX_MEMORY` | MiB the connections of all jobs may hold in the broker (2048). Each counts as 768 KiB, and past half of the whole a job gets no more than an equal part. A connection past it is refused |
+| `CCB_VPN_OWN_TUNNEL` | give jobs' traffic a second tunnel to the same outside broker (`false`) |
+
+Jobs' traffic waits for that of the daemons on the host, so that it does not
+slow them down, but within one tunnel a lost packet holds up everything behind
+it, whoever sent it. On a path that loses packets set
+`CCB_VPN_OWN_TUNNEL = true`. The outside broker then holds two tunnels for each
+host with jobs. It applies to `ws`, `wss`, `http`, `https` and `tcp` tunnels;
+jobs' traffic shares any other.
 
 The broker needs no privileges for this. It needs the uids of its callers to
 mean the same to it as to them, so do not give it a user namespace of its own.

@@ -62,6 +62,7 @@ type Stream struct {
 
 	gone     chan struct{} // closed when the stream fails
 	goneOnce sync.Once
+	cut      bool          // it ended without the peer's having ended it
 	settled  chan struct{} // after Reset, closed when the peer has seen it
 }
 
@@ -115,7 +116,7 @@ START:
 		if s.recvBuf == nil || s.recvBuf.Len() == 0 {
 			s.recvLock.Unlock()
 			s.stateLock.Unlock()
-			return 0, io.EOF
+			return 0, s.endOfStream()
 		}
 		s.recvLock.Unlock()
 	case streamReset:
@@ -418,7 +419,9 @@ func (s *Stream) closeTimeout() {
 // forceClose is used for when the session is exiting
 func (s *Stream) forceClose() {
 	s.stateLock.Lock()
+	cut := s.state != streamRemoteClose && s.state != streamClosed
 	s.state = streamClosed
+	s.cut = cut
 	s.stateLock.Unlock()
 	s.notifyWaiting()
 	s.fail()

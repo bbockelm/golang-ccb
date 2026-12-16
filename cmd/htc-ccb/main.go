@@ -328,6 +328,7 @@ func run() error {
 		VPNTargetAllowlist:               jobExit.allow,
 		VPNTargetDenylist:                jobExit.deny,
 		VPNBlockedPorts:                  jobExit.blocked,
+		VPNOwnCarrier:                    configBool(d.Config(), "CCB_VPN_OWN_TUNNEL", false),
 		OutboundNextHops:                 nextHops,
 		OutboundNextHopSecurity:          nextHopSec,
 		Upstream:                         upstream,

@@ -1,6 +1,7 @@
 package yamux
 
 import (
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -156,6 +157,18 @@ func (s *Stream) Settle() {
 	if settled != nil {
 		<-settled
 	}
+}
+
+// endOfStream is what a read past the last byte returns. A background stream
+// tells an end that its peer did not send, because the session failed, from one
+// that it did.
+func (s *Stream) endOfStream() error {
+	s.stateLock.Lock()
+	defer s.stateLock.Unlock()
+	if s.cut && s.bg.on.Load() {
+		return ErrConnectionReset
+	}
+	return io.EOF
 }
 
 // Gone returns a channel that is closed when the stream has been reset, by

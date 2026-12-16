@@ -764,6 +764,26 @@ func (s *Server) carrierFor(addr string) *carrierClient {
 	return nil
 }
 
+// jobCarrier returns a second carrier to ref's broker for jobs' traffic, or nil
+// when that is to share the first (Config.VPNOwnCarrier). It is not one of
+// hopCarriers: nothing registers over it.
+func (s *Server) jobCarrier(ref carrierRef) (*carrierClient, error) {
+	if !s.cfg.VPNOwnCarrier {
+		return nil, nil
+	}
+	switch ref.scheme {
+	case "ws", "https", "tcp":
+		cc, err := newCarrierClient(ref, s.cfg, s.log.With("for", "jobs"), &carrier.HumanGate{})
+		if err == nil {
+			s.jobCarriers = append(s.jobCarriers, cc)
+		}
+		return cc, err
+	}
+	s.log.Warn("jobs' traffic shares the tunnel of the broker's other connections: "+
+		"only ws, wss, http, https and tcp tunnels can be opened twice", "carrier", ref.describe())
+	return nil, nil
+}
+
 // startCarrierListener runs an outside CCB's acceptor for inside CCBs arriving
 // over a carrier: one byte pipe per inside CCB, yamux-server multiplexed into
 // ordinary command streams served by the same cedar command loop as TCP.

@@ -582,3 +582,109 @@ func TestUpstream(t *testing.T) {
 		_, _ = client.Close(), server.Close()
 	})
 }
+
+// A path that takes longer than a ping may wait to carry what is queued on it,
+// both ways, does not end the session while bytes keep arriving.
+func TestKeepaliveFullPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := func() *Config {
+			c := quietConfig()
+			c.KeepAliveInterval, c.ConnectionWriteTimeout = 5*time.Second, 5*time.Second
+			c.MaxStreamWindowSize = 8 << 20
+			return c
+		}
+		// 4 MiB at 1 Mbit/s is more than 30 s.
+		a, b := newPath(megabit, 40*time.Millisecond, 4<<20), newPath(megabit, 40*time.Millisecond, 4<<20)
+		client, err := Client(pathEnd{in: a, out: b}, config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, err := Server(pathEnd{in: b, out: a}, config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = client.Close(), server.Close() })
+		bulk := func(st *Stream) {
+			go func() { _, _ = io.Copy(io.Discard, st) }()
+			go func() {
+				for b := make([]byte, 64<<10); ; {
+					if _, err := st.Write(b); err != nil {
+						return
+					}
+				}
+			}()
+		}
+		for range 2 {
+			st, err := client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bulk(st)
+			peer, err := server.AcceptStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bulk(peer)
+		}
+		time.Sleep(2 * time.Minute)
+		if client.IsClosed() || server.IsClosed() {
+			t.Errorf("the session ended: client %v, server %v", client.IsClosed(), server.IsClosed())
+		}
+		// Once nothing arrives, it does end.
+		a.mu.Lock()
+		a.buffer = 0
+		a.mu.Unlock()
+		b.mu.Lock()
+		b.buffer = 0
+		b.mu.Unlock()
+		time.Sleep(2 * time.Minute)
+		if !client.IsClosed() || !server.IsClosed() {
+			t.Errorf("a session whose peer sends nothing is still open: client %v, server %v", !client.IsClosed(), !server.IsClosed())
+		}
+	})
+}
+
+// A background stream whose session ends reads a reset, unless its peer had
+// ended it first; an ordinary one reads an end of file either way.
+func TestSessionEndResets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			background, peerClosed bool
+			want                   error
+		}{
+			{true, false, ErrConnectionReset},
+			{true, true, io.EOF},
+			{false, false, io.EOF},
+		} {
+			client, server := sessions(t, 10*megabit, 20*time.Millisecond, 4<<20)
+			a, err := client.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			b, err := server.AcceptStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.background {
+				a.SetBackground()
+			}
+			if tc.peerClosed {
+				_ = b.Close()
+			}
+			time.Sleep(time.Second)
+			_ = server.Close()
+			time.Sleep(time.Second)
+			_, err = io.ReadAll(a)
+			if tc.want == io.EOF && err == nil {
+				err = io.EOF
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("background %v, the peer closed it %v: read %v, want %v", tc.background, tc.peerClosed, err, tc.want)
+			}
+			_ = client.Close()
+		}
+	})
+}

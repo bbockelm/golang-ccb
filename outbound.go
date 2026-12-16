@@ -92,6 +92,7 @@ type nextHopTransport struct {
 	sec     *security.SecurityConfig
 	timeout time.Duration
 	dial    ccb.BrokerDialer // non-nil ⇒ reach the next hop over a carrier, not TCP
+	jobs    *carrierClient   // if set, the carrier for jobs' traffic
 }
 
 // nextHopSecurity is the security config for the CCB_PROXY_CONNECT handshake
@@ -120,8 +121,12 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 	dial := t.dial
 	var job net.Conn // the stream a job's flow is being opened on
 	if dial != nil && isJobTarget(target) {
+		through := t.dial
+		if t.jobs != nil {
+			through = t.jobs.dial
+		}
 		dial = func(ctx context.Context, broker string) (net.Conn, error) {
-			c, err := t.dial(ctx, broker)
+			c, err := through(ctx, broker)
 			if err == nil {
 				carrier.Background(c)
 				job = c

@@ -132,6 +132,12 @@ type Config struct {
 	// empty and not nil. Mirrors config CCB_VPN_BLOCKED_PORTS.
 	VPNBlockedPorts []uint16
 
+	// VPNOwnCarrier gives jobs' traffic a carrier of its own to each next hop
+	// that is a wss://, ws://, https:// or tcp:// one, opened when the first of
+	// their flows needs it. Otherwise it shares the carrier of the broker's other
+	// connections. Mirrors config CCB_VPN_OWN_TUNNEL.
+	VPNOwnCarrier bool
+
 	// OutboundNextHop, if set, makes this an "inside" CCB: instead of dialing an
 	// outbound target directly, it forwards the CCB_PROXY_CONNECT to this next-hop
 	// CCB broker (a Sinful) and splices the resulting pipe -- the recursive
@@ -583,6 +589,9 @@ type Server struct {
 	// or nil when no hop is a carrier.
 	hopCarriers []*carrierClient
 	carrier     *carrierClient
+	// jobCarriers are the second carriers of hopCarriers, for jobs' traffic
+	// alone (Config.VPNOwnCarrier).
+	jobCarriers []*carrierClient
 
 	// console rendezvouses a carrier that needs a person with an administrator
 	// who has attached to finish the login.
@@ -918,7 +927,7 @@ func (s *Server) startBackground(ctx context.Context) {
 	if len(s.hopCarriers) > 0 {
 		go func() {
 			<-ctx.Done()
-			for _, cc := range s.hopCarriers {
+			for _, cc := range append(s.hopCarriers, s.jobCarriers...) {
 				cc.close()
 			}
 		}()
@@ -1839,6 +1848,7 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		return nil, fmt.Errorf("ccbserver: OutboundNextHopSecurity is required when OutboundNextHop is set")
 	}
 	var nts []hopTransport
+	var err error
 	for _, hop := range hops {
 		// Trivial self-loop guard. A deeper A->B->A cycle is a
 		// misconfiguration bounded by the connect timeout; the wire format
@@ -1857,6 +1867,9 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		}
 		if cc := s.carrierFor(hop); cc != nil {
 			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
+			if nt.jobs, err = s.jobCarrier(cc.ref); err != nil {
+				return nil, err
+			}
 		}
 		nts = append(nts, hopTransport{broker: hop, t: nt})
 	}
