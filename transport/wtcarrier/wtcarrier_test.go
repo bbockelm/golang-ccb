@@ -185,9 +185,10 @@ func TestMux(t *testing.T) {
 	}
 	_ = md.Close()
 	eventually(t, "the listener sees the pipe close", func() bool { return closed.Load() == 1 })
-	if opened.Load() != 1 || s.ws.Sessions() != 0 || s.wt.Sessions() != 0 {
-		t.Errorf("opened %d, sessions %d, WebTransport sessions %d", opened.Load(), s.ws.Sessions(), s.wt.Sessions())
+	if opened.Load() != 1 {
+		t.Errorf("opened %d pipes, want 1", opened.Load())
 	}
+	eventually(t, "the session is given back to the limits", func() bool { return s.ws.Sessions() == 0 && s.wt.Sessions() == 0 })
 }
 
 // TestHandshake checks what TLS and QUIC negotiate: a hybrid key exchange,

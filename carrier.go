@@ -25,6 +25,7 @@ import (
 	"github.com/bbockelm/golang-ccb/transport/sshcarrier/remotebin"
 	"github.com/bbockelm/golang-ccb/transport/tcpcarrier"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
+	"github.com/bbockelm/golang-ccb/transport/wtcarrier"
 )
 
 // A broker address may name a non-TCP carrier instead of a "host:port" Sinful.
@@ -36,6 +37,7 @@ import (
 //	fs:<absolute-dir>          filesystem carrier, e.g. fs:/gpfs/pool/ccb-tunnel
 //	ws://host:port/path        WebSocket carrier (plaintext; test/dev)
 //	wss://host:port/path       WebSocket carrier over TLS (production)
+//	wts://host:port/path       WebTransport carrier, over UDP (falls back to wss://)
 //	https://host:port/path     HTTPS request/response carrier (no Upgrade needed)
 //	http://host:port/path      the same, plaintext (test/dev, or a no-CONNECT proxy)
 //	tcp://host:port            raw carrier pipe over TCP (behind a tunnel)
@@ -43,9 +45,9 @@ import (
 //	stdio:                     this process's own stdin/stdout is the pipe
 //	ssh://[user@]host[:port]   an SSH session this broker opens itself
 type carrierRef struct {
-	scheme string // "fs", "ws" (ws:// and wss://), "https" (http:// and https://), "tcp", "cmd", "stdio" or "ssh"
+	scheme string // "fs", "ws" (ws:// and wss://), "wts", "https" (http:// and https://), "tcp", "cmd", "stdio" or "ssh"
 	path   string // filesystem root for scheme "fs"
-	url    string // full URL for schemes "ws" and "https"
+	url    string // full URL for schemes "ws", "wts" and "https"
 	addr   string // host:port for scheme "tcp", host[:port] for "ssh"
 	argv   string // the unparsed command line for scheme "cmd"
 	user   string // login name for scheme "ssh", when the address carries one
@@ -69,6 +71,9 @@ func parseCarrierRef(addr string) (carrierRef, bool) {
 	}
 	if strings.HasPrefix(addr, "ws://") {
 		return carrierRef{scheme: "ws", url: addr}, true
+	}
+	if strings.HasPrefix(addr, wtcarrier.Scheme+"://") {
+		return carrierRef{scheme: wtcarrier.Scheme, url: addr, tls: true}, true
 	}
 	if strings.HasPrefix(addr, "https://") {
 		return carrierRef{scheme: "https", url: addr, tls: true}, true
@@ -138,7 +143,7 @@ func (r carrierRef) describe() string {
 	switch r.scheme {
 	case "ws":
 		return "ws:" + r.url
-	case "https":
+	case "https", wtcarrier.Scheme:
 		return r.url
 	case "tcp":
 		return "tcp://" + r.addr
@@ -176,7 +181,12 @@ type carrierClient struct {
 	proxy           func(*http.Request) (*url.URL, error)
 	keepalive       time.Duration
 	pollHold        time.Duration // HTTPS carrier
-	fallback        bool          // ws: fall back to the HTTPS carrier
+	fallback        bool          // ws and wts: fall back to the HTTPS carrier
+	maxStreams      int           // wts
+
+	// wt decides between WebTransport and what it falls back to; nil unless
+	// the scheme is wts.
+	wt *webTransportSource
 
 	// gate parks this carrier when a login needs a person. Never nil --
 	// every construction site passes one, and the dial closure dereferences it.
@@ -315,6 +325,7 @@ func newCarrierClient(ref carrierRef, cfg Config, log *slog.Logger, gate *carrie
 		keepalive:       cfg.CarrierKeepalive,
 		pollHold:        cfg.CarrierPollHold,
 		fallback:        cfg.CarrierFallback,
+		maxStreams:      cfg.CarrierWebTransportMaxStreams,
 		exhausted:       make(chan struct{}),
 		closed:          make(chan struct{}),
 		gate:            gate,
@@ -338,12 +349,10 @@ func (c *carrierClient) pipeSource(cfg Config) (carrier.PipeSource, error) {
 			return fstun.Dial(ctx, c.ref.fstunConfig())
 		}), nil
 	case "ws":
-		if c.fallback {
-			return c.fallbackSource(label), nil
-		}
-		return carrier.Dialing(label, func(ctx context.Context) (net.Conn, error) {
-			return wscarrier.Dial(ctx, c.wsDialConfig())
-		}), nil
+		return c.webSocketSource(label), nil
+	case wtcarrier.Scheme:
+		c.wt = c.newWebTransportSource(label, cfg.CarrierWebTransportOnly)
+		return c.wt, nil
 	case "https":
 		return carrier.Dialing(label, func(ctx context.Context) (net.Conn, error) {
 			return httpcarrier.Dial(ctx, c.httpDialConfig(c.ref.url))
@@ -403,6 +412,17 @@ func (c *carrierClient) pipeSource(cfg Config) (carrier.PipeSource, error) {
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", c.ref.scheme)
 	}
+}
+
+// webSocketSource dials the WebSocket carrier, with its own fallback when that
+// is on.
+func (c *carrierClient) webSocketSource(label string) carrier.PipeSource {
+	if c.fallback {
+		return c.fallbackSource(label)
+	}
+	return carrier.Dialing(label, func(ctx context.Context) (net.Conn, error) {
+		return wscarrier.Dial(ctx, c.wsDialConfig())
+	})
 }
 
 // cmdDialConfig parses and validates the configured command line once, at
@@ -469,10 +489,11 @@ func (c *carrierClient) sshConfig(cfg Config) (sshcarrier.Config, *sshcarrier.St
 }
 
 // wsDialConfig is the WebSocket dial parameters for this carrier, in one place
-// so the dial and the route reported in logs cannot drift apart.
+// so the dial and the route reported in logs cannot drift apart. For a
+// WebTransport carrier they are those of its fallback.
 func (c *carrierClient) wsDialConfig() wscarrier.DialConfig {
 	return wscarrier.DialConfig{
-		URL:             c.ref.url,
+		URL:             wtcarrier.WebSocketURL(c.ref.url),
 		Token:           c.token,
 		TokenSource:     c.tokenSource,
 		TLS:             c.clientTLS,
@@ -509,7 +530,7 @@ func (c *carrierClient) route() string {
 	var proxyURL *url.URL
 	var err error
 	switch c.ref.scheme {
-	case "ws":
+	case "ws", wtcarrier.Scheme:
 		proxyURL, err = c.wsDialConfig().ResolvedProxy()
 	case "https":
 		proxyURL, err = c.httpDialConfig(c.ref.url).ResolvedProxy()
@@ -518,6 +539,9 @@ func (c *carrierClient) route() string {
 	}
 	if err != nil {
 		return "unresolved (" + err.Error() + ")"
+	}
+	if c.wt != nil {
+		return wscarrier.RouteDescription(proxyURL) + c.wt.route()
 	}
 	if fs, ok := c.src.(*fallbackSource); ok && fs.fallenBack() {
 		return wscarrier.RouteDescription(proxyURL) + ", over HTTPS requests (WebSocket fallback)"
@@ -574,6 +598,9 @@ func (c *carrierClient) dial(ctx context.Context, brokerAddr string) (net.Conn, 
 // the underlying pipe if there is none or the previous one has died.
 func (c *carrierClient) session(ctx context.Context) (*carrier.MuxDialer, error) {
 	if md, err := c.liveSession(); md != nil || err != nil {
+		if md != nil && c.wt != nil && c.wt.canReturn() {
+			return c.returnToWebTransport(ctx, md), nil
+		}
 		return md, err
 	}
 	c.establishingOnce.Do(func() { c.establishing = make(chan struct{}, 1) })
@@ -650,6 +677,9 @@ func (c *carrierClient) liveSession() (*carrier.MuxDialer, error) {
 	if c.md != nil {
 		_ = c.md.Close()
 		c.md = nil
+		if c.wt != nil {
+			c.wt.lost(c.lastPipe)
+		}
 		// A pipe that failed on the broker's refusal says when it may be
 		// replaced.
 		if nb, ok := c.lastPipe.(brokerNotBefore); ok {
@@ -845,6 +875,8 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			MaxPerSource: s.cfg.CarrierMaxPerSource,
 			Logger:       s.log,
 		})
+	case wtcarrier.Scheme:
+		return nil, fmt.Errorf("ccbserver: a WebTransport CarrierListen is a wss:// one with CarrierWebTransport set")
 	case "ws", "https":
 		// One listener serves both: the WebSocket upgrade, and the HTTPS
 		// carrier's requests mounted beside it.
@@ -862,6 +894,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.cfg.CarrierUnauthenticated {
 			verify = nil // the knob wins over a verifier the daemon also built
 		}
+		var admission wscarrier.Admission
 		lc := wscarrier.ListenConfig{
 			Addr:                 u.Host,
 			Inner:                s.cfg.CarrierInner,
@@ -873,6 +906,7 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 			MaxPerSource:         s.cfg.CarrierMaxPerSource,
 			MaxUnauthorized:      s.cfg.CarrierMaxUnauthorized,
 			Mount: func(a wscarrier.Admission) http.Handler {
+				admission = a
 				h := httpcarrier.Handler(s.httpCarrierConfig(a))
 				s.httpsCarrier.Store(h)
 				return h
@@ -881,7 +915,14 @@ func (s *Server) carrierNetListener(ref carrierRef) (net.Listener, error) {
 		if s.pipes != nil {
 			lc.Admit, lc.Screen, lc.Rejected = s.pipes.admit, s.pipes.screen, s.pipes.rejected
 		}
-		return wscarrier.Listen(lc)
+		ln, err := wscarrier.Listen(lc)
+		if err != nil {
+			return nil, err
+		}
+		if s.cfg.CarrierWebTransport {
+			s.serveWebTransport(ref, ln.Addr(), admission)
+		}
+		return ln, nil
 	default:
 		return nil, fmt.Errorf("ccbserver: unknown carrier scheme %q", ref.scheme)
 	}

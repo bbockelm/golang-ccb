@@ -28,11 +28,21 @@ type UDPRelay struct {
 // NewUDPRelay relays to server, a host:port, until the test ends.
 func NewUDPRelay(t *testing.T, server string) *UDPRelay {
 	t.Helper()
+	return NewUDPRelayAt(t, "127.0.0.1:0", server)
+}
+
+// NewUDPRelayAt is NewUDPRelay with the host:port clients send to.
+func NewUDPRelayAt(t *testing.T, listen, server string) *UDPRelay {
+	t.Helper()
 	addr, err := net.ResolveUDPAddr("udp4", server)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	at, err := net.ResolveUDPAddr("udp4", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock, err := net.ListenUDP("udp4", at)
 	if err != nil {
 		t.Fatal(err)
 	}

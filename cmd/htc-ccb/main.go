@@ -86,7 +86,9 @@ func run() error {
 	carrierStdio := flag.Bool("carrier-stdio", false, "take this process's stdin and stdout as the carrier to the outside CCB, and run as the inside broker over it. This is what `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a cmd: carrier: the broker joins the pool through the pipe it was started with and binds no port of its own to reach the outside. Adds stdio: to the front of CCB_OUTBOUND_NEXT_HOP.")
 	finishLogin := flag.String("finish-login", "", "attach to the broker at this `address` and finish a login it is waiting on: the broker's ssh carrier asks for a password or a one-time code, this prints the question and sends back the answer. Attaching also releases a carrier that parked for want of a person, so it retries at once. Starts no daemon.")
 	carrierCheck := flag.Bool("carrier-check", false, "check that the configured carrier can reach the outside CCB (proxy, CONNECT, TLS, token, CEDAR handshake), print a per-stage report, and exit non-zero if any stage fails. Starts no daemon; a diagnostic to run by hand when a node cannot reach its broker.")
+	webTransportCheck := flag.Bool("carrier-check-webtransport", false, "check whether the WebTransport carrier (HTTP/3 over UDP) gets through to each configured wss:// or wts:// next hop, print a per-stage report, and exit non-zero if it does not. Starts no daemon.")
 	flag.Parse()
+	checkOnly(carrierCheck, *webTransportCheck)
 
 	// Did the operator explicitly set -listen? Only then do we bind it as an extra public
 	// port alongside an inherited command socket; left at its default we preserve the
@@ -334,6 +336,9 @@ func run() error {
 		Upstream:                         upstream,
 		CarrierListen:                    cc.listen,
 		CarrierInner:                     early.ln,
+		CarrierWebTransport:              cc.webTransport,
+		CarrierWebTransportConn:          early.udp,
+		CarrierWebTransportMaxStreams:    cc.maxStreams,
 		CarrierTLS:                       cc.tls,
 		CarrierTokenVerify:               cc.verify,
 		CarrierUnauthenticated:           cc.unauthenticated,
@@ -355,6 +360,7 @@ func run() error {
 		CarrierProxy:                     cc.proxy,
 		CarrierKeepalive:                 cc.keepalive,
 		CarrierFallback:                  cc.fallback,
+		CarrierWebTransportOnly:          cc.webTransportOnly,
 		CarrierPollHold:                  cc.pollHold,
 		CarrierCommandEnv:                cc.commandEnv,
 		CarrierCommandDir:                cc.commandDir,
@@ -379,7 +385,7 @@ func run() error {
 		return runFinishLogin(d, *finishLogin)
 	}
 	if *carrierCheck {
-		return runCarrierCheck(srv)
+		return runCheck(srv, *webTransportCheck)
 	}
 
 	log.Info(logging.DestinationGeneral, "htc-ccb starting",
@@ -723,6 +729,7 @@ func isWSCarrier(addr string) bool {
 // earlyCarrier is the carrier listener bound before privileges are dropped.
 type earlyCarrier struct {
 	ln  net.Listener
+	udp net.PacketConn // the WebTransport carrier's, at ln's address
 	err error
 }
 
@@ -734,12 +741,19 @@ func bindCarrierEarly(cfg *config.Config, carrierCheck bool, finishLogin string)
 		return earlyCarrier{}
 	}
 	ln, err := bindCarrierListener(cfg)
-	return earlyCarrier{ln: ln, err: err}
+	if err != nil {
+		return earlyCarrier{err: err}
+	}
+	udp, err := bindWebTransport(cfg, ln)
+	return earlyCarrier{ln: ln, udp: udp, err: err}
 }
 
 func (e earlyCarrier) close() {
 	if e.ln != nil {
 		_ = e.ln.Close()
+	}
+	if e.udp != nil {
+		_ = e.udp.Close()
 	}
 }
 
@@ -781,6 +795,12 @@ type carrierSettings struct {
 	// fallback is CCB_CARRIER_FALLBACK = https: a wss:// carrier whose upgrade
 	// fails in the path falls back to the HTTPS carrier.
 	fallback bool
+	// webTransport is CCB_CARRIER_WEBTRANSPORT, webTransportOnly
+	// CCB_CARRIER_FALLBACK = none for a wts:// carrier, and maxStreams
+	// CCB_CARRIER_WEBTRANSPORT_MAX_STREAMS.
+	webTransport     bool
+	webTransportOnly bool
+	maxStreams       int
 	// sciTokens is the SciToken map file behind verify, reloaded on reconfig;
 	// nil when there is no ws/wss listener or the carrier is unauthenticated.
 	sciTokens *sciTokenMap
@@ -876,6 +896,9 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		}
 	}
 	readCarrierPipeLimits(cfg, &cc)
+	if err := readWebTransport(cfg, &cc); err != nil {
+		return cc, err
+	}
 
 	// CCB_CARRIER_AUTH selects the carrier's upgrade credential. "none" sends
 	// and expects none: a token in the upgrade header is plaintext to any
@@ -919,7 +942,7 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 	if upstream != nil {
 		hops = append(append(hops, upstream.BrokerAddrs...), upstream.BrokerAddr)
 	}
-	if slices.ContainsFunc(hops, isWSCarrier) {
+	if slices.ContainsFunc(hops, dialsWebCarrier) {
 		if cc.unauthenticated {
 			// Deliberately no discovery: a node with no token still dials, and
 			// nothing reaches a proxy on the path.
@@ -943,12 +966,8 @@ func buildCarrierSettings(cfg *config.Config, sec *security.SecurityConfig, outb
 		cc.proxySource = proxySource
 		cc.keepalive = carrierKeepalive(cfg)
 		cc.pollHold = configSeconds(cfg, "CCB_CARRIER_POLL_HOLD")
-		switch v := strings.ToLower(strings.TrimSpace(configString(cfg, "CCB_CARRIER_FALLBACK", "none"))); v {
-		case "none", "false", "no":
-		case "https":
-			cc.fallback = true
-		default:
-			return cc, fmt.Errorf("CCB_CARRIER_FALLBACK must be \"https\" or \"none\", not %q", v)
+		if err := readCarrierFallback(cfg, hops, &cc); err != nil {
+			return cc, err
 		}
 	}
 	return cc, nil

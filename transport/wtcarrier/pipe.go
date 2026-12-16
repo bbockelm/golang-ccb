@@ -30,8 +30,7 @@ type Pipe struct {
 	// broken is why this end gave up on the path, if it did.
 	broken atomic.Pointer[pathError]
 
-	health *health // the client's; nil at the server
-	adm    *admitted
+	adm *admitted // the server's; nil at the client
 }
 
 var (

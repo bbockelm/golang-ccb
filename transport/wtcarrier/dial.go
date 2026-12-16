@@ -135,8 +135,9 @@ func (cfg DialConfig) ResolvedProxy() (*url.URL, error) {
 	return ws.ResolvedProxy()
 }
 
-// Dial opens a WebTransport session to the outside CCB.
-func Dial(ctx context.Context, cfg DialConfig) (*Pipe, error) {
+// endpoint is the URL the session is asked for at, or an error if there is no
+// direct way to it.
+func (cfg DialConfig) endpoint() (*url.URL, error) {
 	u, err := parseURL(cfg.URL)
 	if err != nil {
 		return nil, err
@@ -148,19 +149,19 @@ func Dial(ctx context.Context, cfg DialConfig) (*Pipe, error) {
 	if proxy != nil {
 		return nil, fmt.Errorf("wtcarrier: dial %s: %w (%s)", cfg.URL, ErrProxied, wscarrier.RouteDescription(proxy))
 	}
-	hdr := http.Header{}
-	if !cfg.Unauthenticated {
-		token := cfg.Token
-		if token == "" && cfg.TokenSource != nil {
-			if token, err = cfg.TokenSource(ctx); err != nil {
-				return nil, fmt.Errorf("wtcarrier: token source: %w", err)
-			}
-		}
-		if token != "" {
-			hdr.Set("Authorization", "Bearer "+token)
-		}
-	}
+	return u, nil
+}
 
+// Dial opens a WebTransport session to the outside CCB.
+func Dial(ctx context.Context, cfg DialConfig) (*Pipe, error) {
+	u, err := cfg.endpoint()
+	if err != nil {
+		return nil, err
+	}
+	hdr, err := cfg.header(ctx)
+	if err != nil {
+		return nil, err
+	}
 	conn, err := dialQUIC(ctx, u, cfg)
 	if err != nil {
 		return nil, err
@@ -178,6 +179,25 @@ func Dial(ctx context.Context, cfg DialConfig) (*Pipe, error) {
 	return p, nil
 }
 
+// header is the session request's: the bearer token, unless there is none.
+func (cfg DialConfig) header(ctx context.Context) (http.Header, error) {
+	hdr := http.Header{}
+	if cfg.Unauthenticated {
+		return hdr, nil
+	}
+	token := cfg.Token
+	if token == "" && cfg.TokenSource != nil {
+		var err error
+		if token, err = cfg.TokenSource(ctx); err != nil {
+			return nil, fmt.Errorf("wtcarrier: token source: %w", err)
+		}
+	}
+	if token != "" {
+		hdr.Set("Authorization", "Bearer "+token)
+	}
+	return hdr, nil
+}
+
 func (cfg DialConfig) keepalive() time.Duration {
 	if cfg.Keepalive > 0 {
 		return cfg.Keepalive
@@ -188,7 +208,7 @@ func (cfg DialConfig) keepalive() time.Duration {
 // Reach makes the QUIC and TLS handshakes and closes the connection. It asks
 // the broker for nothing, and says whether UDP reaches it.
 func Reach(ctx context.Context, cfg DialConfig) error {
-	u, err := parseURL(cfg.URL)
+	u, err := cfg.endpoint()
 	if err != nil {
 		return err
 	}
