@@ -45,6 +45,8 @@ const (
 	// strayDNSIdle is the same for a job's UDP flow to another server.
 	strayDNSIdle = 10 * time.Second
 
+	// The cache holds at most dnsCacheEntries answers of dnsCacheAnswer
+	// bytes each: 16 MiB.
 	dnsCacheEntries = 4096
 	dnsCacheAnswer  = 4 << 10 // a longer answer is not kept
 	dnsMaxTTL       = time.Hour
@@ -143,14 +145,37 @@ type dnsKey struct {
 }
 
 // dnsResult is what a resolver said. An answer is passed on whole; of a
-// negative one, its SOA says how long it holds.
+// negative one, its SOA says how long it holds. It is kept as the resolver
+// sent it, which is several times smaller than the records it holds.
 type dnsResult struct {
-	key       dnsKey
-	rcode     dnsmessage.RCode
-	answers   []dnsmessage.Resource
-	authority []dnsmessage.Resource
-	at        time.Time
-	ttl       time.Duration // 0 is not kept
+	key      dnsKey
+	rcode    dnsmessage.RCode
+	msg      []byte // the resolver's message; nil if it did not parse
+	negative bool   // its authority's SOA is passed on
+	at       time.Time
+	ttl      time.Duration // 0 is not kept
+}
+
+// records are the answers to pass on, and the authority.
+func (res *dnsResult) records() (answers, authority []dnsmessage.Resource) {
+	var m dnsmessage.Message
+	if res.msg == nil || m.Unpack(res.msg) != nil {
+		return nil, nil
+	}
+	if res.negative {
+		authority = soaOf(m.Authorities)
+	}
+	return m.Answers, authority
+}
+
+// soaOf is the last SOA record of rs, if there is one.
+func soaOf(rs []dnsmessage.Resource) []dnsmessage.Resource {
+	for i := len(rs) - 1; i >= 0; i-- {
+		if _, ok := rs[i].Body.(*dnsmessage.SOAResource); ok {
+			return rs[i : i+1]
+		}
+	}
+	return nil
 }
 
 type dnsCall struct {
@@ -208,8 +233,9 @@ func (r *resolver) answer(ctx context.Context, query []byte, udp bool) []byte {
 	resp.RCode = res.rcode
 	age := uint32(time.Since(res.at) / time.Second)
 	if typ == q.Type {
-		resp.Answers = aged(res.answers, age)
-		resp.Authorities = aged(res.authority, age)
+		answers, authority := res.records()
+		resp.Answers = aged(answers, age)
+		resp.Authorities = aged(authority, age)
 	}
 	return packDNS(resp, room)
 }
@@ -346,7 +372,7 @@ func readResult(k dnsKey, msg []byte) *dnsResult {
 	if err := m.Unpack(msg); err != nil {
 		return res
 	}
-	res.rcode, res.answers = m.RCode, m.Answers
+	res.rcode, res.msg = m.RCode, msg
 	if m.RCode != dnsmessage.RCodeSuccess && m.RCode != dnsmessage.RCodeNameError {
 		return res
 	}
@@ -357,12 +383,10 @@ func readResult(k dnsKey, msg []byte) *dnsResult {
 	if !answers(k.typ, m.Answers) {
 		// No such name, or none of this type: kept as long as the zone's SOA
 		// says, and not at all without one.
+		res.negative = true
 		soa := time.Duration(0)
-		for _, rr := range m.Authorities {
-			if b, ok := rr.Body.(*dnsmessage.SOAResource); ok {
-				res.authority = []dnsmessage.Resource{rr}
-				soa = time.Duration(min(rr.Header.TTL, b.MinTTL)) * time.Second
-			}
+		if rr := soaOf(m.Authorities); rr != nil {
+			soa = time.Duration(min(rr[0].Header.TTL, rr[0].Body.(*dnsmessage.SOAResource).MinTTL)) * time.Second
 		}
 		ttl = min(ttl, soa, dnsMaxNegative)
 	}

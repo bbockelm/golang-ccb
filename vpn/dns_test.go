@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -227,8 +228,13 @@ func TestDNSLookupsShared(t *testing.T) {
 			t.Errorf("the cancelled lookup returned %+v", res)
 		}
 		for range 2 {
-			if res := <-got; res == nil || len(res.answers) != 1 {
-				t.Errorf("a shared lookup returned %+v", res)
+			res := <-got
+			if res == nil {
+				t.Error("a shared lookup returned nothing")
+				continue
+			}
+			if answers, _ := res.records(); len(answers) != 1 {
+				t.Errorf("a shared lookup returned %d answers", len(answers))
 			}
 		}
 		if n := z.asked.Load(); n != 1 {
@@ -446,4 +452,41 @@ func TestDNSFromJobs(t *testing.T) {
 	if got := z.asked.Load(); got != 2 {
 		t.Error("a job's connection to a public resolver did not go to it")
 	}
+}
+
+// What the cache holds is bounded by the bytes of the answers, not by how
+// many records they hold.
+func TestDNSCacheMemory(t *testing.T) {
+	z := &zone{answer: func(q dnsmessage.Question) dnsmessage.Message {
+		m := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Questions: []dnsmessage.Question{q}}
+		// Each record is a dozen bytes on the wire, and over 500 unpacked.
+		for i := range 230 {
+			m.Answers = append(m.Answers, dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 3600},
+				Body:   &dnsmessage.MXResource{Pref: uint16(i), MX: q.Name}})
+		}
+		return m
+	}}
+	r := newResolver(pipeNet(map[netip.AddrPort]*zone{testResolver: z}), []netip.AddrPort{testResolver})
+	before := heapBytes()
+	for i := range dnsCacheEntries {
+		m := ask(t, r, fmt.Sprintf("n%d.example.org.", i), dnsmessage.TypeMX, false)
+		if len(m.Answers) != 230 {
+			t.Fatalf("%d answers", len(m.Answers))
+		}
+	}
+	if n := r.lru.Len(); n != dnsCacheEntries {
+		t.Fatalf("%d answers kept", n)
+	}
+	if grew := heapBytes() - before; grew > 4*dnsCacheEntries*dnsCacheAnswer {
+		t.Errorf("the cache holds %d MiB", grew>>20)
+	}
+	runtime.KeepAlive(r)
+}
+
+func heapBytes() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }
