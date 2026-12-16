@@ -283,7 +283,7 @@ func TestStatsStreamingRelayFailed(t *testing.T) {
 	tgtSide, tgtPeer := net.Pipe()
 	done := make(chan spliceStats)
 	go func() {
-		done <- s.splice(context.Background(), TracedRelay{Op: OpRequest}, failingWriter{reqSide}, tgtSide)
+		done <- s.splice(context.Background(), TracedRelay{Op: OpRequest}, endpoint{}, endpoint{}, failingWriter{reqSide}, tgtSide)
 	}()
 	// The target's byte cannot be written to the requester; the requester
 	// then finishes, which ends the other direction.
@@ -321,7 +321,7 @@ func TestStatsBytesCountedWhileRelaying(t *testing.T) {
 			reqSide, reqPeer := tc.req(t)
 			tgtSide, tgtPeer := tc.tgt(t)
 			done := make(chan spliceStats, 1)
-			go func() { done <- spliceConnsCounting(reqSide, tgtSide, st) }()
+			go func() { done <- spliceConnsCounting(reqSide, tgtSide, st, new(relayBytes)) }()
 			go func() { _, _ = tgtPeer.Write(make([]byte, n)) }()
 			if _, err := io.ReadFull(reqPeer, make([]byte, n)); err != nil {
 				t.Fatal(err)
@@ -349,7 +349,7 @@ func TestStatsBytesCountedByRelayEnd(t *testing.T) {
 		reqSide, reqPeer := net.Pipe()
 		tgtSide, tgtPeer := net.Pipe()
 		done := make(chan spliceStats, 1)
-		go func() { done <- spliceConnsCounting(reqSide, tgtSide, st) }()
+		go func() { done <- spliceConnsCounting(reqSide, tgtSide, st, new(relayBytes)) }()
 		go func() {
 			_, _ = tgtPeer.Write([]byte("hello"))
 			_ = tgtPeer.Close()

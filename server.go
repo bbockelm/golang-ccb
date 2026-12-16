@@ -495,6 +495,8 @@ type Server struct {
 	afterRegisterReply func()
 
 	stats *brokerStats // published by PublishStats (see stats.go)
+	// activity is what each address has been doing, the limiter's (activity.go).
+	activity *activity
 
 	// What Config.AuditJournal records (see audit_events.go).
 	auditRegistrations atomic.Bool
@@ -659,6 +661,7 @@ func New(cfg Config) (*Server, error) {
 		limits:           lim,
 		pipes:            newPipeAdmitter(lim, cfg.CarrierMaxUnauthorizedPerSource, !cfg.CarrierPipeProbationOff),
 		stats:            st,
+		activity:         lim.activity,
 		results:          &resultLog{log: cfg.Logger},
 		cfg:              cfg,
 		log:              cfg.Logger,
@@ -859,6 +862,7 @@ func (s *Server) startBackground(ctx context.Context) {
 	}
 	s.srv.Audit = s.AuditHook(next)
 	go s.limits.run(ctx, time.Minute)
+	go s.activity.run(ctx)
 	s.startASNDownload(ctx)
 	if s.cfg.ReconnectStore != nil {
 		go s.sweepLoop(ctx)
@@ -1205,10 +1209,14 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	s.log.Info("target registered", "ccbid", contact, "name", name, "remote", c.RemoteAddr)
 
 	// Service the persistent socket until it drops.
+	dropped := s.activity.registered(ep)
 	reason := dropReason(ctx, s.serveTarget(ctx, t))
 	ended := "target deregistered"
-	if !s.removeTarget(t) {
+	if s.removeTarget(t) {
+		dropped(reason)
+	} else {
 		ended = "target's previous connection closed"
+		dropped(dropReplaced)
 	}
 	s.log.Info(ended, "ccbid", contact, "name", name, "remote", c.RemoteAddr,
 		"connected_for", time.Since(t.registeredAt).Round(time.Second), "reason", reason)
@@ -1246,6 +1254,10 @@ func (s *Server) serveTarget(ctx context.Context, t *target) error {
 		s.deliverResult(ad)
 	}
 }
+
+// dropReplaced is the drop reason counted for a connection its daemon
+// replaced by registering again while it was still open.
+const dropReplaced = "replaced by a new connection"
 
 // dropReason says in a log line why a target's connection ended, given the
 // error serveTarget returned.

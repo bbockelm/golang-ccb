@@ -338,6 +338,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
+	s.activity.request(reqEp)
 	// Hold the requester's side of the splice caps before dialing, so a
 	// refused relay costs no connection to the target.
 	releaseSplice, err := s.limits.acquire(kindSplices, reqEp)
@@ -429,7 +430,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	c.FinishTrace() // the handler returns only when the relay closes
 	s.log.Info("proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
-	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect},
+	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
 		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
 	// A relay that only ever logs its start cannot be used to tell a transport
 	// failure from an application one. The counterpart carries how much crossed

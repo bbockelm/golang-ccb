@@ -51,10 +51,12 @@ func (s *Server) handleRequest(ctx context.Context, c *cedarserver.Conn) error {
 		s.log.Warn("request denied", "remote", c.RemoteAddr, "error", err)
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
-	if err := s.limits.take(ctx, kindRequest, s.maxWait(), s.limits.endpointOf(c.Stream.GetConnection())); err != nil {
+	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
+	if err := s.limits.take(ctx, kindRequest, s.maxWait(), reqEp); err != nil {
 		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
 	}
+	s.activity.request(reqEp)
 
 	// MyAddress is where a standard request's target connects back to. A
 	// streaming request is answered on this connection, so a requester with no

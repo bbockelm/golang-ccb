@@ -477,16 +477,20 @@ func (rt *requestTrace) result() *RequestResult {
 	return &rt.res
 }
 
-// splice runs spliceConns, counting it in the broker's statistics and
-// reporting it to the Relay hook when one is set.
-func (s *Server) splice(ctx context.Context, r TracedRelay, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+// splice runs spliceConns, counting it in the broker's statistics and the
+// activity of its two ends, and reporting it to the Relay hook when one is
+// set.
+func (s *Server) splice(ctx context.Context, r TracedRelay, requester, target endpoint, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
 	var finish func(RelayResult)
 	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
 		finish = tr.Relay(ctx, r)
 	}
 	outbound := r.Op == OpProxyConnect
 	s.stats.relayStarted(outbound)
-	st := spliceConnsCounting(c1, c2, s.stats, lims...)
+	var n relayBytes
+	ended := s.activity.relayStarted(requester, target, outbound, &n)
+	st := spliceConnsCounting(c1, c2, s.stats, &n, lims...)
+	ended()
 	s.stats.relayEnded(outbound, st.OK())
 	if finish != nil {
 		res := RelayResult{

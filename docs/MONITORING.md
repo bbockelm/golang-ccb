@@ -57,7 +57,7 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBStreamingSessions` | counter | Relays started: proxied requests and outbound proxy connections. |
 | `CCBStreamingActive` | gauge | Relays running now. |
 | `CCBStreamingFailed` | counter | Relays that ended on an error, or cut off with data still in flight, rather than closing cleanly. |
-| `CCBStreamingBytes` | counter | Bytes relayed, both directions together. A running relay adds its bytes every 10 seconds; between two TCP connections, in steps of up to 1 MiB. |
+| `CCBStreamingBytes` | counter | Bytes relayed, both directions together. A running relay adds its bytes every 10 seconds. |
 | `CCBStreamingHandshakesActive` | gauge | Relays being set up: waiting for the target to connect back, or for the outbound target to answer. |
 | `CCBOutboundRequests` | counter | Authorized `CCB_PROXY_CONNECT`s. |
 | `CCBOutboundForwarded` | counter | `CCB_PROXY_CONNECT`s an inside broker passed to its next hop. |
@@ -165,6 +165,59 @@ seen if it has the same one.
 ```sh
 condor_status -subsystem CCB -af Name CCBUpstreamsConnected 'CCBUpstreams[0].State'
 ```
+
+## `htc-ccb top`
+
+Shows what a running broker is doing, and who with. Run it on the broker's
+host as the broker's user, or root:
+
+```sh
+htc-ccb top
+kubectl exec -it deploy/<name> -- /usr/local/bin/htc-ccb top
+```
+
+```
+htc-ccb ccb.example.org:9618  up 1d2h  465 MiB  03:00:00 UTC
+5700 daemons  12 relays  up 12 MiB/s  down 2.0 KiB/s
+last minute: 40 registrations  3 drops  2400 requests (40.0/s)  7 refusals  |  1 locked out
+
+ADDRESS       DAEMONS*  RELAYS    UP/S   DOWN/S  REG/M  DROP/M  REQ/M  REFUSED/M  LOCKED  WHY
+192.0.2.1         5699      12  12 MiB  2.0 KiB     40       3   2400          0       -  drops: connection reset
+198.51.100.7         1       0     0 B      0 B      0       0      0          7  12m30s  refusals: locked-out
+```
+
+| Column | Meaning |
+|---|---|
+| `DAEMONS` | Registered and connected now. |
+| `RELAYS` | Relays running now with an end here. |
+| `UP/S`, `DOWN/S` | Bytes a second sent from here over relays, and sent to here, over the last 10 seconds. In the second line up is what the daemons sent. Standard-mode connections do not pass through the broker and are not in it. |
+| `REG/M`, `DROP/M` | Registrations, and daemons' connections ended, in the last minute. |
+| `REQ/M` | Requests made from here in the last minute. |
+| `REFUSED/M` | Connections and commands refused in the last minute, by a limit or a lockout. |
+| `LOCKED` | Time left of a lockout, or how many of a group's addresses are locked out. In parentheses, lockouts of observe mode, which refuse nothing. |
+| `WHY` | The most common reasons for the drops and refusals, since the broker started or last forgot the address. |
+
+| Option | Key | Meaning |
+|---|---|---|
+| `-by <group>` | `b` | What a row is: `address` (default), as the per-source limits count it, so a /64 for IPv6; `network`, a /24 or /48; `asn`, from the prefix-to-AS table; `class`, the rate-limit class. |
+| `-sort <column>` | `s`, `r` | Column to sort by: `daemons` (default), `relays`, `registrations`, `drops`, `requests`, `refusals`, `up`, `down`, `locked` or `name`. |
+| `-n <rows>` | | Most rows to show. |
+| `-interval <time>` | | Time between refreshes, default `2s`. |
+| `-once` | | Print one report and exit. The default when the output is not a terminal. |
+| `-json` | | Print one report as JSON and exit. |
+| `-ccbid <id>` | | Whether this ccbid is connected, from where and since when. Takes a number or a contact this broker gave out. |
+| `-socket <path>`, `-local-name <name>` | | Which broker to ask, where there are several. |
+| | `q` | Quit. |
+
+It asks the broker over a Unix socket, `CCB_TOP_SOCKET` (default
+`$(LOG)/htc-ccb.top`; `none` for no socket), which only the broker's user and
+root can open. It can read and change nothing else. The path is read at
+startup, and must be short enough for a socket: about 85 characters.
+
+The broker remembers 16384 addresses, and an address with nothing open for an
+hour. Past that, the ones it has no room for are counted together as
+`(not tracked)`. `(no address)` is peers that have none, such as those over a
+carrier. Counts start again when the broker does.
 
 ## Alerting
 
