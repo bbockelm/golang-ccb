@@ -89,6 +89,19 @@ func TestPluginMailRefused(t *testing.T) {
 	}
 }
 
+// What is on the exit's deny-list is refused, as a blocked port is, though it
+// is as public as the web server.
+func TestPluginDeniedRefused(t *testing.T) {
+	if out := mustDocker(t, "exec", "exit", "sh", "-c", fetch(deniedAddr)); !strings.HasPrefix(out, greeting) {
+		t.Fatalf("the exit itself cannot reach %s: %q", deniedAddr, out)
+	}
+	out, err := job(fetch(webAddr) + "; " + fetch(deniedAddr) + " 2>&1; true")
+	wantFetch(t, out, err)
+	if strings.Count(out, greeting) != 1 || strings.Count(out, "Connection refused") != 1 {
+		t.Errorf("got %s", out)
+	}
+}
+
 // Every lookup leaves from the exit. A container whose lookups would not is
 // not started.
 func TestPluginDNS(t *testing.T) {

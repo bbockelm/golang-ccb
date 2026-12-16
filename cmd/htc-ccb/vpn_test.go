@@ -191,23 +191,32 @@ func TestVPNExitKnobs(t *testing.T) {
 		proxy bool
 		exit  bool
 		allow string
+		deny  string
 		ports string
 		fails bool
 	}{
-		{"CCB_VPN_TARGET_ALLOWLIST = nonsense\nCCB_VPN_BLOCKED_PORTS = nonsense", true, false, "[]", "[]", false},
-		{"CCB_VPN_EXIT = true", true, true, "[]", "[25]", false},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 10.1.0.0/16, 8.8.8.8", true, true, "[10.1.0.0/16 8.8.8.8/32]", "[25]", false},
-		{"CCB_VPN_EXIT = true", false, false, "[]", "[]", true},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = *.example.org", true, false, "[]", "[]", true},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = ,", true, false, "[]", "[]", true},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS =", true, true, "[]", "[25]", false},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = 25, 465 587", true, true, "[]", "[25 465 587]", false},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = None", true, true, "[]", "[]", false},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = ,", true, false, "[]", "[]", true},
-		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = smtp", true, false, "[]", "[]", true},
+		{"CCB_VPN_TARGET_ALLOWLIST = nonsense\nCCB_VPN_BLOCKED_PORTS = nonsense", true, false, "[]", "[]", "[]", false},
+		{"CCB_VPN_EXIT = true", true, true, "[]", "[]", "[25]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 10.1.0.0/16, 8.8.8.8", true, true, "[10.1.0.0/16 8.8.8.8/32]", "[]", "[25]", false},
+		{"CCB_VPN_EXIT = true", false, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = *.example.org", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST =", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = $(NOT_SET)", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 2001:db8::/32 8.8.8.8", true, true, "[2001:db8::/32 8.8.8.8/32]", "[]", "[25]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_DENYLIST = 192.0.2.0/24, 2001:db8::1", true, true, "[]", "[192.0.2.0/24 2001:db8::1/128]", "[25]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_DENYLIST =", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_DENYLIST = $(NOT_SET)", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_DENYLIST = ,", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_DENYLIST = 192.0.2.1 ccb.example.org", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = ,", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS =", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = 25, 465 587", true, true, "[]", "[]", "[25 465 587]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = None", true, true, "[]", "[]", "[]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = ,", true, false, "[]", "[]", "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = smtp", true, false, "[]", "[]", "[]", true},
 	} {
 		x, err := configureVPNExit(proxyConfig(t, tc.knobs), tc.proxy, testLogger(t))
-		if x.on != tc.exit || fmt.Sprint(x.allow) != tc.allow || fmt.Sprint(x.blocked) != tc.ports || (err != nil) != tc.fails {
+		if x.on != tc.exit || fmt.Sprint(x.allow) != tc.allow || fmt.Sprint(x.deny) != tc.deny || fmt.Sprint(x.blocked) != tc.ports || (err != nil) != tc.fails {
 			t.Errorf("%q: %+v %v", tc.knobs, x, err)
 		}
 		if x.on && x.blocked == nil {

@@ -325,6 +325,7 @@ func run() error {
 		OutboundTargetAllowlist:          outboundAllowlist,
 		VPNExit:                          jobExit.on,
 		VPNTargetAllowlist:               jobExit.allow,
+		VPNTargetDenylist:                jobExit.deny,
 		VPNBlockedPorts:                  jobExit.blocked,
 		OutboundNextHops:                 nextHops,
 		OutboundNextHopSecurity:          nextHopSec,

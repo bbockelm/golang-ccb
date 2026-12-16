@@ -187,6 +187,7 @@ func parseVPNUsers(v string) (func(uint32) bool, error) {
 type vpnExit struct {
 	on      bool
 	allow   []netip.Prefix
+	deny    []netip.Prefix
 	blocked []uint16
 }
 
@@ -208,19 +209,30 @@ func configureVPNExit(cfg *config.Config, outboundProxy bool, log *logging.Logge
 		return vpnExit{}, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
 	}
 	x := vpnExit{on: true, blocked: ccbserver.DefaultVPNBlockedPorts}
-	var err error
-	where := "every public IPv4 address"
-	if v := configString(cfg, "CCB_VPN_TARGET_ALLOWLIST", ""); v != "" {
-		if x.allow, err = ccbserver.ParseJobAllowlist(ccb.SplitBrokerList(v)); err != nil {
-			return vpnExit{}, fmt.Errorf("CCB_VPN_TARGET_ALLOWLIST: %w", err)
+	// A knob set to nothing is an error here, not the default: an allow-list
+	// or a deny-list whose macro is missing must not open what it was to close.
+	for _, k := range []struct {
+		name  string
+		parse func(v string) error
+	}{
+		{"CCB_VPN_TARGET_ALLOWLIST", func(v string) (err error) { x.allow, err = ccbserver.ParseJobNetworks(v); return }},
+		{"CCB_VPN_TARGET_DENYLIST", func(v string) (err error) { x.deny, err = ccbserver.ParseJobNetworks(v); return }},
+		{"CCB_VPN_BLOCKED_PORTS", func(v string) (err error) {
+			x.blocked, err = ccbserver.ParseJobPorts(ccb.SplitBrokerList(v))
+			return
+		}},
+	} {
+		if v, ok := cfg.Get(k.name); ok {
+			if err := k.parse(v); err != nil {
+				return vpnExit{}, fmt.Errorf("%s: %w", k.name, err)
+			}
 		}
-		where = v
 	}
-	if v := configString(cfg, "CCB_VPN_BLOCKED_PORTS", ""); v != "" {
-		if x.blocked, err = ccbserver.ParseJobPorts(ccb.SplitBrokerList(v)); err != nil {
-			return vpnExit{}, fmt.Errorf("CCB_VPN_BLOCKED_PORTS: %w", err)
-		}
+	where := "every public address"
+	if len(x.allow) > 0 {
+		where = fmt.Sprint(x.allow)
 	}
-	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where, "blocked_ports", fmt.Sprint(x.blocked))
+	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where,
+		"but_not", fmt.Sprint(x.deny), "blocked_ports", fmt.Sprint(x.blocked))
 	return x, nil
 }

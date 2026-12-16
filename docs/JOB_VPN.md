@@ -26,36 +26,42 @@ Add to its configuration, which has `CCB_OUTBOUND_PROXY = true` already:
 CCB_VPN_EXIT = true
 ```
 
-Jobs then reach every public IPv4 address but the broker's own.
+Jobs then reach every public address but the broker's own.
 `CCB_OUTBOUND_TARGET_ALLOWLIST` does not apply to them, and is still all that
 daemons may reach. These knobs are read when the broker starts:
 
 | Knob | Meaning |
 |---|---|
 | `CCB_VPN_EXIT` | carry jobs' traffic (`false`) |
-| `CCB_VPN_TARGET_ALLOWLIST` | where jobs may connect, as IPv4 addresses and CIDR blocks. Empty, the default, is every public address |
+| `CCB_VPN_TARGET_ALLOWLIST` | where jobs may connect, as IPv4 and IPv6 addresses and CIDR blocks. Unset, the default, is every public address |
+| `CCB_VPN_TARGET_DENYLIST` | where jobs may not connect, in the same form, whatever the allow-list says. Unset, the default, denies nothing more |
 | `CCB_VPN_BLOCKED_PORTS` | ports jobs may not connect to, over TCP or UDP, at any address, those on the allow-list included (`25`). `none` blocks no port |
 
-What the list does not name is refused once there is a list, and besides that:
+Put the addresses of the pool's own services on the deny-list: its central
+manager, its access points, and any address this broker is reached at besides
+`-public` and those of its host's interfaces, such as a load balancer's. Jobs'
+connections to them come from this broker's address.
 
-- Loopback, link-local (cloud metadata services among them), multicast and
-  broadcast addresses are always refused.
-- Private, carrier-grade NAT and other special-purpose addresses are refused
-  unless an entry lies inside such a range: `10.3.0.0/16` allows it,
-  `0.0.0.0/0` does not.
-- The broker's own addresses are refused unless an entry is exactly that
-  address.
+```
+CCB_VPN_TARGET_DENYLIST = 192.0.2.0/24, 2001:db8:10::/48
+```
 
-An entry that does not parse, in either list, stops the broker from starting. A
-name cannot be an allowed address: the exit sees addresses only.
+What an allow-list does not name is refused once there is one, and besides that:
 
-The broker's own addresses are those of its host's interfaces and the one in
-`-public`. An address it is reached at that is neither, such as a load
-balancer's or a NAT's, is not known to it.
+- Loopback, link-local, multicast, broadcast and cloud metadata addresses are
+  always refused.
+- Private, carrier-grade NAT, documentation and other special-purpose addresses
+  are refused unless an entry lies inside such a range: `10.3.0.0/16` or
+  `fd00:3::/32` allows it, `0.0.0.0/0` and `::/0` do not.
+- The broker's own addresses, which are those of its host's interfaces and the
+  one in `-public`, are refused unless an entry is exactly that address.
+- `0.0.0.0/0` is all of IPv4 only, and `::/0` all of IPv6 only.
+- An IPv6 address that stands for an IPv4 one (`::ffff:192.0.2.1`,
+  `64:ff9b::192.0.2.1`) is judged as that IPv4 address. 6to4, Teredo and
+  `64:ff9b:1::/48` addresses are always refused.
 
-Jobs' connections come from the broker's address, as the pool's do. A service
-that trusts that address trusts every job, and the pool's other hosts are within
-reach of jobs where they have public addresses.
+A list that is empty, or has an entry that does not parse, stops the broker from
+starting. A name cannot be an entry: the exit sees addresses only.
 
 Any peer authorized to use the broker as an outbound proxy (`ALLOW_DAEMON`) can
 send it jobs' traffic. An outside broker without `CCB_VPN_EXIT`, or too old to

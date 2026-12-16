@@ -112,9 +112,13 @@ type Config struct {
 	VPNExit bool
 
 	// VPNTargetAllowlist is where jobs may connect. Empty is every public
-	// IPv4 address. An address that is not public needs an entry of its own:
-	// see jobExitPolicy. Mirrors config CCB_VPN_TARGET_ALLOWLIST.
+	// address. An address that is not public needs an entry of its own: see
+	// jobExitPolicy. Mirrors config CCB_VPN_TARGET_ALLOWLIST.
 	VPNTargetAllowlist []netip.Prefix
+
+	// VPNTargetDenylist is where jobs may not connect, whatever
+	// VPNTargetAllowlist says. Mirrors config CCB_VPN_TARGET_DENYLIST.
+	VPNTargetDenylist []netip.Prefix
 
 	// VPNBlockedPorts are ports jobs may not connect to over TCP or UDP, at
 	// any address. Nil is DefaultVPNBlockedPorts; to block none, make it
@@ -704,7 +708,7 @@ func New(cfg Config) (*Server, error) {
 		carrierExhausted: make(chan struct{}),
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
-		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, blocked: cfg.VPNBlockedPorts, public: cfg.PublicAddress},
+		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, deny: cfg.VPNTargetDenylist, blocked: cfg.VPNBlockedPorts, public: cfg.PublicAddress},
 	}
 	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
 	if s.pipes.holdPending {

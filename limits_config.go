@@ -623,11 +623,15 @@ func validClassName(n string) bool {
 	return true
 }
 
-// parseNetworks reads a list of CIDR networks or single addresses.
+// parseNetworks reads a list of CIDR networks or single addresses. IPv4
+// written as IPv6 (::ffff:192.0.2.0/120) is IPv4.
 func parseNetworks(v string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, f := range splitList(v) {
 		if p, err := netip.ParsePrefix(f); err == nil {
+			if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+			}
 			out = append(out, p.Masked())
 			continue
 		}

@@ -485,7 +485,7 @@ func (s *Server) outboundTargetAllowed(target string) (string, string, error) {
 	// obvious loopback hostnames, and again on the resolved address at dial time
 	// (RefuseLocalAddresses).
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isLocalIP(ip) {
 			return "", "", targetRefused{fmt.Errorf("target %q is loopback/link-local (refused)", host)}
 		}
 	} else if strings.EqualFold(host, "localhost") {
@@ -538,6 +538,13 @@ func (s *Server) matchAllowlist(host string) bool {
 	return !hasEntry
 }
 
+// isLocalIP reports whether ip means this host or its own links: loopback,
+// link-local and unspecified addresses. The broker connects to none of them for
+// a remote party, be it a daemon or a job.
+func isLocalIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
 // RefuseLocalAddresses is a Config.DialControl that refuses loopback,
 // link-local and unspecified destinations, judged by the resolved IP, so a
 // remote party cannot point the broker at its own host's services.
@@ -550,7 +557,7 @@ func RefuseLocalAddresses(_, address string, _ syscall.RawConn) error {
 	if ip == nil {
 		return fmt.Errorf("ccbserver: dial address %q is not an IP", address)
 	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if isLocalIP(ip) {
 		return fmt.Errorf("ccbserver: refusing to dial local address %s", host)
 	}
 	return nil

@@ -31,6 +31,7 @@ const (
 	exitPublic  = "11.77.0.2"
 	webAddr     = "11.77.0.10"
 	dnsAddr     = "11.77.0.53"
+	deniedAddr  = "11.77.0.66" // a web server on the exit's deny-list
 	exitPrivate = "10.88.0.2"
 	privateAddr = "10.88.0.10"
 	webName     = "web.example.test"
@@ -159,6 +160,7 @@ CCB_CARRIER_LISTEN = ws://0.0.0.0:8080/ccb/tunnel
 CCB_OUTBOUND_PROXY = true
 CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.1
 CCB_VPN_EXIT = true
+CCB_VPN_TARGET_DENYLIST = ` + deniedAddr + `, 2001:db8::/32
 `
 
 const localConfig = brokerConfig + `
@@ -192,6 +194,7 @@ func setUp() error {
 		{"network", "connect", "--ip", exitPrivate, "private", "exit"},
 		{"start", "exit"},
 		{"run", "-d", "--name", "web", "--network", "public", "--ip", webAddr, "-v", dir + ":" + dir + ":ro", "-e", roleVariable + "=web", alpine, me},
+		{"run", "-d", "--name", "denied", "--network", "public", "--ip", deniedAddr, "-v", dir + ":" + dir + ":ro", "-e", roleVariable + "=web", alpine, me},
 		{"run", "-d", "--name", "dns", "--network", "public", "--ip", dnsAddr, "-v", dir + ":" + dir + ":ro", "-e", roleVariable + "=dns", alpine, me},
 		{"run", "-d", "--name", "secret", "--network", "private", "--ip", privateAddr, "-v", dir + ":" + dir + ":ro", "-e", roleVariable + "=web", alpine, me},
 	} {

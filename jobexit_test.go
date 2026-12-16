@@ -19,67 +19,152 @@ import (
 )
 
 // ownPolicy is a policy for a broker with the given addresses of its own.
-func ownPolicy(t *testing.T, allow string, own ...string) *jobExitPolicy {
+func ownPolicy(t *testing.T, allow, deny string, own ...string) *jobExitPolicy {
 	t.Helper()
-	var ps []netip.Prefix
-	if allow != "" {
-		var err error
-		if ps, err = ParseJobAllowlist(strings.Fields(allow)); err != nil {
+	parse := func(list string) []netip.Prefix {
+		if list == "" {
+			return nil
+		}
+		ps, err := ParseJobNetworks(list)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return ps
 	}
 	mine := map[netip.Addr]bool{}
 	for _, a := range own {
 		mine[netip.MustParseAddr(a)] = true
 	}
-	return &jobExitPolicy{allow: ps, ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) { return mine, nil }}
+	return &jobExitPolicy{allow: parse(allow), deny: parse(deny),
+		ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) { return mine, nil }}
+}
+
+// checkAddr is p's answer for an address, to the flow and to the socket.
+func checkAddr(t *testing.T, p *jobExitPolicy, a string) error {
+	t.Helper()
+	err := p.check(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(a), 80))
+	if dialed := p.dialControl(t.Context())("tcp", net.JoinHostPort(a, "80"), nil); (dialed == nil) != (err == nil) {
+		t.Errorf("%s: %v for the flow, and %v when it is connected", a, err, dialed)
+	}
+	return err
 }
 
 func TestJobExitPolicy(t *testing.T) {
-	const own, ownPrivate = "93.184.216.1", "10.0.0.5"
+	const own, ownPrivate, own6, ownULA = "93.184.216.1", "10.0.0.5", "2606:2800:220::1", "fd00:1::5"
 	// Refused whatever the allow-list says.
-	never := []string{"127.0.0.1", "127.8.8.8", "0.0.0.0", "0.1.2.3", "169.254.169.254", "169.254.1.1",
-		"224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255", "::1", "2001:4860:4860::8888", "fd00::1",
-		"fe80::1", "64:ff9b::8.8.8.8", "::ffff:127.0.0.1", "::ffff:169.254.169.254"}
-	for _, tc := range []struct {
-		name, allow      string
-		allowed, refused []string
-	}{
-		{"default", "",
-			[]string{"8.8.8.8", "93.184.216.34", "172.15.0.1", "172.32.0.1", "100.63.0.1", "100.128.0.1", "::ffff:8.8.8.8"},
-			[]string{"10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255",
-				"192.0.0.8", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "::ffff:10.0.0.1", own, ownPrivate}},
-		{"everything", "0.0.0.0/0",
-			[]string{"8.8.8.8"},
-			[]string{"10.0.0.1", "192.168.1.1", "100.64.0.1", own, ownPrivate}},
-		{"a public range", "93.184.216.0/24",
-			[]string{"93.184.216.34"},
-			[]string{"8.8.8.8", "10.0.0.1", own}},
-		{"a private range", "10.0.0.0/8",
-			[]string{"10.0.0.1", "10.9.9.9"},
-			[]string{"8.8.8.8", "192.168.1.1", ownPrivate}},
-		{"a range wider than a private one", "10.0.0.0/7",
-			[]string{"11.0.0.1"},
-			[]string{"10.0.0.1"}},
-		{"the broker itself", "10.0.0.5 93.184.216.1/32",
-			[]string{ownPrivate, own},
-			[]string{"10.0.0.6", "93.184.216.2"}},
-		{"what is never allowed", "127.0.0.0/8 127.0.0.1 169.254.169.254 224.0.0.1 0.0.0.0/0",
-			[]string{"8.8.8.8"}, nil},
+	never := strings.Fields(`127.0.0.1 127.8.8.8 0.0.0.0 0.1.2.3 169.254.169.254 169.254.1.1
+		224.0.0.1 239.255.255.250 240.0.0.1 255.255.255.255
+		100.100.100.200 168.63.129.16 192.0.0.192
+		:: ::1 fe80::1 febf::1 fe80::1%eth0 2606:2800:220::2%eth0 ff02::1 ff05::1 ff0e::1
+		fec0::1 100::1 4000::1 5f00::1 fd00:ec2::254 fd20:ce::254
+		::ffff:127.0.0.1 ::ffff:0.0.0.0 ::ffff:169.254.169.254 ::ffff:224.0.0.1
+		::127.0.0.1 ::8.8.8.8 ::ffff:0:8.8.8.8
+		64:ff9b::127.0.0.1 64:ff9b::0.0.0.0 64:ff9b::169.254.169.254 64:ff9b::224.0.0.1 64:ff9b::255.255.255.255
+		64:ff9b::8.8.8.8%eth0 64:ff9b:0:0:0:1:808:808
+		64:ff9b:1::8.8.8.8 64:ff9b:1:808:8:800::
+		2002:808:808::1 2002:7f00:1::1 2002:a00:1::1
+		2001:0:808:808::1 2001:0:7f00:1::1 2001::f5ff:fffe`)
+	private := "10.0.0.1 172.16.0.1 172.31.255.255 192.168.1.1 100.64.0.1 100.127.255.255 192.0.0.8 192.0.2.1 " +
+		"192.88.99.1 198.18.0.1 198.51.100.1 203.0.113.1 fc00::1 fd00::1 fdff::1 2001:db8::1 3fff::1 2001:2::1 2001:10::1 2001:20::1 "
+	embedded := "::ffff:10.0.0.1 ::ffff:192.168.1.1 64:ff9b::10.0.0.1 64:ff9b::192.168.1.1 64:ff9b::100.64.0.1 "
+	mine := strings.Join([]string{own, ownPrivate, own6, ownULA, "::ffff:" + own, "64:ff9b::" + own, "64:ff9b::" + ownPrivate}, " ")
+	const internet4 = "8.8.8.8 93.184.216.34 172.15.0.1 172.32.0.1 100.63.0.1 100.128.0.1 ::ffff:8.8.8.8 64:ff9b::8.8.8.8 "
+	const internet6 = "2001:4860:4860::8888 2606:2800:220::2 2001:200::1 2001:db7::1 2003::1 2a00::1 3ffe::1 "
+	for _, tc := range []struct{ name, allow, deny, allowed, refused string }{
+		{"default", "", "", internet4 + internet6, private + embedded + mine},
+		{"all of IPv4", "0.0.0.0/0", "", internet4, internet6 + private + embedded + mine},
+		{"all of IPv6", "::/0", "", internet6, internet4 + private + embedded + mine},
+		{"everything", "0.0.0.0/0 ::/0", "", internet4 + internet6, private + embedded + mine},
+		{"a public range", "93.184.216.0/24 2606:2800::/32", "",
+			"93.184.216.34 ::ffff:93.184.216.34 64:ff9b::93.184.216.34 2606:2800:220::2",
+			"8.8.8.8 64:ff9b::8.8.8.8 2001:4860:4860::8888 10.0.0.1 " + mine},
+		{"a private range", "10.0.0.0/8 fd00::/8", "",
+			"10.0.0.1 10.9.9.9 ::ffff:10.0.0.1 64:ff9b::10.0.0.1 fd00::1 fdff::1",
+			"8.8.8.8 192.168.1.1 fc00::1 2001:4860:4860::8888 " + mine},
+		{"a range wider than a private one", "10.0.0.0/7 2001:c00::/22 f000::/4", "",
+			"11.0.0.1 2001:db7::1", "10.0.0.1 2001:db8::1 fd00::1"},
+		{"the broker itself", "10.0.0.5 93.184.216.1/32 2606:2800:220::1 fd00:1::5/128", "",
+			mine, "10.0.0.6 93.184.216.2 2606:2800:220::2 fd00:1::6"},
+		{"IPv4 as IPv6", "::ffff:10.0.0.0/104 ::ffff:8.8.8.8", "", "10.1.2.3 8.8.8.8", "8.8.4.4 11.0.0.1"},
+		{"under the translator's prefix", "64:ff9b::/96", "", "", internet4 + internet6 + private},
+		{"what is never allowed", "127.0.0.0/8 127.0.0.1 169.254.169.254 224.0.0.1 0.0.0.0/0 ::1 fe80::/10 ff00::/8 " +
+			"::ffff:127.0.0.1 100.100.100.200 192.0.0.192 64:ff9b:1::/48 2002::/16 2001::/32 fd00:ec2::254 ::/96 fec0::/10 ::/0", "", "8.8.8.8 2003::1", ""},
+
+		{"denied by default", "", "8.8.8.0/24 2001:4860::/32",
+			"93.184.216.34 2606:2800:220::2",
+			"8.8.8.8 ::ffff:8.8.8.8 64:ff9b::8.8.8.8 2001:4860:4860::8888 " + private + mine},
+		{"denied though allowed", "8.8.8.8 10.0.0.0/8 2001:4860:4860::8888 fd00::/8 10.0.0.5 2606:2800:220::1",
+			"8.8.0.0/16 10.1.0.0/16 2001:4860::/32 fd00:2::/32 10.0.0.5 2606:2800:220::1",
+			"10.2.0.1 fd00:3::1",
+			"8.8.8.8 10.1.0.1 64:ff9b::10.1.0.1 ::ffff:10.1.0.1 2001:4860:4860::8888 fd00:2::1 " + mine},
+		{"all of IPv4 denied", "", "0.0.0.0/0", internet6, internet4},
+		{"all of IPv6 denied", "", "::/0", "8.8.8.8 ::ffff:8.8.8.8", internet6 + "64:ff9b::8.8.8.8"},
+		{"the translator denied", "", "64:ff9b::/96", "8.8.8.8 ::ffff:8.8.8.8", "64:ff9b::8.8.8.8"},
+		{"denied as IPv6", "", "::ffff:8.8.8.0/120 ::ffff:93.184.216.34", "8.8.4.4", "8.8.8.8 93.184.216.34 64:ff9b::8.8.8.8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := ownPolicy(t, tc.allow, own, ownPrivate)
-			for _, a := range tc.allowed {
-				if err := p.check(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(a), 80)); err != nil {
-					t.Errorf("%s: %v", a, err)
+			p := ownPolicy(t, tc.allow, tc.deny, own, ownPrivate, own6, ownULA)
+			for _, a := range strings.Fields(tc.allowed) {
+				if err := checkAddr(t, p, a); err != nil {
+					t.Error(err)
 				}
 			}
-			for _, a := range append(tc.refused, never...) {
-				if p.check(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(a), 80)) == nil {
+			for _, a := range append(strings.Fields(tc.refused), never...) {
+				if checkAddr(t, p, a) == nil {
 					t.Errorf("%s is allowed", a)
 				}
 			}
 		})
+	}
+}
+
+// The socket's address is judged when it connects, whatever was said of the
+// flow before.
+func TestJobExitChecksTheDial(t *testing.T) {
+	host := nonLoopbackIPv4(t)
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	allow, _ := ParseJobNetworks(host + "/31")
+	broker := func(deny []netip.Prefix) *Server {
+		_, srv, _ := startAuditServer(t, AuditEvents{}, func(c *Config) {
+			c.OutboundProxy, c.VPNExit, c.VPNTargetAllowlist, c.VPNTargetDenylist = true, true, allow, deny
+		})
+		return srv
+	}
+	// The host gets the address between the two.
+	asked, srv := 0, broker(nil)
+	srv.jobExit.ownEvery = 1
+	srv.jobExit.ownAddresses = func(context.Context, string) (map[netip.Addr]bool, error) {
+		asked++
+		return map[netip.Addr]bool{netip.MustParseAddr(host): asked > 1}, nil
+	}
+	_, err = srv.outbound.connect(t.Context(), jobTargetTCP+ln.Addr().String(), 8)
+	if err == nil || !strings.Contains(err.Error(), "own address") || asked != 2 {
+		t.Errorf("after asking %d times: %v", asked, err)
+	}
+
+	srv = broker(allow)
+	for _, target := range []string{jobTargetTCP, jobTargetUDP} {
+		_, err = srv.outbound.connect(t.Context(), target+ln.Addr().String(), 8)
+		if !errors.As(err, new(targetRefused)) || !strings.Contains(err.Error(), "CCB_VPN_TARGET_DENYLIST") {
+			t.Errorf("%s to a denied address: %v", target, err)
+		}
+	}
+}
+
+func TestOwnAddresses(t *testing.T) {
+	for public, want := range map[string]string{
+		"93.184.216.1:9618": "93.184.216.1", "<93.184.216.1:9618>": "93.184.216.1",
+		"[2606:2800:220::1]:9618": "2606:2800:220::1", "<[2606:2800:220::1]:9618?sock=ccb>": "2606:2800:220::1",
+		"[::ffff:93.184.216.1]:9618": "93.184.216.1",
+	} {
+		own, err := ownAddresses(t.Context(), public)
+		if err != nil || !own[netip.MustParseAddr(want)] || !own[netip.MustParseAddr(nonLoopbackIPv4(t))] {
+			t.Errorf("%s: %v, %v", public, own, err)
+		}
 	}
 }
 
@@ -136,7 +221,7 @@ func TestJobBlockedPorts(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	port := uint16(ln.Addr().(*net.TCPAddr).Port)
-	allow, _ := ParseJobAllowlist([]string{host})
+	allow, _ := ParseJobNetworks(host)
 	at := func(port uint16) string {
 		return netip.AddrPortFrom(netip.MustParseAddr(host), port).String()
 	}
@@ -185,17 +270,15 @@ func TestJobBlockedPorts(t *testing.T) {
 	}
 }
 
-func TestParseJobAllowlist(t *testing.T) {
-	if _, err := ParseJobAllowlist(nil); err == nil {
-		t.Error("a list of nothing is accepted")
-	}
-	got, err := ParseJobAllowlist([]string{"10.1.2.3", "10.1.2.3/8"})
-	if err != nil || len(got) != 2 || got[0].String() != "10.1.2.3/32" || got[1].String() != "10.0.0.0/8" {
+func TestParseJobNetworks(t *testing.T) {
+	got, err := ParseJobNetworks("10.1.2.3, 10.1.2.3/8 2001:db8::1\t2001:db8::1/32,::ffff:10.1.2.3 ::ffff:10.1.2.3/104, ::/0 fe80::1%eth0")
+	const want = "[10.1.2.3/32 10.0.0.0/8 2001:db8::1/128 2001:db8::/32 10.1.2.3/32 10.0.0.0/8 ::/0 fe80::1/128]"
+	if err != nil || fmt.Sprint(got) != want {
 		t.Errorf("got %v, %v", got, err)
 	}
-	for _, bad := range []string{"*", "example.org", "10.0.0.0/33", "::/0", "10.0.0.1:80", ""} {
-		if _, err := ParseJobAllowlist([]string{bad}); err == nil {
-			t.Errorf("%q is accepted", bad)
+	for _, bad := range []string{"", " , ", "*", "example.org", "10.0.0.0/33", "::/129", "10.0.0.1:80", "[::1]", "10.1", "8.8.8.8 nonsense"} {
+		if got, err := ParseJobNetworks(bad); err == nil {
+			t.Errorf("%q is accepted, as %v", bad, got)
 		}
 	}
 }
@@ -264,7 +347,7 @@ func TestJobFlow(t *testing.T) {
 			go func() { _, _ = io.Copy(c, c); _ = c.Close() }()
 		}
 	}()
-	allow, err := ParseJobAllowlist([]string{host})
+	allow, err := ParseJobNetworks(host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +367,7 @@ func TestJobFlow(t *testing.T) {
 		done <- jn.Relay(t.Context(), JobFlow{Network: "tcp", Dst: dst, UID: 1234, Label: "job"},
 			func() (net.Conn, error) { return far, nil })
 	}()
-	_ = near.SetDeadline(time.Now().Add(10 * time.Second))
+	context.AfterFunc(untilDeadline(t), func() { _ = near.Close() })
 	if _, err := near.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +420,7 @@ func TestJobFlowUDP(t *testing.T) {
 			_, _ = pc.WriteTo(buf[:n], from)
 		}
 	}()
-	allow, _ := ParseJobAllowlist([]string{host})
+	allow, _ := ParseJobNetworks(host)
 	local, _, _, _ := jobBrokers(t, func(c *Config) { c.VPNTargetAllowlist = allow })
 	app, sock := net.Pipe() // the job's datagram socket: a write is a datagram
 	go func() {
@@ -345,7 +428,7 @@ func TestJobFlowUDP(t *testing.T) {
 			func() (net.Conn, error) { return vpnwire.NewDatagramStream(sock), nil })
 	}()
 	defer func() { _ = app.Close() }()
-	_ = app.SetDeadline(time.Now().Add(10 * time.Second))
+	context.AfterFunc(untilDeadline(t), func() { _ = app.Close() })
 	buf := make([]byte, 100)
 	for _, d := range []string{"one", "two"} {
 		if _, err := app.Write([]byte(d)); err != nil {
@@ -372,7 +455,7 @@ func TestJobPolicySeparate(t *testing.T) {
 	served := make(chan struct{}, 1)
 	target, stop := startCedarDialTarget(t, host, served)
 	defer stop()
-	allow, _ := ParseJobAllowlist([]string{host})
+	allow, _ := ParseJobNetworks(host)
 
 	addr, srv, _ := startAuditServer(t, AuditEvents{}, func(c *Config) {
 		c.OutboundProxy, c.VPNExit = true, true

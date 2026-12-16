@@ -1,6 +1,7 @@
 package ccbserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,15 +74,7 @@ func (s *Server) connectJobTarget(ctx context.Context, target string) (net.Conn,
 	}
 	dctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer cancel()
-	// The policy again, on the address the socket is about to connect to.
-	control := func(_, address string, _ syscall.RawConn) error {
-		ap, err := netip.ParseAddrPort(address)
-		if err != nil {
-			return fmt.Errorf("bad dial address %q: %w", address, err)
-		}
-		return s.jobExit.check(dctx, ap)
-	}
-	d := net.Dialer{Control: chainDialControl(control, s.cfg.DialControl)}
+	d := net.Dialer{Control: chainDialControl(s.jobExit.dialControl(dctx), s.cfg.DialControl)}
 	conn, err := d.DialContext(dctx, network, dst.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial target: %w", err)
@@ -112,21 +105,24 @@ func jobExitAnswer(x JobExit) (net.Conn, error) {
 // the address it comes from, which is the exit's.
 var DefaultVPNBlockedPorts = []uint16{25}
 
-// jobExitPolicy decides where jobs may connect: to no port in blocked, at any
-// address, and to the addresses of the allow-list. The zero allow-list is every
-// public address. With entries, it is the addresses they cover, and:
+// jobExitPolicy decides where jobs may connect: to no port in blocked and no
+// address in deny, and to the addresses of the allow-list. The zero allow-list
+// is every public address. With entries, it is the addresses they cover, and:
 //
-//   - loopback, link-local, multicast, broadcast and unspecified addresses
-//     are refused whatever the list says;
+//   - the addresses daemons' connections are refused (isLocalIP), multicast,
+//     broadcast and the rest of neverForJobs are refused whatever the list says;
 //   - an address that is not public (private, carrier-grade NAT, and the
 //     other ranges set aside for special uses) is allowed only by an entry
-//     that itself lies in such a range, so 0.0.0.0/0 means the Internet;
+//     that itself lies in such a range, so 0.0.0.0/0 and ::/0 mean the
+//     Internet;
 //   - one of the broker's own addresses is allowed only by an entry that
 //     names exactly it.
 //
-// The network a job sees is IPv4, so nothing else is allowed.
+// An IPv6 address that stands for an IPv4 one is judged as that (asIPv4), or
+// is in neverForJobs.
 type jobExitPolicy struct {
 	allow   []netip.Prefix
+	deny    []netip.Prefix
 	blocked []uint16
 	public  string // the broker's public address, a host:port or a sinful
 
@@ -135,7 +131,9 @@ type jobExitPolicy struct {
 	err  error     // why own is not known
 	next time.Time // when to read it again
 
-	ownAddresses func(ctx context.Context, public string) (map[netip.Addr]bool, error) // for tests
+	// For tests: how the broker's own addresses are read, and how often.
+	ownAddresses func(ctx context.Context, public string) (map[netip.Addr]bool, error)
+	ownEvery     time.Duration
 }
 
 // The broker's own addresses are read again this often, and this soon after a
@@ -145,15 +143,37 @@ const (
 	jobOwnAddressesRetry = 5 * time.Second
 )
 
-// neverForJobs are refused whatever the allow-list says.
-var neverForJobs = prefixes("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
+// neverForJobs are refused whatever the allow-list says, as are the addresses
+// isLocalIP and Addr.IsMulticast report, and IPv6 ones that are neither global
+// unicast addresses (globalIPv6) nor in notPublic.
+var neverForJobs = prefixes("0.0.0.0/8", "240.0.0.0/4",
+	"2001::/32", "2002::/16", // Teredo and 6to4, which carry IPv4 addresses
+	// Clouds' metadata services that have no link-local address.
+	"100.100.100.200/32", "168.63.129.16/32", "192.0.0.192/32", "fd00:ec2::/32", "fd20:ce::254/128")
 
-// notPublic are the IPv4 ranges that are not part of the public Internet and
-// are not in neverForJobs.
-var notPublic = prefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", // private
-	"100.64.0.0/10",                                   // carrier-grade NAT
-	"192.0.0.0/24", "192.88.99.0/24", "198.18.0.0/15", // protocol assignments, 6to4 relays, benchmarks
-	"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24") // documentation
+var globalIPv6 = netip.MustParsePrefix("2000::/3")
+
+// notPublic are the ranges that are not part of the public Internet and are
+// not refused outright.
+var notPublic = prefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", // private
+	"100.64.0.0/10",                                                // carrier-grade NAT
+	"192.0.0.0/24", "192.88.99.0/24", "198.18.0.0/15", "2001::/23", // protocol assignments, 6to4 relays, benchmarks
+	"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32", "3fff::/20") // documentation
+
+// nat64 is the prefix under which a network's translator puts every IPv4
+// address. The one for a site's own use, 64:ff9b:1::/48, is refused like the
+// rest of what is not global: where in it the IPv4 address is varies.
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
+// asIPv4 returns the IPv4 address that connecting to a reaches, if a stands for
+// one, and otherwise a.
+func asIPv4(a netip.Addr) netip.Addr {
+	if nat64.Contains(a) {
+		b := a.As16()
+		return netip.AddrFrom4([4]byte(b[12:]))
+	}
+	return a.Unmap()
+}
 
 func prefixes(ss ...string) []netip.Prefix {
 	ps := make([]netip.Prefix, len(ss))
@@ -173,15 +193,19 @@ func covers(ps []netip.Prefix, a netip.Addr) bool {
 }
 
 func (p *jobExitPolicy) check(ctx context.Context, dst netip.AddrPort) error {
-	a := dst.Addr().Unmap()
+	named := dst.Addr().Unmap()
+	a := asIPv4(named)
 	if slices.Contains(p.blocked, dst.Port()) {
 		return fmt.Errorf("job traffic to port %d refused by CCB_VPN_BLOCKED_PORTS", dst.Port())
 	}
-	if !a.Is4() {
-		return fmt.Errorf("job traffic to %s refused: only IPv4 is carried", a)
+	// A zone names one of this host's links, and no prefix contains an
+	// address with one.
+	if a.Zone() != "" || isLocalIP(a.AsSlice()) || a.IsMulticast() || covers(neverForJobs, a) ||
+		a.Is6() && !globalIPv6.Contains(a) && !covers(notPublic, a) {
+		return fmt.Errorf("job traffic to %s refused: not an address jobs may reach", named)
 	}
-	if covers(neverForJobs, a) {
-		return fmt.Errorf("job traffic to %s refused: not an address jobs may reach", a)
+	if covers(p.deny, a) || covers(p.deny, named) {
+		return fmt.Errorf("job traffic to %s refused by CCB_VPN_TARGET_DENYLIST", named)
 	}
 	own, err := p.isOwn(ctx, a)
 	if err != nil {
@@ -209,6 +233,18 @@ func (p *jobExitPolicy) check(ctx context.Context, dst netip.AddrPort) error {
 	return fmt.Errorf("job traffic to %s refused by CCB_VPN_TARGET_ALLOWLIST", a)
 }
 
+// dialControl is check for a net.Dialer, on the address a socket is about to
+// connect to.
+func (p *jobExitPolicy) dialControl(ctx context.Context) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		dst, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("bad dial address %q: %w", address, err)
+		}
+		return p.check(ctx, dst)
+	}
+}
+
 // within reports whether one of ps contains all of e.
 func within(ps []netip.Prefix, e netip.Prefix) bool {
 	for _, p := range ps {
@@ -230,7 +266,7 @@ func (p *jobExitPolicy) isOwn(ctx context.Context, a netip.Addr) (bool, error) {
 		}
 		own, err := find(ctx, p.public)
 		if err == nil {
-			p.own, p.err, p.next = own, nil, now.Add(jobOwnAddressesEvery)
+			p.own, p.err, p.next = own, nil, now.Add(cmp.Or(p.ownEvery, jobOwnAddressesEvery))
 		} else {
 			// Those known before, if any, still stand.
 			p.err, p.next = err, now.Add(jobOwnAddressesRetry)
@@ -259,13 +295,13 @@ func ownAddresses(ctx context.Context, public string) (map[netip.Addr]bool, erro
 	if err != nil || info.Host == "" {
 		return own, nil
 	}
-	if a, err := netip.ParseAddr(info.Host); err == nil {
+	if a, err := netip.ParseAddr(strings.Trim(info.Host, "[]")); err == nil {
 		own[a.Unmap()] = true
 		return own, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	as, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", info.Host)
+	as, err := net.DefaultResolver.LookupNetIP(ctx, "ip", info.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -275,30 +311,10 @@ func ownAddresses(ctx context.Context, public string) (map[netip.Addr]bool, erro
 	return own, nil
 }
 
-// ParseJobAllowlist parses the entries of Config.VPNTargetAllowlist: IPv4
-// addresses and CIDR blocks. Jobs' names are resolved before their flows
-// reach the exit, so a name cannot be an entry.
-func ParseJobAllowlist(entries []string) ([]netip.Prefix, error) {
-	if len(entries) == 0 {
-		return nil, errors.New("no address is named")
-	}
-	var out []netip.Prefix
-	for _, e := range entries {
-		p, err := netip.ParsePrefix(e)
-		if err != nil {
-			a, aerr := netip.ParseAddr(e)
-			if aerr != nil {
-				return nil, fmt.Errorf("%q is not an IPv4 address or CIDR block", e)
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
-		}
-		if !p.Addr().Is4() {
-			return nil, fmt.Errorf("%q is not an IPv4 address or CIDR block", e)
-		}
-		out = append(out, p.Masked())
-	}
-	return out, nil
-}
+// ParseJobNetworks parses a list for Config.VPNTargetAllowlist or
+// VPNTargetDenylist: addresses and CIDR blocks of either family. Jobs' names
+// are resolved before their flows reach the exit, so a name cannot be an entry.
+func ParseJobNetworks(list string) ([]netip.Prefix, error) { return parseNetworks(list) }
 
 // ParseJobPorts parses the entries of Config.VPNBlockedPorts: port numbers, or
 // the one word "none".
