@@ -35,6 +35,9 @@ func TestMain(m *testing.M) {
 	case os.Getenv(envRelayTo) != "":
 		os.Exit(runRelayChild(os.Getenv(envRelayTo)))
 	}
+	// Go's own resolver makes its state the first time it is used. Made in a
+	// synctest bubble, it cannot be used outside it, which is fatal.
+	_, _ = (&net.Resolver{PreferGo: true}).LookupHost(context.Background(), "localhost")
 	os.Exit(m.Run())
 }
 
