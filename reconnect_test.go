@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	htsqlite "github.com/htcondor/golang-htcondor/sessioncache/sqlite"
@@ -114,7 +115,13 @@ func TestSQLiteStoreFlushesOnClose(t *testing.T) {
 // TestSQLiteStoreKeepsWhatItCouldNotWrite: while something else holds the
 // database, Put does not wait, and nothing is lost when writing fails.
 func TestSQLiteStoreKeepsWhatItCouldNotWrite(t *testing.T) {
+	// In a bubble the commit timeout measures only the wait for the database,
+	// not how long this machine takes to write.
 	path := filepath.Join(t.TempDir(), "shared.db")
+	synctest.Test(t, func(t *testing.T) { testSQLiteStoreKeeps(t, path) })
+}
+
+func testSQLiteStoreKeeps(t *testing.T, path string) {
 	unused, shared := openSharedTestStore(t, path, time.Hour)
 	defer func() { _ = shared.Close() }()
 	defer func() { _ = unused.(*sqliteStore).Close() }()

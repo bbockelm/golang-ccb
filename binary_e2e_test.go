@@ -29,7 +29,7 @@ func freePort(t *testing.T) int {
 }
 
 // launchCCBBinary starts one htc-ccb process with the given extra config and
-// waits until it accepts connections. Returns its "127.0.0.1:port" address. The
+// waits until it accepts connections or exits. Returns its "127.0.0.1:port" address. The
 // process runs with SEC_* OPTIONAL + ALLOW_* = * so an unauthenticated test
 // client is accepted (the CCB path is plaintext by design).
 func launchCCBBinary(t *testing.T, bin, extraConfig string) string {
@@ -60,9 +60,11 @@ CCB_OUTBOUND_PROXY = true
 		cancel()
 		t.Fatalf("starting htc-ccb: %v", err)
 	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
 	t.Cleanup(func() {
 		cancel()
-		_ = cmd.Wait()
+		<-exited
 		if t.Failed() {
 			if b, err := os.ReadFile(filepath.Join(dir, "CcbLog")); err == nil {
 				t.Logf("CcbLog(%s):\n%s", addr, b)
@@ -70,16 +72,22 @@ CCB_OUTBOUND_PROXY = true
 		}
 	})
 
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+	wait := untilDeadline(t)
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		if c, err := new(net.Dialer).DialContext(wait, "tcp", addr); err == nil {
 			_ = c.Close()
 			return addr
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-retry.C:
+		case <-exited:
+			t.Fatalf("htc-ccb at %s exited before it was listening: %v", addr, cmd.ProcessState)
+		case <-wait.Done():
+			t.Fatalf("htc-ccb at %s never started listening", addr)
+		}
 	}
-	t.Fatalf("htc-ccb at %s did not start listening in time", addr)
-	return ""
 }
 
 // launchBinaryChain launches n htc-ccb processes: an exit CCB that dials
@@ -114,12 +122,15 @@ func TestBinaryTunnelChain(t *testing.T) {
 
 			entry := launchBinaryChain(t, bin, n, targetIP)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-			defer cancel()
+			ctx := untilDeadline(t)
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Now().Add(time.Hour)
+			}
 			conn, err := ccb.OutboundConnect(ctx, entry, "<"+tgtAddr+">", ccb.OutboundOptions{
 				Security: plaintextSec(),
 				Name:     "bin-bw",
-				Timeout:  30 * time.Second,
+				Timeout:  time.Until(deadline),
 			})
 			if err != nil {
 				t.Fatalf("OutboundConnect through %d launched CCB(s): %v", n, err)

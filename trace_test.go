@@ -115,6 +115,20 @@ func contactID(t *testing.T, contact string) uint64 {
 	return n
 }
 
+// untilDeadline is a context that ends a little before the test binary runs out
+// of time. It bounds a wait for another process or a real socket, where any
+// shorter limit is a guess at how busy the machine is.
+func untilDeadline(t *testing.T) context.Context {
+	t.Helper()
+	d, ok := t.Deadline()
+	if !ok {
+		return t.Context()
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), d.Add(-time.Until(d)/10))
+	t.Cleanup(cancel)
+	return ctx
+}
+
 // waitFor polls cond until it holds or the deadline passes. The finish hooks
 // run on the broker's goroutines, after the reply the client acted on.
 func waitFor(t *testing.T, what string, cond func() bool) {
