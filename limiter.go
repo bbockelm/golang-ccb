@@ -64,8 +64,10 @@ const (
 	scopeTier
 	scopeTierTotal
 	scopeASN
-	// scopeJobs is the part of a broker-wide limit that jobs' flows may use.
+	// scopeJobs is the part of a broker-wide limit that jobs' flows may use,
+	// and scopeIdentity the part of that for one peer's jobs.
 	scopeJobs
+	scopeIdentity
 )
 
 func (s limitScope) String() string {
@@ -80,6 +82,8 @@ func (s limitScope) String() string {
 		return "per-asn"
 	case scopeJobs:
 		return "jobs'"
+	case scopeIdentity:
+		return "per-identity"
 	default:
 		return "broker-wide"
 	}
@@ -171,8 +175,10 @@ type endpoint struct {
 	noSource bool
 	// exempt counts the endpoint against nothing.
 	exempt bool
-	// job marks an end of a job's flow (forJob).
-	job bool
+	// job marks an end of a job's flow (forJob), and identity is who sent it
+	// (forJobOf).
+	job      bool
+	identity string
 }
 
 // forJob is the endpoint as an end of a job's flow. The broker that carries
@@ -185,6 +191,14 @@ func (ep endpoint) forJob() endpoint {
 		ep = endpoint{noSource: true}
 	}
 	ep.job = true
+	return ep
+}
+
+// forJobOf is forJob for a flow that the peer authenticated as identity sent.
+// One identity's flows may use TotalLimits.JobIdentityShare of what jobs may.
+func (ep endpoint) forJobOf(identity string) endpoint {
+	ep = ep.forJob()
+	ep.identity = identity
 	return ep
 }
 
@@ -621,6 +635,25 @@ func jobCap(t *TotalLimits, kind limitKind) int {
 	return max(1, whole/2)
 }
 
+// identityRate and identityCap are the part of jobRate and jobCap that the
+// flows of one identity may use.
+func identityRate(t *TotalLimits, kind limitKind) Rate {
+	r := jobRate(t, kind)
+	if kind != kindProxyConnect || t.JobIdentityShare == 0 || !r.Limited() {
+		return Rate{}
+	}
+	return Rate{PerSecond: r.PerSecond * float64(t.JobIdentityShare) / 100,
+		Burst: max(1, r.opBurst()*t.JobIdentityShare/100)}
+}
+
+func identityCap(t *TotalLimits, kind limitKind) int {
+	n := jobCap(t, kind)
+	if n == 0 || t.JobIdentityShare == 0 {
+		return 0
+	}
+	return max(1, n*t.JobIdentityShare/100)
+}
+
 // bucketsFor returns the buckets an operation of kind by eps draws on,
 // creating them as needed. The caller holds l.mu.
 func (l *limiter) bucketsFor(kind limitKind, eps []endpoint) []*bucket {
@@ -647,6 +680,9 @@ func (l *limiter) bucketsFor(kind limitKind, eps []endpoint) []*bucket {
 			}
 		}
 		add(bucketKey{kind: kind, scope: scopeClass, class: c.name, job: ep.job}, rateFor(&c.lim, kind, scopeClass))
+		if ep.identity != "" {
+			add(bucketKey{kind: kind, scope: scopeIdentity, source: ep.identity, job: true}, identityRate(&p.limits.Total, kind))
+		}
 	}
 	if job {
 		add(bucketKey{kind: kind, scope: scopeJobs}, jobRate(&p.limits.Total, kind))
@@ -748,6 +784,18 @@ func (l *limiter) take(ctx context.Context, kind limitKind, maxWait time.Duratio
 	}
 }
 
+// putBack returns the token of a take by eps that turned out to be another's to
+// pay. Giving a full bucket one more changes nothing.
+func (l *limiter) putBack(kind limitKind, eps ...endpoint) {
+	l.mu.Lock()
+	bs := l.bucketsFor(kind, eps)
+	l.mu.Unlock()
+	now := time.Now()
+	for _, b := range bs {
+		b.lim.ReserveN(now, -1)
+	}
+}
+
 func (l *limiter) refuse(kind limitKind, b *bucket, eps []endpoint) *LimitError {
 	e := &LimitError{
 		What:   string(kind),
@@ -841,6 +889,9 @@ func (l *limiter) acquire(kind limitKind, eps ...endpoint) (func(), error) {
 			continue
 		}
 		anyCounted, job = true, job || ep.job
+		if ep.identity != "" {
+			add(countKey{kind: kind, scope: scopeIdentity, source: ep.identity, job: true}, identityCap(&p.limits.Total, kind))
+		}
 		c := p.classify(ep.addr)
 		if !ep.noSource && ep.addr.IsValid() {
 			add(countKey{kind: kind, scope: scopeSource, class: c.name, source: sourceKey(c, ep.addr), job: ep.job},
@@ -1155,18 +1206,20 @@ func (l *limiter) takeTargetRequest(ctx context.Context, tl *targetLimits, ccbid
 	}
 }
 
-// sweep drops per-source buckets that have refilled: a full bucket behaves
+// sweep drops per-source and per-identity buckets that have refilled: a full bucket behaves
 // exactly like a new one, so forgetting it changes nothing but memory.
 func (l *limiter) sweep(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for k, b := range l.buckets {
-		if k.scope != scopeSource {
+		if k.scope != scopeSource && k.scope != scopeIdentity {
 			continue
 		}
 		if b.lim.TokensAt(now) >= float64(b.lim.Burst()) {
 			delete(l.buckets, k)
-			l.tracked[k.kind]--
+			if k.scope == scopeSource {
+				l.tracked[k.kind]--
+			}
 		}
 	}
 }

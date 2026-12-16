@@ -64,7 +64,7 @@ func (j *JobNetwork) Check(ctx context.Context) (JobExit, error) {
 		_ = c.SetReadDeadline(dl)
 	}
 	var x JobExit
-	if err := json.NewDecoder(io.LimitReader(c, 4<<10)).Decode(&x); err != nil {
+	if err := json.NewDecoder(io.LimitReader(c, maxJobExitAnswer)).Decode(&x); err != nil {
 		return JobExit{}, fmt.Errorf("no exit for job traffic: reading its answer: %w", err)
 	}
 	j.exit, j.checked = x, time.Now()

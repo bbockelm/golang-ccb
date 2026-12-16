@@ -217,6 +217,10 @@ type TotalLimits struct {
 	// the only limit on that share.
 	JobFlow, JobBandwidth Rate
 	MaxJobFlows           int
+	// JobIdentityShare is the per cent of what jobs' flows may open and hold
+	// that those sent by one authenticated identity may. 0 is no limit of the
+	// kind.
+	JobIdentityShare int
 	// MaxPendingBytes caps the bytes held for pending connections and carrier
 	// pipes not yet authorized, broker-wide. Near it, new ones are refused
 	// (see pendingBytesRefuseAt).
@@ -351,6 +355,9 @@ var DefaultJobFlow = Rate{PerSecond: 500, Burst: 2000}
 
 const DefaultMaxJobFlows = 4096
 
+// DefaultJobIdentityShare is TotalLimits.JobIdentityShare's default.
+const DefaultJobIdentityShare = 25
+
 // DefaultLimits returns the broker's default policy.
 //
 // The per-source rates are set well above what one well-behaved host does --
@@ -383,7 +390,7 @@ func DefaultLimits() Limits {
 			HTTPSSessions:            DefaultHTTPSSessions,
 		},
 		Total: TotalLimits{MaxPendingBytes: DefaultMaxPendingBytesTotal,
-			JobFlow: DefaultJobFlow, MaxJobFlows: DefaultMaxJobFlows},
+			JobFlow: DefaultJobFlow, MaxJobFlows: DefaultMaxJobFlows, JobIdentityShare: DefaultJobIdentityShare},
 		MaxWait:      5 * time.Second,
 		BanMode:      BanEnforce,
 		UnknownShare: DefaultUnknownShare,
@@ -413,8 +420,8 @@ func (l *Limits) validate() error {
 			return err
 		}
 	}
-	if !percent(l.UnknownShare) || !percent(l.ASNShare) {
-		return fmt.Errorf("ccbserver: the unknown and per-ASN shares are per cent, 0 to 100")
+	if !percent(l.UnknownShare) || !percent(l.ASNShare) || !percent(l.Total.JobIdentityShare) {
+		return fmt.Errorf("ccbserver: the unknown, per-ASN and per-identity shares are per cent, 0 to 100")
 	}
 	if l.Total.MaxRegistrations < 0 || l.Total.MaxSplices < 0 || l.Total.MaxJobFlows < 0 || l.Total.MaxPendingBytes < 0 ||
 		l.MaxWait < 0 || l.MaxTrackedSources < 0 ||
@@ -575,6 +582,8 @@ func (l *Limits) Describe() []string {
 		capText("registrations", t.MaxRegistrations), capText("splices", t.MaxSplices),
 		rateText("bandwidth", t.Bandwidth, true),
 		rateText("job_flow", jobRate(&t, kindProxyConnect), false), capText("job_flows", jobCap(&t, kindSplices)),
+		rateText("job_flow/identity", identityRate(&t, kindProxyConnect), false),
+		capText("job_flows/identity", identityCap(&t, kindSplices)),
 		rateText("job_bandwidth", jobRate(&t, kindBandwidth), true), byteCapText("pending_bytes", t.MaxPendingBytes)))
 	mode := l.BanMode
 	if mode == "" {

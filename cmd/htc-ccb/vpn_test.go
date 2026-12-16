@@ -224,3 +224,49 @@ func TestVPNExitKnobs(t *testing.T) {
 		}
 	}
 }
+
+func TestVPNSenders(t *testing.T) {
+	for _, tc := range []struct {
+		knobs    string
+		may, not string // of these identities
+		fails    bool
+	}{
+		{"ALLOW_DAEMON = *\nALLOW_ADMINISTRATOR = *\nALLOW_DEFAULT = *", "", "h-1@pool.example.org condor@pool.example.org unauthenticated@unmapped", false},
+		{"CCB_VPN_ALLOW =", "", "h-1@pool.example.org", false},
+		{"CCB_VPN_ALLOW = h-*@pool.example.org, spark@other.example.org\nDENY_ADMINISTRATOR = *\nDENY_DEFAULT = *",
+			"h-1@pool.example.org spark@other.example.org", "condor@pool.example.org h-1@other.example.org unauthenticated@unmapped", false},
+		{"CCB_VPN_ALLOW = *@pool.example.org\nCCB_VPN_DENY = h-9@*", "h-1@pool.example.org", "h-9@pool.example.org", false},
+		{"CCB_VPN_ALLOW = *\nCCB_VPN_DENY = h-9@*", "h-1@pool.example.org", "h-9@pool.example.org", false},
+		{"CCB_VPN_ALLOW = *\nCCB_VPN_DENY = $(NOT_SET)", "", "", true},
+	} {
+		var s vpnSenders
+		if err := s.load(proxyConfig(t, tc.knobs)); (err != nil) != tc.fails {
+			t.Errorf("%q: %v", tc.knobs, err)
+		}
+		for want, users := range map[bool]string{true: tc.may, false: tc.not} {
+			for _, u := range strings.Fields(users) {
+				if s.authorize("198.51.100.1:1234", u) != want {
+					t.Errorf("%q: %s may send jobs' traffic: %v, want %v", tc.knobs, u, !want, want)
+				}
+			}
+		}
+	}
+}
+
+func TestVPNSendersReconfig(t *testing.T) {
+	var s vpnSenders
+	reconfig := s.reconfig(testLogger(t))
+	for _, tc := range []struct {
+		knobs string
+		may   bool
+	}{
+		{"CCB_VPN_ALLOW = a@pool", true},
+		{"CCB_VPN_ALLOW = b@pool\nCCB_VPN_DENY =", true}, // the last good lists stay
+		{"CCB_VPN_ALLOW = b@pool", false},
+	} {
+		reconfig(proxyConfig(t, tc.knobs))
+		if got := s.authorize("198.51.100.1:1234", "a@pool"); got != tc.may {
+			t.Errorf("after a reconfig to %q: %v, want %v", tc.knobs, got, tc.may)
+		}
+	}
+}

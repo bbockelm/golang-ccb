@@ -303,12 +303,14 @@ func TestJobTargetsAreNotDaemonTargets(t *testing.T) {
 	}
 }
 
+// anySender is a Config.VPNAuthorizer that takes jobs' traffic from everyone.
+func anySender(string, string) bool { return true }
+
 // jobBrokers is a local broker and the exit that is its next hop.
 func jobBrokers(t *testing.T, mod func(exit *Config)) (local *Server, exit *Server, localAudit, exitAudit *fakeJournal) {
 	t.Helper()
 	exitAddr, exit, exitAudit := startAuditServer(t, AuditEvents{Requests: true}, func(c *Config) {
-		c.OutboundProxy = true
-		c.VPNExit = true
+		c.OutboundProxy, c.VPNExit, c.VPNAuthorizer = true, true, anySender
 		if mod != nil {
 			mod(c)
 		}
@@ -458,7 +460,7 @@ func TestJobPolicySeparate(t *testing.T) {
 	allow, _ := ParseJobNetworks(host)
 
 	addr, srv, _ := startAuditServer(t, AuditEvents{}, func(c *Config) {
-		c.OutboundProxy, c.VPNExit = true, true
+		c.OutboundProxy, c.VPNExit, c.VPNAuthorizer = true, true, anySender
 		c.OutboundTargetAllowlist = []string{"203.0.113.1"}
 		c.VPNTargetAllowlist = allow
 	})
@@ -472,7 +474,7 @@ func TestJobPolicySeparate(t *testing.T) {
 	}
 
 	addr, srv, _ = startAuditServer(t, AuditEvents{}, func(c *Config) {
-		c.OutboundProxy, c.VPNExit = true, true
+		c.OutboundProxy, c.VPNExit, c.VPNAuthorizer = true, true, anySender
 		c.OutboundTargetAllowlist = []string{host}
 	})
 	if _, err := srv.outbound.connect(t.Context(), jobTargetTCP+target, 8); err == nil {

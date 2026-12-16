@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/ccb"
+	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/cedar/stream"
 )
 
 // Jobs' flows can fill their share of the broker's relays and no more, in the
@@ -174,6 +176,12 @@ func TestJobLimits(t *testing.T) {
 			if got := jobCap(&l.Total, kindSplices); got != tc.flowsHeld {
 				t.Errorf("flows at once: %d, want %d", got, tc.flowsHeld)
 			}
+			if got, want := identityCap(&l.Total, kindSplices), tc.flowsHeld/4; got != want {
+				t.Errorf("flows at once of one identity: %d, want %d", got, want)
+			}
+			if got, want := identityRate(&l.Total, kindProxyConnect).PerSecond, tc.flow.PerSecond/4; got != want {
+				t.Errorf("flows opened by one identity: %g/s, want %g", got, want)
+			}
 		})
 	}
 }
@@ -207,7 +215,7 @@ func (c hangsUp) CloseWrite() error { return c.Close() }
 // next hop, in a bubble.
 func bubbleJobBrokers(t *testing.T, atHost, atExit Limits) (local, exit *bubbleBroker, out *pipeOutbound) {
 	t.Helper()
-	exit = newBubbleBroker(t, atExit, func(c *Config) { c.OutboundProxy, c.VPNExit = true, true })
+	exit = newBubbleBroker(t, atExit, func(c *Config) { c.OutboundProxy, c.VPNExit, c.VPNAuthorizer = true, true, anySender })
 	out = &pipeOutbound{srv: exit.srv}
 	exit.srv.outbound = out
 	local = newBubbleBroker(t, atHost, func(c *Config) {
@@ -265,12 +273,10 @@ func TestJobsDoNotStarveDaemons(t *testing.T) {
 		if n := stat(t, exit.srv, "CCBVPNFlowsFailed"); n != 1 {
 			t.Errorf("%d flows counted as failed, want the one refused", n)
 		}
-		// Asking whether the exit carries jobs is not a job's flow, and the exit
-		// is done with it once it has answered.
-		if _, err := local.srv.JobNetwork().Check(t.Context()); err != nil {
-			t.Errorf("Check: %v", err)
+		// Asking whether the exit carries jobs is their share to use, too.
+		if _, err := local.srv.JobNetwork().Check(t.Context()); err == nil || !strings.Contains(err.Error(), "jobs' limit of 1 at once") {
+			t.Errorf("Check, with the jobs' share used up: %v", err)
 		}
-		synctest.Wait()
 
 		daemon, err := ccb.OutboundConnect(t.Context(), "192.0.2.100:9618", "<93.184.216.35:9618>",
 			ccb.OutboundOptions{Security: plaintextSec(), Dial: exit.dialer("198.51.100.1")})
@@ -316,4 +322,204 @@ func TestJobFlowRate(t *testing.T) {
 			})
 		})
 	}
+}
+
+// askProxy is a peer that has sent CCB_PROXY_CONNECT and not yet said where to.
+func askProxy(t *testing.T, b *bubbleBroker) *stream.Stream {
+	t.Helper()
+	sec := plaintextSec()
+	sec.Command = ccb.CommandProxyConnect
+	s := stream.NewStream(b.dial("198.51.100.1"))
+	if _, err := security.NewAuthenticator(sec, s).ClientHandshake(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// wantRefusal reads the broker's answer, which is to be a failure about what.
+func wantRefusal(t *testing.T, who string, s *stream.Stream, what string) {
+	t.Helper()
+	ad, err := ccb.ReadControlAd(t.Context(), s)
+	if err != nil || !strings.Contains(ccb.AdString(ad, ccb.AttrErrorString), what) {
+		t.Errorf("%s: %v, %v; want a refusal about %q", who, ad, err, what)
+	}
+}
+
+func relaysHeld(b *bubbleBroker) (n int) {
+	synctest.Wait()
+	b.srv.limits.mu.Lock()
+	defer b.srv.limits.mu.Unlock()
+	for k, v := range b.srv.limits.counts {
+		if k.kind == kindSplices {
+			n += v
+		}
+	}
+	return n
+}
+
+// A proxy request counts against the limits before it says where to, is let go
+// if it does not say, and is paid for though it says it wrong.
+func TestProxyRequestLimitedBeforeItsAd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubbleBroker(t, Limits{Total: TotalLimits{MaxSplices: 2, ProxyConnect: Rate{PerSecond: 0.0001, Burst: 4}}},
+			func(c *Config) { c.OutboundProxy = true })
+		quiet := []*stream.Stream{askProxy(t, b), askProxy(t, b)}
+		wantRefusal(t, "a third", askProxy(t, b), "broker-wide limit of 2 at once")
+
+		time.Sleep(proxyAdTimeout)
+		if n := relaysHeld(b); n != 0 {
+			t.Errorf("%d relays held for peers that said nothing", n)
+		}
+		for _, s := range quiet {
+			if _, err := s.GetConnection().Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Errorf("a peer that said nothing: %v, want its connection closed", err)
+			}
+		}
+
+		s := askProxy(t, b)
+		if err := ccb.WriteControlAd(t.Context(), s, ccb.NewAd(nil)); err != nil {
+			t.Fatal(err)
+		}
+		wantRefusal(t, "an empty ad", s, "missing MyAddress")
+		wantRefusal(t, "after the burst", askProxy(t, b), "broker-wide limit of 0.0001/s")
+	})
+}
+
+// A job's flow is paid for by the jobs' share, and leaves the pool's whole.
+func TestJobFlowMovesItsCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		once := Rate{PerSecond: 0.0001, Burst: 1}
+		local, exit, _ := bubbleJobBrokers(t, Limits{}, Limits{Default: ClassLimits{ProxyConnect: once, MaxSplices: 1}})
+		job, err := openFlow(t, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = job.Close() }()
+		connect := func() (net.Conn, error) {
+			return ccb.OutboundConnect(t.Context(), "192.0.2.100:9618", "<93.184.216.35:9618>",
+				ccb.OutboundOptions{Security: plaintextSec(), Dial: exit.dialer("198.51.100.1")})
+		}
+		daemon, err := connect()
+		if err != nil {
+			t.Fatalf("a daemon from the same address: %v", err)
+		}
+		_ = daemon.Close()
+		if _, err := connect(); err == nil {
+			t.Error("a second daemon's connection, over the rate")
+		}
+	})
+}
+
+// The exit is done with a peer that asked what it does for jobs once it has
+// said so, though the peer never reads it.
+func TestJobCheckDoesNotLinger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, exit, _ := bubbleJobBrokers(t, Limits{}, Limits{})
+		s := askProxy(t, exit)
+		if err := ccb.WriteControlAd(t.Context(), s, ccb.NewAd(map[string]any{
+			ccb.AttrMyAddress: jobTargetCheck, ccb.AttrClaimID: "x"})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ccb.ReadControlAd(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(jobExitAnswerTimeout)
+		if n := relaysHeld(exit); n != 0 {
+			t.Errorf("%d relays held", n)
+		}
+	})
+}
+
+func TestJobsLimitedByIdentity(t *testing.T) {
+	lm := testLimiter(t, Limits{Total: TotalLimits{
+		JobFlow: Rate{PerSecond: 0.004, Burst: 8}, MaxJobFlows: 8, JobIdentityShare: 25}})
+	a, b := endpoint{noSource: true}.forJobOf("a@pool"), endpoint{noSource: true}.forJobOf("b@pool")
+	for _, ep := range []endpoint{a, b} {
+		for range 2 {
+			if err := lm.take(t.Context(), kindProxyConnect, 0, ep); err != nil {
+				t.Errorf("%s within its share: %v", ep.identity, err)
+			}
+			if _, err := lm.acquire(kindSplices, ep); err != nil {
+				t.Errorf("%s within its share: %v", ep.identity, err)
+			}
+		}
+		for _, err := range []error{lm.take(t.Context(), kindProxyConnect, 0, ep), second(lm.acquire(kindSplices, ep))} {
+			if e := new(LimitError); !errors.As(err, &e) || e.Scope != "per-identity" || e.Source != ep.identity {
+				t.Errorf("%s over its share: %v", ep.identity, err)
+			}
+		}
+	}
+	if len(lm.buckets) != 3 {
+		t.Errorf("%d buckets, want the jobs' and each identity's", len(lm.buckets))
+	}
+	if lm.sweep(time.Now().Add(24 * time.Hour)); len(lm.buckets) != 1 {
+		t.Errorf("%d buckets kept, want the jobs' only", len(lm.buckets))
+	}
+}
+
+// identityShare is a configuration that sets CCB_LIMIT_JOB_IDENTITY_SHARE only.
+func identityShare(v string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		if k != "CCB_LIMIT_JOB_IDENTITY_SHARE" {
+			return "", false
+		}
+		return v, true
+	}
+}
+
+func TestJobIdentityShare(t *testing.T) {
+	for share, want := range map[string]int{"100": DefaultMaxJobFlows, "0": 0, "10": DefaultMaxJobFlows / 10} {
+		l, err := LimitsFromConfig(identityShare(share))
+		if got := identityCap(&l.Total, kindSplices); err != nil || got != want {
+			t.Errorf("CCB_LIMIT_JOB_IDENTITY_SHARE = %s: %d flows, %v; want %d", share, got, err, want)
+		}
+	}
+	if _, err := LimitsFromConfig(identityShare("101")); err == nil {
+		t.Error("a share of 101 per cent is accepted")
+	}
+}
+
+func second[T any](_ T, err error) error { return err }
+
+// The identity a share is kept for is the one that authenticated.
+func TestJobIdentity(t *testing.T) {
+	serverSec, clientSec := tokenSecurity(t)
+	synctest.Test(t, func(t *testing.T) {
+		exit := newBubbleBroker(t, Limits{Total: TotalLimits{MaxJobFlows: 4, JobIdentityShare: 25}}, func(c *Config) {
+			c.OutboundProxy, c.VPNExit, c.Security = true, true, serverSec()
+			c.VPNAuthorizer = func(_, user string) bool { return strings.HasPrefix(user, "h-") }
+		})
+		exit.srv.outbound = &pipeOutbound{srv: exit.srv}
+		var conns []net.Conn
+		defer func() {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}()
+		open := func(user, target string) error {
+			c, err := ccb.OutboundConnect(t.Context(), "192.0.2.100:9618", target,
+				ccb.OutboundOptions{Security: clientSec(user), Dial: exit.dialer("198.51.100.1")})
+			if err == nil {
+				conns = append(conns, c)
+			}
+			return err
+		}
+		const flow = jobTargetTCP + "93.184.216.34:80"
+		for _, user := range []string{"h-1", "h-2"} {
+			if err := open(user, flow); err != nil {
+				t.Errorf("%s: %v", user, err)
+			}
+			if err := open(user, flow); err == nil || !strings.Contains(err.Error(), "from "+user+"@"+tokenTrustDomain) {
+				t.Errorf("%s, a second: %v", user, err)
+			}
+		}
+		for _, target := range []string{flow, jobTargetUDP + "93.184.216.34:53", jobTargetCheck} {
+			if err := open("condor", target); err == nil || !strings.Contains(err.Error(), "CCB_VPN_ALLOW") {
+				t.Errorf("%s from a peer not permitted to: %v", target, err)
+			}
+		}
+		if err := open("condor", "<93.184.216.35:9618>"); err != nil {
+			t.Errorf("that peer's own connection: %v", err)
+		}
+	})
 }

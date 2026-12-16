@@ -264,11 +264,11 @@ func run() error {
 	}
 
 	// Outbound-proxy (exit) mode: enable the CCB_PROXY_CONNECT handler and its
-	// deny-by-default target allow-list from config. The exit dials targets
+	// target allow-list from config. The exit dials targets
 	// directly, so it needs no CCB client credentials.
 	outboundProxy := configBool(d.Config(), "CCB_OUTBOUND_PROXY", false)
 	outboundAllowlist := ccb.SplitBrokerList(configString(d.Config(), "CCB_OUTBOUND_TARGET_ALLOWLIST", ""))
-	jobExit, err := configureVPN(cfg, jobs, outboundProxy, log)
+	jobExit, err := configureVPN(d, jobs, outboundProxy, outboundAllowlist, log)
 	if err != nil {
 		return err
 	}
@@ -324,6 +324,7 @@ func run() error {
 		OutboundProxy:                    outboundProxy,
 		OutboundTargetAllowlist:          outboundAllowlist,
 		VPNExit:                          jobExit.on,
+		VPNAuthorizer:                    jobExit.senders.authorize,
 		VPNTargetAllowlist:               jobExit.allow,
 		VPNTargetDenylist:                jobExit.deny,
 		VPNBlockedPorts:                  jobExit.blocked,

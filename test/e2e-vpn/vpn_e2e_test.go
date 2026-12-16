@@ -160,6 +160,7 @@ CCB_CARRIER_LISTEN = ws://0.0.0.0:8080/ccb/tunnel
 CCB_OUTBOUND_PROXY = true
 CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.1
 CCB_VPN_EXIT = true
+CCB_VPN_ALLOW = ep@` + pool + `
 CCB_VPN_TARGET_DENYLIST = ` + deniedAddr + `, 2001:db8::/32
 `
 

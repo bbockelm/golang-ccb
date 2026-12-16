@@ -35,6 +35,7 @@ import (
 	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/asn"
+	"github.com/bbockelm/golang-ccb/internal/seldom"
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 )
@@ -98,8 +99,8 @@ type Config struct {
 
 	// OutboundTargetAllowlist bounds which targets an outbound proxy may dial
 	// (host, CIDR, or "*"-glob patterns matched against the target host).
-	// Deny-by-default: an empty list permits NO remote targets. Loopback and
-	// link-local targets are always refused regardless of the list. Mirrors
+	// An empty list permits every target but loopback and link-local ones,
+	// which are refused whatever the list says. Mirrors
 	// config CCB_OUTBOUND_TARGET_ALLOWLIST. Enforced by the broker that performs
 	// the actual TCP dial (the exit); a next-hop forwarder defers egress control
 	// to the exit. Only meaningful with OutboundProxy.
@@ -110,6 +111,12 @@ type Config struct {
 	// Those go by VPNTargetAllowlist, not OutboundTargetAllowlist. It needs
 	// OutboundProxy. Mirrors config CCB_VPN_EXIT.
 	VPNExit bool
+
+	// VPNAuthorizer reports whether the peer at peerAddr, authenticated as user,
+	// may send jobs' traffic to this broker, to dial or to forward, on top of
+	// what Authorizer lets it do. Nil lets nobody. Mirrors config CCB_VPN_ALLOW
+	// and CCB_VPN_DENY.
+	VPNAuthorizer func(peerAddr, user string) bool
 
 	// VPNTargetAllowlist is where jobs may connect. Empty is every public
 	// address. An address that is not public needs an entry of its own: see
@@ -494,8 +501,9 @@ type Server struct {
 	srv      *cedarserver.Server
 	outbound outboundTransport // how an outbound proxy reaches a target (direct dial or next-hop CCB)
 
-	jobNet  atomic.Pointer[JobNetwork] // set once this broker serves jobs a network
-	jobExit jobExitPolicy              // where the jobs this broker dials for may connect
+	jobNet      atomic.Pointer[JobNetwork] // set once this broker serves jobs a network
+	jobsRefused seldom.Log                 // requests that mayCarryJobs refused
+	jobExit     jobExitPolicy              // where the jobs this broker dials for may connect
 
 	mu         sync.Mutex
 	nextID     uint64
@@ -1015,6 +1023,11 @@ func (s *Server) authorize(c *cedarserver.Conn, command int) error {
 		}
 	}
 	return fmt.Errorf("authorization denied for command %d from %s (user %q)", command, c.RemoteAddr, user)
+}
+
+// mayCarryJobs reports whether c's peer may send jobs' traffic here.
+func (s *Server) mayCarryJobs(c *cedarserver.Conn) bool {
+	return s.cfg.VPNAuthorizer != nil && s.cfg.VPNAuthorizer(c.RemoteAddr, c.AuthorizationUser())
 }
 
 // notePipeAuthorized records, for a command that arrived over a carrier pipe,

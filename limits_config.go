@@ -153,6 +153,7 @@ const (
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
 	knobUnknownShare      = "CCB_LIMIT_UNKNOWN_SHARE"
+	knobJobIdentityShare  = "CCB_LIMIT_JOB_IDENTITY_SHARE"
 	knobASNShare          = "CCB_LIMIT_ASN_SHARE"
 
 	knobASNDownload            = "CCB_LIMIT_ASN_DOWNLOAD"
@@ -269,7 +270,7 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 	return l, nil
 }
 
-// applyShareKnobs reads the per-cent knobs of the admission priorities.
+// applyShareKnobs reads the per-cent knobs.
 func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
 	for _, k := range []struct {
 		name string
@@ -277,6 +278,7 @@ func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
 	}{
 		{knobUnknownShare, &l.UnknownShare},
 		{knobASNShare, &l.ASNShare},
+		{knobJobIdentityShare, &l.Total.JobIdentityShare},
 	} {
 		if v, ok := lookup(k.name); ok {
 			n, err := parseCount(v, 0, 100)
@@ -560,7 +562,7 @@ func checkClassNames(names []string) error {
 		knobJobFlow, knobJobFlowB, knobJobBandwidth, knobJobBandwidthB, knobMaxJobFlows, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
 		knobASNDownload, knobASNDownloadDir, knobASNDownloadURLV4, knobASNDownloadURLV6, knobASNDownloadInterval,
 		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval,
-		knobUnknownShare, knobASNShare}
+		knobUnknownShare, knobASNShare, knobJobIdentityShare}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")

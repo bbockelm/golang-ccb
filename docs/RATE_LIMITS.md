@@ -114,12 +114,17 @@ connection, apart from those of daemons:
 - Of the broker-wide limits on proxy requests and relays, jobs get what
   `CCB_LIMIT_JOB_FLOW_TOTAL_RATE` and `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` say and
   never more than half, even with those set to 0.
+- Of what jobs get, the flows sent by one authenticated identity get at most
+  `CCB_LIMIT_JOB_IDENTITY_SHARE` per cent (25): by default 125 a second and 1024
+  at once. The lookups of jobs' names count with them, and so does asking the
+  exit what it does. Set it to 100 where all the execution points authenticate as
+  one identity.
 - Jobs' bytes count against `CCB_LIMIT_BANDWIDTH_TOTAL_RATE` like any others,
   and against `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE` exactly as it is set. With a
   broker-wide limit and none for jobs, jobs can use all of it.
 
-A refusal by these is reported as the `jobs'` limit. In the job the connection
-is refused.
+A refusal by these is reported as the `jobs'` limit, or the `per-identity` one.
+In the job the connection is refused.
 
 ## Carrier pipes
 
@@ -1219,6 +1224,7 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | | Flows opened for jobs. Default 500, burst 2000. |
 | `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | | Jobs' flows at once. Default 4096. |
 | `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | | Bytes/s relayed for jobs. Default: no limit but the broker-wide one. |
+| `CCB_LIMIT_JOB_IDENTITY_SHARE` | | Per cent of jobs' flows, opened and at once, for those one authenticated identity sends. Default 25. 0 is no such limit. |
 | `CCB_LIMIT_TARGET_REQUEST_RATE`, `_BURST` | class | Requests forwarded to one registered daemon, by the daemon's class. |
 | `CCB_LIMIT_TARGET_MAX_PENDING_REQUESTS` | class | Requests one daemon may leave unanswered. |
 | `CCB_LIMIT_TARGET_MESSAGE_RATE`, `_BURST` | class | Control messages read from one daemon. |

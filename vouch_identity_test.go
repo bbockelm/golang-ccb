@@ -147,7 +147,7 @@ const tokenTrustDomain = "vouch.test.example"
 // tokenSecurity returns a server configuration that authenticates IDTOKENS
 // signed with a fresh POOL key, and a client configuration presenting one
 // for condor@tokenTrustDomain: a real identity, as a pool's daemons have.
-func tokenSecurity(t *testing.T) (server func() *security.SecurityConfig, client func() *security.SecurityConfig) {
+func tokenSecurity(t *testing.T) (server func() *security.SecurityConfig, client func(user ...string) *security.SecurityConfig) {
 	t.Helper()
 	dir := t.TempDir()
 	key := []byte("vouch_identity_test_pool_key_32b")
@@ -156,11 +156,6 @@ func tokenSecurity(t *testing.T) (server func() *security.SecurityConfig, client
 		key[i] ^= scramble[i%len(scramble)]
 	}
 	if err := os.WriteFile(filepath.Join(dir, "POOL"), key, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	token, err := security.GenerateJWT(dir, "POOL", "condor@"+tokenTrustDomain, tokenTrustDomain, now, now+3600, nil)
-	if err != nil {
 		t.Fatal(err)
 	}
 	base := func() *security.SecurityConfig {
@@ -181,7 +176,15 @@ func tokenSecurity(t *testing.T) (server func() *security.SecurityConfig, client
 		c.TokenSigningKeyDir = dir
 		return c
 	}
-	client = func() *security.SecurityConfig {
+	// The client is user, or condor.
+	client = func(user ...string) *security.SecurityConfig {
+		t.Helper()
+		user = append(user, "condor")
+		now := time.Now().Unix()
+		token, err := security.GenerateJWT(dir, "POOL", user[0]+"@"+tokenTrustDomain, tokenTrustDomain, now, now+3600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		c := base()
 		c.Token = token
 		c.IssuerKeys = []string{"POOL"}

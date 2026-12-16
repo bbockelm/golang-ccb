@@ -319,6 +319,10 @@ func (t *multiHopTransport) connect(ctx context.Context, target string, ttl int)
 	}
 }
 
+// proxyAdTimeout is how long a peer that has asked for a connection may take to
+// say where to. A client sends both at once.
+const proxyAdTimeout = 10 * time.Second
+
 // handleProxyConnect services CCB_PROXY_CONNECT -- CCB tunneling's outbound mode.
 // An authenticated requester, authorized at DAEMON or an ADVERTISE_* level, asks the broker to dial a target
 // (addressed by Sinful, not a registered CCBID) and splice. The broker validates
@@ -337,19 +341,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, "authorization denied")
 	}
 	s.notePipeAuthorized(c)
-	// The limits come after the ad: whose they are depends on the target.
-	ad, err := ccb.ReadControlAd(ctx, c.Stream)
-	if err != nil {
-		rt.malformed(auditUnreadable)
-		return fmt.Errorf("proxy-connect: reading ad: %w", err)
-	}
-	target := ccb.AdString(ad, ccb.AttrMyAddress) // "address to dial" (§4.1)
-	jobFlow := isJobTarget(target) && target != jobTargetCheck
-	rt.result().jobFlow = jobFlow
 	reqEp := s.limits.endpointOf(c.Stream.GetConnection())
-	if jobFlow {
-		reqEp = reqEp.forJob()
-	}
 	if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
 		rt.limited(err)
 		return s.replyFailure(ctx, c, err.Error())
@@ -363,7 +355,16 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer func() { releaseSplice() }()
+	// Cedar closes the connection of a peer that has not sent its ad by then.
+	actx, cancel := context.WithTimeout(ctx, proxyAdTimeout)
+	ad, err := ccb.ReadControlAd(actx, c.Stream)
+	cancel()
+	if err != nil {
+		rt.malformed(auditUnreadable)
+		return fmt.Errorf("proxy-connect: reading ad: %w", err)
+	}
 
+	target := ccb.AdString(ad, ccb.AttrMyAddress) // "address to dial" (§4.1)
 	connectID := ccb.AdString(ad, ccb.AttrClaimID)
 	name := ccb.AdString(ad, ccb.AttrName)
 	rt.asked(target, name, "", "", false)
@@ -374,6 +375,30 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	if connectID == "" {
 		rt.malformed(auditMissingClaimID)
 		return s.replyFailure(ctx, c, "proxy-connect missing MyAddress or ClaimId")
+	}
+
+	job := isJobTarget(target)
+	if job {
+		rt.result().jobFlow = target != jobTargetCheck
+		if !s.mayCarryJobs(c) {
+			rt.end(TraceDenied)
+			s.jobsRefused.Warn(s.log, "jobs' traffic refused: CCB_VPN_ALLOW does not name its sender",
+				"remote", c.RemoteAddr, "user", c.AuthorizationUser())
+			return s.replyFailure(ctx, c, "not permitted to send jobs' traffic through this broker (CCB_VPN_ALLOW)")
+		}
+		// It is the jobs' limits this request counts against, not those it was
+		// let in under.
+		releaseSplice()
+		s.limits.putBack(kindProxyConnect, reqEp)
+		reqEp = reqEp.forJobOf(c.AuthorizationUser())
+		if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
+			rt.limited(err)
+			return s.replyFailure(ctx, c, err.Error())
+		}
+		if releaseSplice, err = s.limits.acquire(kindSplices, reqEp); err != nil {
+			rt.limited(err)
+			return s.replyFailure(ctx, c, err.Error())
+		}
 	}
 
 	// Decrementing TTL (like TCP): the originator set it; intermediate brokers only
@@ -401,7 +426,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// Jobs choose where their flows go and how many there are, so each one
 	// is not worth a line in an ordinary log.
 	info, warn := slog.LevelInfo, slog.LevelWarn
-	if isJobTarget(target) {
+	if job {
 		info, warn = slog.LevelDebug, slog.LevelDebug
 	}
 	if err != nil {
@@ -412,6 +437,10 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, err.Error())
 	}
 
+	if target == jobTargetCheck {
+		return s.passJobExitAnswer(ctx, c, targetConn, rt)
+	}
+
 	// An exit CCB knows where it actually connected, so the target's network
 	// is charged too: its caps and bandwidth limits protect that network from
 	// the relay. A forwarding broker's connection goes to its next hop, not
@@ -419,7 +448,7 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	eps := []endpoint{reqEp}
 	if direct {
 		targetEp := s.limits.endpointFor(targetConn.RemoteAddr())
-		if jobFlow {
+		if job {
 			targetEp = targetEp.forJob()
 		}
 		eps = append(eps, targetEp)

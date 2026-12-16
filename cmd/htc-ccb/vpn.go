@@ -11,9 +11,13 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync/atomic"
 
 	"github.com/htcondor/cedar/ccb"
+	"github.com/htcondor/golang-htcondor/authz"
 	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
 
 	ccbserver "github.com/bbockelm/golang-ccb"
@@ -186,6 +190,7 @@ func parseVPNUsers(v string) (func(uint32) bool, error) {
 // vpnExit is how a broker dials for jobs: ccbserver.Config's VPN fields.
 type vpnExit struct {
 	on      bool
+	senders *vpnSenders
 	allow   []netip.Prefix
 	deny    []netip.Prefix
 	blocked []uint16
@@ -193,11 +198,89 @@ type vpnExit struct {
 
 // configureVPN reads the knobs of both ends of jobs' networks: the one that
 // serves jobs on v, and the one that dials for them.
-func configureVPN(cfg *config.Config, v *vpnSocket, outboundProxy bool, log *logging.Logger) (vpnExit, error) {
+func configureVPN(d *daemon.Daemon, v *vpnSocket, outboundProxy bool, daemonTargets []string, log *logging.Logger) (vpnExit, error) {
+	cfg := d.Config()
 	if err := v.configure(cfg, log); err != nil {
 		return vpnExit{}, err
 	}
-	return configureVPNExit(cfg, outboundProxy, log)
+	senders := &vpnSenders{}
+	if err := senders.load(cfg); err != nil {
+		return vpnExit{}, err
+	}
+	x, err := configureVPNExit(cfg, outboundProxy, log)
+	x.senders = senders
+	d.OnReconfig(senders.reconfig(log))
+	if x.on && senders.policy.Load() == nil {
+		log.Warn(logging.DestinationGeneral, "CCB_VPN_EXIT is on and CCB_VPN_ALLOW is not set: no broker may send jobs' traffic here")
+	}
+	if x.on && len(daemonTargets) == 0 {
+		log.Warn(logging.DestinationGeneral, "CCB_VPN_EXIT is on and CCB_OUTBOUND_TARGET_ALLOWLIST is not set: "+
+			"the hosts that send jobs' traffic may have daemons' connections made to any address but loopback and link-local ones, "+
+			"whatever the CCB_VPN_ lists say")
+	}
+	return x, err
+}
+
+// vpnSenders is who may send jobs' traffic to this broker: CCB_VPN_ALLOW and
+// CCB_VPN_DENY, which are written and matched as ALLOW_DAEMON and DENY_DAEMON
+// are.
+type vpnSenders struct {
+	policy atomic.Pointer[authz.Policy] // nil lets nobody
+}
+
+// senderLists shows an authz.Policy the two lists as those of one level, and
+// nothing of the others.
+type senderLists struct {
+	cfg         authz.ConfigGetter
+	allow, deny string
+}
+
+func (l senderLists) Get(key string) (string, bool) {
+	switch key {
+	case "ALLOW_" + string(authz.PermAdministrator):
+		return l.allow, true
+	case "DENY_" + string(authz.PermAdministrator):
+		return l.deny, l.deny != ""
+	case "USE_POOL_USERNAME_EQUIVALENT":
+		return l.cfg.Get(key)
+	}
+	return "", false
+}
+
+func (s *vpnSenders) load(cfg authz.ConfigGetter) error {
+	l := senderLists{cfg: cfg}
+	if v, ok := cfg.Get("CCB_VPN_ALLOW"); ok {
+		l.allow = strings.Join(ccb.SplitBrokerList(v), ", ")
+	}
+	if v, ok := cfg.Get("CCB_VPN_DENY"); ok {
+		if l.deny = strings.Join(ccb.SplitBrokerList(v), ", "); l.deny == "" {
+			return errors.New("CCB_VPN_DENY names nobody")
+		}
+	}
+	if l.allow == "" {
+		s.policy.Store(nil)
+		return nil
+	}
+	p, err := authz.NewPolicy(l, "")
+	if err != nil {
+		return err
+	}
+	s.policy.Store(p)
+	return nil
+}
+
+func (s *vpnSenders) authorize(peerAddr, user string) bool {
+	p := s.policy.Load()
+	return p != nil && p.Authorize(string(authz.PermAdministrator), peerAddr, user)
+}
+
+// reconfig follows the lists, keeping the last ones that could be read.
+func (s *vpnSenders) reconfig(log *logging.Logger) func(*config.Config) {
+	return func(cfg *config.Config) {
+		if err := s.load(cfg); err != nil {
+			log.Error(logging.DestinationSecurity, "keeping the previous CCB_VPN_ALLOW and CCB_VPN_DENY", "error", err)
+		}
+	}
 }
 
 // configureVPNExit reads the knobs of a broker that dials for jobs.

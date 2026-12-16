@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/addresses"
+	cedarserver "github.com/htcondor/cedar/server"
 
 	"github.com/bbockelm/golang-ccb/vpn/vpnwire"
 )
@@ -94,11 +96,37 @@ func jobExitAnswer(x JobExit) (net.Conn, error) {
 	near, far := net.Pipe()
 	go func() {
 		defer func() { _ = far.Close() }()
-		_ = far.SetDeadline(time.Now().Add(10 * time.Second))
+		_ = far.SetDeadline(time.Now().Add(jobExitAnswerTimeout))
 		_, _ = far.Write(msg)
 	}()
 	return near, nil
 }
+
+// passJobExitAnswer gives the peer what the exit, whose answer conn is, says it
+// does for jobs. The broker is done with the peer then, read or not.
+func (s *Server) passJobExitAnswer(ctx context.Context, c *cedarserver.Conn, conn net.Conn, rt *requestTrace) error {
+	_ = conn.SetReadDeadline(time.Now().Add(jobExitAnswerTimeout))
+	msg, err := io.ReadAll(io.LimitReader(conn, maxJobExitAnswer))
+	_ = conn.Close()
+	if err != nil {
+		rt.end(TraceUnreachable)
+		return s.replyFailure(ctx, c, "reading the exit's answer: "+err.Error())
+	}
+	if err := s.replySuccess(ctx, c, false); err != nil {
+		return err
+	}
+	rt.end(TraceOK)
+	peer := c.Stream.GetConnection()
+	_ = peer.SetWriteDeadline(time.Now().Add(jobExitAnswerTimeout))
+	_, err = peer.Write(msg)
+	return err
+}
+
+// The longest JobExit a broker reads, and how long it and its peer have for it.
+const (
+	maxJobExitAnswer     = 4 << 10
+	jobExitAnswerTimeout = 5 * time.Second
+)
 
 // DefaultVPNBlockedPorts are the ports jobs may not connect to by default:
 // mail servers take mail from strangers on 25, and judge whoever sends it by

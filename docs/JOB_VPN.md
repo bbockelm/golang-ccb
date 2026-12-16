@@ -23,16 +23,30 @@ own connections ([ADMIN_TUNNELING.md §4.1](ADMIN_TUNNELING.md#41-the-outside-br
 Add to its configuration, which has `CCB_OUTBOUND_PROXY = true` already:
 
 ```
-CCB_VPN_EXIT = true
+CCB_VPN_EXIT  = true
+CCB_VPN_ALLOW = h-*@pool.example.org
 ```
 
+`CCB_VPN_ALLOW` is the identities the brokers on the jobs' hosts authenticate as.
+
 Jobs then reach every public address but the broker's own.
-`CCB_OUTBOUND_TARGET_ALLOWLIST` does not apply to them, and is still all that
-daemons may reach. These knobs are read when the broker starts:
+
+`CCB_OUTBOUND_TARGET_ALLOWLIST` is what daemons may reach and does not apply to
+jobs; `CCB_VPN_TARGET_DENYLIST` and `CCB_VPN_BLOCKED_PORTS` do not apply to
+daemons. A host that may send jobs' traffic may also ask for a daemon's
+connection, so set `CCB_OUTBOUND_TARGET_ALLOWLIST` to the pool's own addresses.
+Left unset, it lets these hosts reach every address the broker can but loopback
+and link-local ones, private ones included, and the broker warns of it when it
+starts.
+
+These knobs are read when the broker starts, the two of who
+may send also on a reconfig:
 
 | Knob | Meaning |
 |---|---|
 | `CCB_VPN_EXIT` | carry jobs' traffic (`false`) |
+| `CCB_VPN_ALLOW` | who may send it, written like `ALLOW_DAEMON`. Unset, the default, is nobody |
+| `CCB_VPN_DENY` | who may not, whatever `CCB_VPN_ALLOW` says |
 | `CCB_VPN_TARGET_ALLOWLIST` | where jobs may connect, as IPv4 and IPv6 addresses and CIDR blocks. Unset, the default, is every public address |
 | `CCB_VPN_TARGET_DENYLIST` | where jobs may not connect, in the same form, whatever the allow-list says. Unset, the default, denies nothing more |
 | `CCB_VPN_BLOCKED_PORTS` | ports jobs may not connect to, over TCP or UDP, at any address, those on the allow-list included (`25`). `none` blocks no port |
@@ -63,8 +77,10 @@ What an allow-list does not name is refused once there is one, and besides that:
 A list that is empty, or has an entry that does not parse, stops the broker from
 starting. A name cannot be an entry: the exit sees addresses only.
 
-Any peer authorized to use the broker as an outbound proxy (`ALLOW_DAEMON`) can
-send it jobs' traffic. An outside broker without `CCB_VPN_EXIT`, or too old to
+A peer that sends jobs' traffic must also be authorized to use the broker as an
+outbound proxy, at `DAEMON`, `ADVERTISE_STARTD`, `ADVERTISE_SCHEDD` or
+`ADVERTISE_MASTER`. A broker between the jobs' host and the exit needs
+`CCB_VPN_ALLOW` too, and the exit sees that broker's identity. An outside broker without `CCB_VPN_EXIT`, or too old to
 have it, refuses that traffic, and jobs are told so when they start.
 
 A tunnel whose broker is not authorized is limited to
@@ -80,6 +96,7 @@ any broker-wide limit on relays or proxy requests. Within that:
 |---|---|
 | `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | connections jobs open per second, all jobs together (500, burst 2000) |
 | `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | connections jobs have open at once (4096, or half of `CCB_LIMIT_MAX_SPLICES_TOTAL` if that is less) |
+| `CCB_LIMIT_JOB_IDENTITY_SHARE` | per cent of the two above for the jobs of one `CCB_VPN_ALLOW` identity (25) |
 | `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | bytes per second, both directions together (no limit) |
 
 Jobs' bytes also count against `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`. With that set

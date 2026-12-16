@@ -1183,8 +1183,8 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_LISTEN` | `wss://0.0.0.0:443/ccb/tunnel` — where tunnels arrive, over a WebSocket or HTTPS requests (§4.7). `https://` is accepted as the same thing |
 | `CCB_CARRIER_TLS_CERT` / `CCB_CARRIER_TLS_KEY` | the certificate for that endpoint |
 | `CCB_OUTBOUND_PROXY` | enable relaying tunneled nodes' outbound connections |
-| `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach — deny by default |
-| `CCB_VPN_EXIT` / `CCB_VPN_TARGET_ALLOWLIST` / `CCB_VPN_TARGET_DENYLIST` / `CCB_VPN_BLOCKED_PORTS` | carry the traffic of jobs on tunneled hosts (off), and where it may go; see [JOB_VPN.md](JOB_VPN.md), which also has the limits on it |
+| `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach. Unset permits every address but loopback and link-local ones |
+| `CCB_VPN_EXIT` / `CCB_VPN_ALLOW` / `CCB_VPN_DENY` / `CCB_VPN_TARGET_ALLOWLIST` / `CCB_VPN_TARGET_DENYLIST` / `CCB_VPN_BLOCKED_PORTS` | carry the traffic of jobs on tunneled hosts (off), from whom, and where it may go; see [JOB_VPN.md](JOB_VPN.md), which also has the limits on it |
 | `CCB_SESSION_CACHE_FILE` | keeps registrations across a restart, so an inside broker gets its id back and the contacts it handed out keep working (§4.2) |
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (32768) |
