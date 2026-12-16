@@ -1140,7 +1140,10 @@ With `CCB_AUDIT_LOG` set, `CCB_AUDIT_REGISTRATIONS = true` records each
 `CCB_REGISTER`, and `CCB_AUDIT_REQUESTS = true` each `CCB_REQUEST`,
 `CCB_PROXY_CONNECT` and relay hop forwarded down this broker's upstream
 registration: one record when the broker answers or refuses it. Both default
-to `false`. A reconfig applies them from the next registration or request.
+to `false`. `CCB_AUDIT_JOB_FLOWS`, `true` by default, records jobs' flows
+alone: at an exit each `CCB_PROXY_CONNECT` that opens one, and on the jobs'
+host each flow its VPN carries. A reconfig applies them from the next
+registration or request.
 
 A command refused in the security handshake, by the `ALLOW_`/`DENY_` policy,
 is never dispatched and has no record here; cedar's `authz.denied` record

@@ -246,5 +246,11 @@ job, as that network is not there.
 ## 6. Watching it
 
 Each session is logged by the broker when it starts and ends, with the user and
-label. `CCBVPNSessions`, `CCBVPNFlows` and the rest are in the broker's ad
+label. Sessions refused are logged at most once a minute.
+
+With `CCB_AUDIT_LOG` set, each connection of a job is an `app.ccb.request`
+record in the audit journal of both brokers: on the jobs' host with the uid and
+label of its session, at the exit with the identity of the broker that sent it,
+and at both with its destination. `CCB_AUDIT_JOB_FLOWS = false` leaves them
+out ([RATE_LIMITS.md](RATE_LIMITS.md#registrations-and-requests-in-the-audit-journal)). `CCBVPNSessions`, `CCBVPNFlows` and the rest are in the broker's ad
 ([MONITORING.md](MONITORING.md#htc-ccbs-own)).

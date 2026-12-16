@@ -373,3 +373,14 @@ func TestAuditRequestsKnob(t *testing.T) {
 		t.Errorf("app.ccb.request records by actor = %q, want only bob's: the knob was off for alice's", requests)
 	}
 }
+
+// Jobs' flows are recorded unless the configuration says not to; other
+// requests only if it says to.
+func TestAuditEventsDefaults(t *testing.T) {
+	if ev := auditEvents(mapGetter{}); ev.Registrations || ev.Requests || !ev.JobFlows {
+		t.Errorf("by default: %+v", ev)
+	}
+	if ev := auditEvents(mapGetter{"CCB_AUDIT_JOB_FLOWS": "false"}); ev.JobFlows {
+		t.Errorf("CCB_AUDIT_JOB_FLOWS = false: %+v", ev)
+	}
+}

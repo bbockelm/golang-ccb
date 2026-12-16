@@ -554,3 +554,67 @@ func TestJobExitPolicyNamedAddress(t *testing.T) {
 		time.Sleep(10 * time.Second) // for the lookup that check started
 	})
 }
+
+// With jobs' flows alone in the audit journal, each broker records a job's
+// flow, and neither the question whether the exit carries jobs' traffic nor a
+// daemon's connection.
+func TestAuditJobFlowsAlone(t *testing.T) {
+	host := nonLoopbackIPv4(t)
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(c, c); _ = c.Close() }()
+		}
+	}()
+	allow, err := ParseJobNetworks(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitAddr, _, exitAudit := startAuditServer(t, AuditEvents{JobFlows: true}, func(c *Config) {
+		c.OutboundProxy, c.VPNExit, c.VPNAuthorizer, c.VPNTargetAllowlist = true, true, anySender, allow
+	})
+	_, local, localAudit := startAuditServer(t, AuditEvents{JobFlows: true}, func(c *Config) {
+		c.OutboundNextHop, c.OutboundNextHopSecurity = "<"+exitAddr+">", plaintextSec()
+	})
+	jn := local.JobNetwork()
+	if _, err := jn.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	daemon, err := local.outbound.connect(t.Context(), "<"+ln.Addr().String()+">", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = daemon.Close()
+	near, far := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- jn.Relay(t.Context(), JobFlow{Network: "tcp", Dst: netip.MustParseAddrPort(ln.Addr().String()), UID: 1234, Label: "job"},
+			func() (net.Conn, error) { return far, nil })
+	}()
+	if _, err := near.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(near, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	_ = near.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the exit's record", func() bool { return len(exitAudit.of(recordRequest)) >= 1 })
+	waitFor(t, "the local record", func() bool { return len(localAudit.of(recordRequest)) >= 1 })
+	for who, j := range map[string]*fakeJournal{"exit": exitAudit, "local": localAudit} {
+		recs := j.of(recordRequest)
+		if len(recs) != 1 || !strings.HasPrefix(recs[0].Subject, jobTargetTCP) {
+			t.Errorf("the %s broker recorded %d requests: %+v", who, len(recs), recs)
+		}
+	}
+}

@@ -356,8 +356,10 @@ func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Con
 			ctx = nctx
 		}
 	}
-	if j := s.cfg.AuditJournal; j != nil && s.auditRequests.Load() {
-		rt.audit = &requestAudit{j: j, op: op}
+	// Whether a proxy request is a job's flow shows once its ad is read.
+	all, jobs := s.auditRequests.Load(), s.auditJobFlows.Load() && (op == OpJobFlow || op == OpProxyConnect)
+	if j := s.cfg.AuditJournal; j != nil && (all || jobs) {
+		rt.audit = &requestAudit{j: j, op: op, jobsOnly: !all}
 		if c != nil {
 			rt.audit.auditPeer = peerOf(c)
 		}
@@ -376,7 +378,7 @@ func (rt *requestTrace) end(o TraceOutcome) {
 	if rt.finish != nil {
 		rt.finish(rt.res)
 	}
-	if rt.audit != nil {
+	if rt.audit != nil && (!rt.audit.jobsOnly || rt.res.jobFlow) {
 		rt.audit.record(rt.res)
 	}
 	rt.stats.requestEnded(rt.op, &rt.res)

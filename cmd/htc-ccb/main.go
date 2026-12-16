@@ -524,12 +524,14 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 }
 
 // auditEvents reads which registrations and requests go in the audit
-// journal. Both are off by default: a busy broker answers far more of them
-// than anything else it records.
+// journal. Registrations and requests are off by default: a busy broker
+// answers far more of them than anything else it records. Jobs' flows are on:
+// they are what says which job a connection from the exit's address was.
 func auditEvents(cfg interface{ Get(string) (string, bool) }) ccbserver.AuditEvents {
 	return ccbserver.AuditEvents{
 		Registrations: configBool(cfg, "CCB_AUDIT_REGISTRATIONS", false),
 		Requests:      configBool(cfg, "CCB_AUDIT_REQUESTS", false),
+		JobFlows:      configBool(cfg, "CCB_AUDIT_JOB_FLOWS", true),
 	}
 }
 

@@ -539,6 +539,7 @@ type Server struct {
 	// What Config.AuditJournal records (see audit_events.go).
 	auditRegistrations atomic.Bool
 	auditRequests      atomic.Bool
+	auditJobFlows      atomic.Bool
 
 	// setLimits serializes SetLimits, so the policy and the per-target
 	// limits derived from it always come from the same reconfig.
