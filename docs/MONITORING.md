@@ -72,6 +72,7 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBOutboundSessions` | counter | Relays of `CCB_PROXY_CONNECT`s. Also counted in `CCBStreamingSessions`. |
 | `CCBOutboundActive` | gauge | Relays of `CCB_PROXY_CONNECT`s running now. |
 | `CCBCarriersConnected` | gauge | Inside brokers attached over a carrier (`CCB_CARRIER_LISTEN`). |
+| `CCBWebTransportSessions` | gauge | Of those, the ones over WebTransport. Published while `CCB_CARRIER_WEBTRANSPORT` is served. |
 | `CCBVPNSessions` | counter | Jobs given a network ([JOB_VPN.md](JOB_VPN.md)). Like the other `CCBVPN` attributes, published only by a broker with `CCB_VPN_SOCKET` or `CCB_VPN_EXIT`. |
 | `CCBVPNSessionsRefused` | counter | Jobs refused one: not a permitted user, over a cap, or no exit that carries job traffic. |
 | `CCBVPNSessionsActive` | gauge | Jobs with a network now. |
@@ -162,6 +163,7 @@ cleanly as its scheme alone.
 | `CCBUpstreamsConnected` | Those it is registered with now. |
 | `CCBUpstreamReconnects` | Registrations made after one was lost, all upstreams together (a counter). |
 | `CCBUpstreams` | A list with an ad per upstream: `Address`; `State`, one of `Connecting` (never registered), `Connected` or `Disconnected`; `ConnectedSince`, the Unix time of the current registration; `Contact`, this broker's contact through it; and `Reconnects`. `ConnectedSince` and `Contact` are present only while connected. |
+| `CCBWebTransportCarriers` | A list with an ad per `wts://` next hop: `Address`; `Transport`, what new connections use now, one of `webtransport`, `websocket` or `https`; `TransportSince`, when that began; `FallbackReason`, why it is not WebTransport, absent while it is; and `Fallbacks`, how often it fell back. |
 
 The registration state is read once a second. A registration lost and made
 again between two reads is a reconnect if it has a new contact, and is not

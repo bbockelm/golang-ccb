@@ -803,6 +803,117 @@ minutes; `CCB_CARRIER_POLL_HOLD` sets the hold outright. A load balancer in fron
 request for a tunnel to the same broker: route on the path, which ends in the
 tunnel's session ID.
 
+### 4.8 WebTransport: the tunnel over UDP
+
+Over a WebSocket, every connection in the tunnel shares one TCP connection: a
+lost packet holds all of them up until it is sent again, and a bulk transfer
+delays small messages. The WebTransport carrier (HTTP/3, over QUIC and UDP)
+gives each connection a stream of its own. It needs UDP from the node to the
+broker, and no HTTP proxy between them.
+
+On the outside broker, beside the `CCB_CARRIER_LISTEN` of §4.1:
+
+```condor
+CCB_CARRIER_WEBTRANSPORT = TRUE
+```
+
+It listens on the UDP port with the number of the TCP one, with the same
+certificate and path, and the WebSocket and HTTPS carriers stay as they are. On
+the inside broker, change the scheme:
+
+```condor
+CCB_OUTBOUND_NEXT_HOP = wts://ccb.example.org/ccb/tunnel
+```
+
+The token, the CA file and the keepalive apply unchanged.
+
+**When UDP does not get through** the broker uses the WebSocket at the same
+address:
+
+- An attempt over UDP that nothing answers takes 4 seconds, then the WebSocket
+  is dialed.
+- A path that stops carrying UDP under an open tunnel, or starts to drop
+  packets of 1280 bytes, is noticed within half a minute. The connections in the tunnel are lost, as
+  when a WebSocket is cut, and the broker registers again over the WebSocket.
+- While on the WebSocket, the broker tries a QUIC handshake after 5 minutes,
+  and then at twice the interval each time, up to an hour. Once one succeeds,
+  new connections use WebTransport. Those open on the WebSocket stay there, and
+  so does the registration, which keeps its contact; the WebSocket closes when
+  the last of them ends.
+- When the broker itself refuses (a rejected token, a limit, a lockout), there
+  is no fallback.
+- With a proxy configured for the address, the broker goes to the WebSocket at
+  once.
+
+`CCB_CARRIER_FALLBACK` chooses what a `wts://` next hop falls back to:
+
+| Value | Falls back to |
+|---|---|
+| unset, or `wss` | the WebSocket |
+| `https` | the WebSocket, and from it to HTTPS requests (§4.7) |
+| `none` | nothing |
+
+`CcbLog` has the switch and its reason, and the collector ad has
+`CCBWebTransportCarriers` ([MONITORING.md](MONITORING.md#inside-broker)).
+
+**Firewalls.** The node needs UDP out to the broker's port, and the answers
+back; the broker needs UDP in. Opening TCP 443 does not open UDP 443. Ask
+whether a node gets through:
+
+```sh
+htc-ccb -listen 127.0.0.1:0 -carrier-check-webtransport
+```
+
+It also takes a `wss://` next hop, whose address it tries over UDP:
+
+```
+carrier wts://ccb.example.org/ccb/tunnel (direct, over UDP)
+  ok   udp-quic           HTTP/3 with 192.0.2.10:443 over UDP, round trip 21.3ms, key exchange X25519MLKEM768 (45ms)
+  ok   webtransport       session accepted and authenticated (22ms)
+  ok   udp-full-size      a datagram filling a packet was answered with one of 1242 bytes (21ms)
+```
+
+| Stage | A failure means |
+|---|---|
+| `udp-quic` | nothing answered (a firewall, or a broker without `CCB_CARRIER_WEBTRANSPORT`), or the certificate does not verify |
+| `webtransport` | the broker refused the token or is at a limit, or a web server answered that does not pass WebTransport |
+| `udp-full-size` | small packets pass and those of 1280 bytes do not |
+
+**Load balancers and Kubernetes.** The load balancer must pass UDP through to
+the broker, and send each client address and port to the same broker; one that
+ends HTTP/3 itself does not pass WebTransport. Give it a UDP idle timeout of at
+least three times `CCB_CARRIER_KEEPALIVE`, which over WebTransport is 15
+seconds unless set. A Kubernetes Service needs a second port:
+
+```yaml
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local   # the broker's limits go by client address
+  ports:
+    - {name: carrier,     port: 443, targetPort: 443, protocol: TCP}
+    - {name: carrier-udp, port: 443, targetPort: 443, protocol: UDP}
+```
+
+Some clouds' load balancers do not take both protocols on one Service; use two
+Services with the same address there. An Ingress carries no UDP.
+
+**UDP buffers.** The broker asks the kernel for 7 MiB in each direction. Below
+that, a fast transfer loses packets in the receiving host; the kernel's default
+limit is 208 KiB. On both hosts:
+
+```
+# /etc/sysctl.d/90-htc-ccb.conf
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
+```
+
+**Limits.** A tunnel counts against the same limits as one over a WebSocket
+([RATE_LIMITS.md](RATE_LIMITS.md#carrier-pipes)), and one that moves to another
+address is still counted at the first. A tunnel holds at most
+`CCB_CARRIER_WEBTRANSPORT_MAX_STREAMS` connections (512); more wait for one to
+end. A higher number also reserves more memory for each tunnel whose broker is
+not yet authorized.
+
 ---
 
 ## 5. A proxy that requires authentication
@@ -1182,6 +1293,8 @@ Set it to your pool and nothing more.
 |---|---|
 | `CCB_CARRIER_LISTEN` | `wss://0.0.0.0:443/ccb/tunnel` — where tunnels arrive, over a WebSocket or HTTPS requests (§4.7). `https://` is accepted as the same thing |
 | `CCB_CARRIER_TLS_CERT` / `CCB_CARRIER_TLS_KEY` | the certificate for that endpoint |
+| `CCB_CARRIER_WEBTRANSPORT` | also accept tunnels over WebTransport, on the UDP port of a `wss://` `CCB_CARRIER_LISTEN` (`FALSE`; §4.8) |
+| `CCB_CARRIER_WEBTRANSPORT_MAX_STREAMS` | connections a WebTransport tunnel may hold at once (512) |
 | `CCB_OUTBOUND_PROXY` | enable relaying tunneled nodes' outbound connections |
 | `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach. Unset permits every address but loopback and link-local ones |
 | `CCB_VPN_EXIT` / `CCB_VPN_ALLOW` / `CCB_VPN_DENY` / `CCB_VPN_TARGET_ALLOWLIST` / `CCB_VPN_TARGET_DENYLIST` / `CCB_VPN_BLOCKED_PORTS` | carry the traffic of jobs on tunneled hosts (off), from whom, and where it may go; see [JOB_VPN.md](JOB_VPN.md), which also has the limits on it |
@@ -1217,8 +1330,8 @@ Set it to your pool and nothing more.
 
 | Knob | Meaning |
 |---|---|
-| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. `https://…` carries the tunnel in HTTPS requests instead (§4.7). Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one. A list keeps a tunnel to each (§4.2) |
-| `CCB_CARRIER_FALLBACK` | `https` to fall back from a `wss://` next hop to the HTTPS carrier when the upgrade fails in the path; `none` (default) not to (§4.7) |
+| `CCB_OUTBOUND_NEXT_HOP` | `wss://…` — the outside broker's carrier endpoint. `https://…` carries the tunnel in HTTPS requests instead (§4.7), and `wts://…` over WebTransport (§4.8). Also `cmd:<command>` to carry the tunnel over `ssh` (§4.5), `tcp://…` for a raw pipe, or `stdio:` for a broker started by one. A list keeps a tunnel to each (§4.2) |
+| `CCB_CARRIER_FALLBACK` | `https` to fall back from a `wss://` next hop to the HTTPS carrier when the upgrade fails in the path; `none` (default) not to (§4.7). A `wts://` next hop falls back to the WebSocket by default (§4.8) |
 | `CCB_CARRIER_POLL_HOLD` | seconds the outside broker holds an `https://` carrier's poll with nothing to send (25) |
 | `CCB_CARRIER_COMMAND_ENV` | `NAME=VALUE` entries added to a `cmd:` carrier's environment — in practice `HOME`, so `ssh` finds the broker account's keys and `known_hosts` |
 | `CCB_CARRIER_COMMAND_DIR` | working directory for that command; unset means the broker's own |
@@ -1228,7 +1341,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_CA_FILE` | CA for the broker's certificate |
 | `CCB_CARRIER_TOKEN` | bearer token, if not discovered automatically |
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
-| `CCB_CARRIER_KEEPALIVE` | seconds between keepalives on an idle carrier (20). At most a third of the shortest idle timeout on the path |
+| `CCB_CARRIER_KEEPALIVE` | seconds between keepalives on an idle carrier (20; 15 over WebTransport). At most a third of the shortest idle timeout on the path |
 | `CCB_CARRIER_READY_TIMEOUT` | seconds to wait for the tunnel before reporting ready (120) |
 | `CCB_TUNNEL_READY_FILE` | written once registered; a barrier for wrappers outside the master. Holds the tunnel contacts, space-separated, and is rewritten when one changes |
 | `CCB_OUTBOUND_PROXY` | enable relaying the local daemons' outbound connections |

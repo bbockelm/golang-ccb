@@ -278,6 +278,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 | `-public <host:port>` | the address advertised in contacts. Defaults to the listen address, which is wrong whenever that is a wildcard or behind a NAT |
 | `top` (first, in place of the flags) | show what the broker on this host is doing ([docs/MONITORING.md](docs/MONITORING.md#htc-ccb-top)) |
 | `-carrier-check` | run the tunnel diagnostic and exit; starts no daemon ([§7](#7-execution-points-with-no-outbound-network)) |
+| `-carrier-check-webtransport` | the same for the WebTransport carrier: whether UDP gets through to the next hop |
 | `-finish-login <address>` | attach to that broker's operator console and finish a login it is waiting on — a password or a one-time code its `ssh` carrier cannot answer by itself ([docs/ADMIN_TUNNELING.md §4.6](docs/ADMIN_TUNNELING.md)) |
 | `-carrier-stdio` | take this process's stdin and stdout as the carrier and run as the inside broker over it. What `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a tunnel ([docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md)) |
 

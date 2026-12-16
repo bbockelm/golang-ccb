@@ -39,6 +39,7 @@ A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 | `asn/`, `asn/asntest/` | address-to-AS lookups from CAIDA's prefix-to-AS and AS Organizations datasets, and the downloader that keeps them current; standard library only, so other programs use it too. `asntest` serves a fake of CAIDA's directories and makes test data |
 | `transport/carrier/` | yamux multiplexing over one byte pipe — what turns a single tunnel into many connections |
 | `transport/wscarrier/` | the WebSocket carrier, including HTTP `CONNECT` through a site proxy |
+| `transport/wtcarrier/` | the WebTransport carrier: HTTP/3 over QUIC, with a stream for each connection instead of yamux |
 | `transport/fstun/` | the filesystem carrier |
 | `vpn/`, `vpn/vpnwire/` | jobs' networks: a userspace TCP/IP stack (gVisor's) per job behind a unix socket, and the messages on that socket. `jobnet.go` sends jobs' flows to the next hop and `jobexit.go` is the policy at the exit. Only `vpn/` links the stack |
 | `cmd/htc-ccb-vpn/` | makes jobs' interfaces and hands them to the broker: a Docker network driver, and `exec`. Linux only |
@@ -46,6 +47,7 @@ A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 | `test/e2e-squid/` | the container tier: a real squid, a node with no route out |
 | `test/e2e-vpn/` | the container tier for jobs' networks: both brokers, the Docker driver and `exec`, in a Docker of their own |
 | `test/load/` | a load generator: a large pool's registrations and requests, restarts, rate limits and lockouts |
+| `test/carrierbench/` | compares the WebSocket and WebTransport carriers over slow, lossy and bloated networks; `carrierbench.sh` runs it on one Linux machine or two |
 | `packaging/` | nfpm configuration, the RPM build, the no-cgo check |
 
 Dependencies of note: [`cedar`](https://github.com/htcondor/cedar) for the

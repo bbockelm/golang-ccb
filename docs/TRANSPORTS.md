@@ -10,7 +10,8 @@ throttles live socket counts to ~1) can still tunnel:
    outside CCB, token-authenticated, optionally through a site HTTP proxy. (§3.)
    Where something in the path will not pass a WebSocket upgrade, the **HTTPS
    request/response carrier** reaches the same port with ordinary POSTs.
-   (§3.3.)
+   (§3.3.) Where UDP gets through, the **WebTransport carrier** gives each
+   connection its own QUIC stream. (§3.4.)
 2. **Filesystem tunnel** — no sockets at all between the brokers: they rendezvous
    through a shared (NFS-like) directory. (§4. The fun one.)
 3. **Command and stdio** — the pipe is a child process's stdin and stdout, so the
@@ -531,6 +532,40 @@ does not fall back. After the switch, redials use the HTTPS carrier for an
 hour; the first redial after that tries the WebSocket again. A working pipe is
 never torn down to do so. Off by default: the health check, which applies the
 same test, reports when it would help.
+
+### 3.4 The WebTransport carrier (`transport/wtcarrier`)
+
+A WebTransport session (draft-ietf-webtrans-http3) over HTTP/3, at the path of
+the `wss://` listener and on the UDP port of the same number. Its pipe
+implements `carrier.StreamPipe`: `MuxListener` and `MuxDialer` use its streams,
+one bidirectional QUIC stream per connection, opened by either side, and run no
+yamux. Everything above them is the same as for the other carriers.
+
+**Admission.** The session request is checked as a WebSocket upgrade is, by the
+same `wscarrier.Admission`: token, lockouts, rates and limits, with the same
+answers, and the pipe comes out of the same listener. Before that, every client
+proves its address with a QUIC Retry; a locked out address is refused before
+its handshake; connections without a session are bounded in number and time.
+There is no 0-RTT. Before the peer is authorized it may send 1 MiB, its streams
+are charged for in advance, and a change of address closes the pipe.
+
+**Flow control.** A stream starts with a window of 256 KiB, which grows to 8
+MiB as the round trip needs. The streams of one connection do not limit each
+other.
+
+**Congestion control** is QUIC's NewReno, for the connection as a whole.
+Streams with data to send take turns, a packet at a time. The library offers no
+priorities between them.
+
+**Health.** The client sends something every `CCB_CARRIER_KEEPALIVE` (15 s)
+when it is quiet, and asks at that interval with a datagram that fills a packet,
+which the server answers with another. Six questions in a row without an answer,
+two seconds apart, close the pipe as failed by its path. A pipe that has sent
+data and heard nothing for three seconds asks at once.
+
+**Fallback and return** are in `carrier_webtransport.go`. Attempts are made one
+after the other, not side by side: a WebSocket opened and not used counts
+against the client's address at the broker.
 
 ---
 

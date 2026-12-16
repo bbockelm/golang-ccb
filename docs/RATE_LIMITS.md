@@ -129,10 +129,18 @@ In the job the connection is refused.
 ## Carrier pipes
 
 On an outside broker with a `wss://` or `https://` `CCB_CARRIER_LISTEN`, each
-pipe an inside broker opens -- a WebSocket upgrade, or the first request of an
-HTTPS carrier session -- is admitted like a connection, by the address the
+pipe an inside broker opens -- a WebSocket upgrade, a WebTransport session, or
+the first request of an HTTPS carrier session -- is admitted like a connection, by the address the
 HTTP request came from. `X-Forwarded-For` and similar headers are not read.
 Requests within an established HTTPS carrier session are not admitted again.
+
+Over WebTransport, a source that is locked out is refused before the TLS
+handshake. A connection that has no session yet counts against a limit of its
+own, 127 at once and half of that for one address, and is closed after ten
+seconds. Both are refused as QUIC's `CONNECTION_REFUSED`, without a time. A
+pipe whose broker is not yet authorized holds 8 KiB for each stream it may open
+(`CCB_CARRIER_WEBTRANSPORT_MAX_STREAMS`), 4 MiB by default, against the byte
+limits below, and is closed if its address changes.
 
 | Check | Refused how |
 |---|---|
