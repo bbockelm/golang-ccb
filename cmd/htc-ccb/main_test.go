@@ -91,7 +91,7 @@ func startTestBroker(t *testing.T, knobs map[string]string) *testBroker {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		_ = serveBroker(ctx, d, srv, az, ln)
+		_ = serveBroker(ctx, d, srv, az, nil, ln)
 	}()
 	t.Cleanup(func() {
 		cancel()

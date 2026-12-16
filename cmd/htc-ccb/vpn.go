@@ -1,0 +1,182 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/htcondor/cedar/ccb"
+	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/golang-htcondor/logging"
+
+	ccbserver "github.com/bbockelm/golang-ccb"
+	"github.com/bbockelm/golang-ccb/vpn"
+)
+
+// vpnSocket is the socket jobs' networks are opened on, CCB_VPN_SOCKET. The
+// zero value is a broker without one.
+type vpnSocket struct {
+	path string
+	ln   *net.UnixListener
+	err  error // why there is no listener though there is a path
+	cfg  vpn.Config
+}
+
+// bindVPNEarly creates the socket, before privileges are dropped: the usual
+// place for it, /run, belongs to root. Nothing is accepted on it yet. It does
+// nothing for the modes that run beside a live broker.
+func bindVPNEarly(cfg *config.Config, carrierCheck bool, finishLogin string) *vpnSocket {
+	v := &vpnSocket{}
+	if carrierCheck || finishLogin != "" {
+		return v
+	}
+	if v.path = configString(cfg, "CCB_VPN_SOCKET", ""); v.path != "" {
+		v.ln, v.err = listenVPN(v.path)
+	}
+	return v
+}
+
+// listenVPN creates the socket, and the directory it is in if that is missing.
+// Every user may connect to it; who may have a session is decided then, by the
+// user the kernel says is connecting (CCB_VPN_USERS).
+func listenVPN(path string) (*net.UnixListener, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("CCB_VPN_SOCKET must be an absolute path")
+	}
+	dir := filepath.Dir(path)
+	if err := os.Mkdir(dir, 0o755); err == nil {
+		err = os.Chmod(dir, 0o755) // whatever the umask
+		if err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	l, err := listenSocket(path, 0o666)
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (v *vpnSocket) close() {
+	if v.ln != nil {
+		_ = v.ln.Close()
+	}
+}
+
+// configure reads the rest of the CCB_VPN_ knobs. It runs after privileges
+// are dropped, so that the broker's own user is the one it now is.
+func (v *vpnSocket) configure(cfg *config.Config, log *logging.Logger) error {
+	if v.path == "" {
+		return nil
+	}
+	if v.err != nil {
+		log.Error(logging.DestinationGeneral, "jobs will have no network: cannot create CCB_VPN_SOCKET",
+			"path", v.path, "error", v.err)
+		return nil
+	}
+	allow, err := parseVPNUsers(configString(cfg, "CCB_VPN_USERS", ""))
+	if err != nil {
+		return fmt.Errorf("CCB_VPN_USERS: %w", err)
+	}
+	v.cfg = vpn.Config{
+		AllowUID:           allow,
+		MaxSessions:        configInt(cfg, "CCB_VPN_MAX_SESSIONS", vpn.DefaultMaxSessions),
+		MaxSessionsPerUser: configInt(cfg, "CCB_VPN_MAX_SESSIONS_PER_USER", vpn.DefaultMaxSessionsPerUser),
+		MaxFlows:           configInt(cfg, "CCB_VPN_MAX_FLOWS", vpn.DefaultMaxFlows),
+	}
+	return nil
+}
+
+// start serves the socket until ctx ends, and returns a function that waits
+// for that.
+func (v *vpnSocket) start(ctx context.Context, srv *ccbserver.Server, log *slog.Logger) (wait func(), err error) {
+	if v == nil || v.ln == nil {
+		return func() {}, nil
+	}
+	v.cfg.Network, v.cfg.Logger = srv.JobNetwork(), log
+	s, err := vpn.New(v.cfg)
+	if err != nil {
+		return nil, err
+	}
+	log.Info("serving jobs' networks", "socket", v.path,
+		"max_sessions", v.cfg.MaxSessions, "max_flows", v.cfg.MaxFlows)
+	mine, _ := os.Lstat(v.path)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Serve(ctx, v.ln)
+		// Unless another broker has put its own there since. A directory of
+		// root's keeps the socket, which the next broker then replaces.
+		if st, err := os.Lstat(v.path); err == nil && os.SameFile(st, mine) {
+			_ = os.Remove(v.path)
+		}
+	}()
+	return func() { <-done }, nil
+}
+
+// parseVPNUsers reads a list of user names and numeric ids, "*" being every
+// user. An empty list is root and the broker's own user.
+func parseVPNUsers(v string) (func(uint32) bool, error) {
+	allowed := map[uint32]bool{}
+	for _, e := range ccb.SplitBrokerList(v) {
+		if e == "*" {
+			return func(uint32) bool { return true }, nil
+		}
+		id := e
+		if _, err := strconv.ParseUint(e, 10, 32); err != nil {
+			u, err := user.Lookup(e)
+			if err != nil {
+				return nil, err
+			}
+			id = u.Uid
+		}
+		n, err := strconv.ParseUint(id, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not a user: %w", e, err)
+		}
+		allowed[uint32(n)] = true
+	}
+	if len(allowed) == 0 {
+		allowed[0], allowed[uint32(os.Geteuid())] = true, true
+	}
+	return func(uid uint32) bool { return allowed[uid] }, nil
+}
+
+// configureVPN reads the knobs of both ends of jobs' networks: the one that
+// serves jobs on v, and the one that dials for them.
+func configureVPN(cfg *config.Config, v *vpnSocket, outboundProxy bool, log *logging.Logger) (exit bool, allow []netip.Prefix, err error) {
+	if err := v.configure(cfg, log); err != nil {
+		return false, nil, err
+	}
+	return vpnExit(cfg, outboundProxy, log)
+}
+
+// vpnExit reads the knobs of a broker that dials for jobs.
+func vpnExit(cfg *config.Config, outboundProxy bool, log *logging.Logger) (exit bool, allow []netip.Prefix, err error) {
+	if !configBool(cfg, "CCB_VPN_EXIT", false) {
+		return false, nil, nil
+	}
+	if !outboundProxy {
+		return false, nil, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
+	}
+	list := ccb.SplitBrokerList(configString(cfg, "CCB_VPN_TARGET_ALLOWLIST", ""))
+	if allow, err = ccbserver.ParseJobAllowlist(list); err != nil {
+		return false, nil, fmt.Errorf("CCB_VPN_TARGET_ALLOWLIST: %w", err)
+	}
+	where := "every public IPv4 address"
+	if len(list) > 0 {
+		where = strings.Join(list, ", ")
+	}
+	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where)
+	return true, allow, nil
+}

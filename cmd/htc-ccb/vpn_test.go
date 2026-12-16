@@ -1,0 +1,201 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/golang-htcondor/logging"
+
+	ccbserver "github.com/bbockelm/golang-ccb"
+)
+
+func testLogger(t *testing.T) *logging.Logger {
+	t.Helper()
+	log, err := logging.New(&logging.Config{OutputPath: filepath.Join(t.TempDir(), "log")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return log
+}
+
+func vpnTestServer(t *testing.T) *ccbserver.Server {
+	t.Helper()
+	srv, err := ccbserver.New(ccbserver.Config{PublicAddress: "127.0.0.1:1",
+		Security: &security.SecurityConfig{Authentication: security.SecurityNever}, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+func hasVPNStats(srv *ccbserver.Server) bool {
+	ad := classad.New()
+	srv.PublishStats(ad)
+	_, ok := ad.EvaluateAttrInt("CCBVPNSessions")
+	return ok
+}
+
+// Without CCB_VPN_SOCKET nothing is created, read or published, whatever the
+// other knobs say.
+func TestVPNOff(t *testing.T) {
+	for _, knobs := range []string{"", "CCB_VPN_SOCKET =", "CCB_VPN_USERS = no-such-user-here"} {
+		cfg := proxyConfig(t, knobs)
+		v := bindVPNEarly(cfg, false, "")
+		if v.ln != nil || v.path != "" || v.err != nil {
+			t.Errorf("%q: %+v", knobs, v)
+		}
+		if err := v.configure(cfg, testLogger(t)); err != nil {
+			t.Errorf("%q: %v", knobs, err)
+		}
+		srv := vpnTestServer(t)
+		wait, err := v.start(t.Context(), srv, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait()
+		if hasVPNStats(srv) {
+			t.Errorf("%q: VPN statistics are published", knobs)
+		}
+	}
+	// Nor do the modes that run beside a live broker take its socket.
+	path := filepath.Join(shortDir(t), "s")
+	cfg := proxyConfig(t, "CCB_VPN_SOCKET = "+path)
+	for _, v := range []*vpnSocket{bindVPNEarly(cfg, true, ""), bindVPNEarly(cfg, false, "broker")} {
+		if v.ln != nil || v.path != "" {
+			t.Error("a check or a login bound the socket")
+		}
+	}
+}
+
+func TestVPNSocket(t *testing.T) {
+	path := filepath.Join(shortDir(t), "htc-ccb", "vpn.sock")
+	cfg := proxyConfig(t, "CCB_VPN_SOCKET = "+path)
+	v := bindVPNEarly(cfg, false, "")
+	if v.err != nil {
+		t.Fatal(v.err)
+	}
+	defer v.close()
+	for p, want := range map[string]os.FileMode{path: 0o666 | os.ModeSocket, filepath.Dir(path): 0o755 | os.ModeDir} {
+		if st, err := os.Stat(p); err != nil || st.Mode() != want {
+			t.Errorf("%s: mode %v, %v; want %v", p, st.Mode(), err, want)
+		}
+	}
+	if err := v.configure(cfg, testLogger(t)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := vpnTestServer(t)
+	wait, err := v.start(ctx, srv, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasVPNStats(srv) {
+		t.Error("VPN statistics are not published")
+	}
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte("nonsense\n"))
+	if got, _ := io.ReadAll(c); !strings.Contains(string(got), "not readable") {
+		t.Errorf("answered %q", got)
+	}
+	_ = c.Close()
+	cancel()
+	wait()
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("the socket is still there: %v", err)
+	}
+}
+
+// A socket that cannot be created costs jobs their network, not the pool its
+// broker.
+func TestVPNSocketUnavailable(t *testing.T) {
+	for _, path := range []string{"relative/vpn.sock", "/nonexistent/dir/vpn.sock"} {
+		cfg := proxyConfig(t, "CCB_VPN_SOCKET = "+path)
+		v := bindVPNEarly(cfg, false, "")
+		if v.err == nil || v.ln != nil {
+			t.Errorf("%s: bound", path)
+		}
+		if err := v.configure(cfg, testLogger(t)); err != nil {
+			t.Errorf("%s: %v", path, err)
+		}
+		if wait, err := v.start(t.Context(), nil, nil); err != nil {
+			t.Error(err)
+		} else {
+			wait()
+		}
+	}
+}
+
+func TestVPNKnobs(t *testing.T) {
+	path := filepath.Join(shortDir(t), "s")
+	for _, bad := range []string{"CCB_VPN_USERS = no-such-user-here"} {
+		cfg := proxyConfig(t, "CCB_VPN_SOCKET = "+path+"\n"+bad)
+		v := bindVPNEarly(cfg, false, "")
+		if v.err != nil {
+			t.Fatal(v.err)
+		}
+		if v.configure(cfg, testLogger(t)) == nil {
+			t.Errorf("%s is accepted", bad)
+		}
+		v.close()
+	}
+	me := uint32(os.Geteuid())
+	for _, tc := range []struct {
+		list    string
+		allowed []uint32
+		refused []uint32
+	}{
+		{"", []uint32{0, me}, []uint32{me + 1, 65534}},
+		{"root, 1234", []uint32{0, 1234}, []uint32{1235}},
+		{"1234", []uint32{1234}, []uint32{0, me}},
+		{"*", []uint32{0, 1, 65534}, nil},
+	} {
+		allow, err := parseVPNUsers(tc.list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range tc.allowed {
+			if !allow(u) {
+				t.Errorf("CCB_VPN_USERS = %q refuses %d", tc.list, u)
+			}
+		}
+		for _, u := range tc.refused {
+			if allow(u) {
+				t.Errorf("CCB_VPN_USERS = %q allows %d", tc.list, u)
+			}
+		}
+	}
+}
+
+func TestVPNExitKnobs(t *testing.T) {
+	for _, tc := range []struct {
+		knobs string
+		proxy bool
+		exit  bool
+		allow string
+		fails bool
+	}{
+		{"CCB_VPN_TARGET_ALLOWLIST = nonsense", true, false, "[]", false},
+		{"CCB_VPN_EXIT = true", true, true, "[]", false},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = 10.1.0.0/16, 8.8.8.8", true, true, "[10.1.0.0/16 8.8.8.8/32]", false},
+		{"CCB_VPN_EXIT = true", false, false, "[]", true},
+		{"CCB_VPN_EXIT = true\nCCB_VPN_TARGET_ALLOWLIST = *.example.org", true, false, "[]", true},
+	} {
+		exit, allow, err := vpnExit(proxyConfig(t, tc.knobs), tc.proxy, testLogger(t))
+		if exit != tc.exit || fmt.Sprint(allow) != tc.allow || (err != nil) != tc.fails {
+			t.Errorf("%q: %v %v %v", tc.knobs, exit, allow, err)
+		}
+	}
+}

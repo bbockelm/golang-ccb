@@ -54,11 +54,19 @@ func topSocketPath(cfg interface{ Get(string) (string, bool) }) string {
 	return filepath.Join(strings.TrimSpace(dir), topSocketName)
 }
 
-// listenTop creates the socket at path, replacing one a broker that is gone
+func listenTop(path string) (net.Listener, error) {
+	l, err := listenSocket(path, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// listenSocket creates a socket at path, replacing one a broker that is gone
 // left behind but not one that still answers. It is bound in a directory only
 // this user can enter and moved into place once its mode is set, so it is
-// never open to anyone else.
-func listenTop(path string) (net.Listener, error) {
+// never open to anyone the mode keeps out.
+func listenSocket(path string, mode os.FileMode) (*net.UnixListener, error) {
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
@@ -79,7 +87,7 @@ func listenTop(path string) (net.Listener, error) {
 		return nil, err
 	}
 	l.SetUnlinkOnClose(false) // it would unlink the private name
-	if err := errors.Join(os.Chmod(private, 0o600), os.Rename(private, path)); err != nil {
+	if err := errors.Join(os.Chmod(private, mode), os.Rename(private, path)); err != nil {
 		_ = l.Close()
 		return nil, err
 	}
