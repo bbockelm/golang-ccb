@@ -159,9 +159,21 @@ type jobExitPolicy struct {
 	err  error     // why own is not known
 	next time.Time // when to read it again
 
-	// For tests: how the broker's own addresses are read, and how often.
+	// named are the addresses of the name in public, if it is one, which are
+	// looked up apart from the checks: a check waits for the lookup only
+	// while none has succeeded. namedDone is closed when the lookup under way
+	// ends, and nil when none is.
+	named      []netip.Addr
+	namedErr   error
+	namedNext  time.Time
+	namedDone  chan struct{}
+	namedKnown bool
+
+	// For tests: how the broker's own addresses are read, how often, and how
+	// a name is looked up.
 	ownAddresses func(ctx context.Context, public string) (map[netip.Addr]bool, error)
 	ownEvery     time.Duration
+	lookup       func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // The broker's own addresses are read again this often, and this soon after a
@@ -285,6 +297,15 @@ func within(ps []netip.Prefix, e netip.Prefix) bool {
 
 // isOwn reports whether a is an address of this broker's.
 func (p *jobExitPolicy) isOwn(ctx context.Context, a netip.Addr) (bool, error) {
+	if host := publicName(p.public); host != "" {
+		named, err := p.namedAddresses(ctx, host)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(named, a) {
+			return true, nil
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if now := time.Now(); !now.Before(p.next) {
@@ -306,9 +327,77 @@ func (p *jobExitPolicy) isOwn(ctx context.Context, a netip.Addr) (bool, error) {
 	return p.own[a], nil
 }
 
-// ownAddresses returns the addresses of this host's interfaces, and of the
-// host in public, which behind a NAT or a load balancer is none of them.
-func ownAddresses(ctx context.Context, public string) (map[netip.Addr]bool, error) {
+// namedAddresses returns the addresses of host, the name in the broker's
+// public address, as last looked up. It starts a lookup when one is due, and
+// waits for it only while no lookup has succeeded.
+func (p *jobExitPolicy) namedAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
+	p.mu.Lock()
+	if p.namedDone == nil && !time.Now().Before(p.namedNext) {
+		done := make(chan struct{})
+		p.namedDone = done
+		go p.lookUpNamed(host, done)
+	}
+	done := p.namedDone
+	if !p.namedKnown && done != nil {
+		p.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		p.mu.Lock()
+	}
+	defer p.mu.Unlock()
+	if !p.namedKnown {
+		return nil, p.namedErr
+	}
+	return p.named, nil
+}
+
+func (p *jobExitPolicy) lookUpNamed(host string, done chan struct{}) {
+	defer close(done)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	look := p.lookup
+	if look == nil {
+		look = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	as, err := look(ctx, host)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.namedDone = nil
+	if err != nil {
+		// Those known before, if any, still stand.
+		p.namedErr, p.namedNext = err, time.Now().Add(jobOwnAddressesRetry)
+		return
+	}
+	named := make([]netip.Addr, 0, len(as))
+	for _, a := range as {
+		named = append(named, a.Unmap())
+	}
+	p.named = named
+	p.namedKnown, p.namedErr = true, nil
+	p.namedNext = time.Now().Add(cmp.Or(p.ownEvery, jobOwnAddressesEvery))
+}
+
+// publicName is the host in public if it is a name, not an address.
+func publicName(public string) string {
+	info, err := addresses.ParseSinful(public)
+	if err != nil || info.Host == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(strings.Trim(info.Host, "[]")); err == nil {
+		return ""
+	}
+	return info.Host
+}
+
+// ownAddresses returns the addresses of this host's interfaces, and the one in
+// public if it is an address, which behind a NAT or a load balancer is none of
+// them. A name in public is looked up apart.
+func ownAddresses(_ context.Context, public string) (map[netip.Addr]bool, error) {
 	own := map[netip.Addr]bool{}
 	ifs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -324,16 +413,6 @@ func ownAddresses(ctx context.Context, public string) (map[netip.Addr]bool, erro
 		return own, nil
 	}
 	if a, err := netip.ParseAddr(strings.Trim(info.Host, "[]")); err == nil {
-		own[a.Unmap()] = true
-		return own, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	as, err := net.DefaultResolver.LookupNetIP(ctx, "ip", info.Host)
-	if err != nil {
-		return nil, err
-	}
-	for _, a := range as {
 		own[a.Unmap()] = true
 	}
 	return own, nil

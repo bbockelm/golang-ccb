@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -489,4 +490,67 @@ func TestVPNExitNeedsOutboundProxy(t *testing.T) {
 	if _, err := New(Config{PublicAddress: "127.0.0.1:1", Security: plaintextSec(), VPNExit: true}); err == nil {
 		t.Error("New accepts VPNExit without OutboundProxy")
 	}
+}
+
+// The name in the broker's public address is looked up apart from the checks,
+// which wait for it only until it has once succeeded.
+func TestJobExitPolicyNamedAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mine := netip.MustParseAddr("93.184.216.1")
+		otherPort, minePort := netip.MustParseAddrPort("8.8.8.8:80"), netip.AddrPortFrom(mine, 80)
+		var mu sync.Mutex
+		answer, err, stall := []netip.Addr(nil), error(errors.New("no such host")), false
+		p := &jobExitPolicy{public: "<ccb.example.org:9618>",
+			ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) { return map[netip.Addr]bool{}, nil },
+			lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				mu.Lock()
+				a, e, s := answer, err, stall
+				mu.Unlock()
+				if host != "ccb.example.org" {
+					t.Errorf("looked up %q", host)
+				}
+				if s {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return a, e
+			}}
+		set := func(a []netip.Addr, e error, s bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			answer, err, stall = a, e, s
+		}
+		if p.check(t.Context(), otherPort) == nil {
+			t.Error("allowed before the broker's name was looked up")
+		}
+		set([]netip.Addr{mine}, nil, false)
+		time.Sleep(jobOwnAddressesRetry)
+		if e := p.check(t.Context(), otherPort); e != nil {
+			t.Error(e)
+		}
+		if p.check(t.Context(), minePort) == nil {
+			t.Error("the address of the broker's name is allowed")
+		}
+		// The name no longer resolves, and each lookup takes its time.
+		set(nil, nil, true)
+		time.Sleep(jobOwnAddressesEvery)
+		start := time.Now()
+		for range 3 {
+			if p.check(t.Context(), minePort) == nil {
+				t.Error("the address of the broker's name is allowed while it is looked up again")
+			}
+			if e := p.check(t.Context(), otherPort); e != nil {
+				t.Error(e)
+			}
+		}
+		if took := time.Since(start); took != 0 {
+			t.Errorf("checks waited %s for the lookup", took)
+		}
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		if p.check(t.Context(), minePort) == nil {
+			t.Error("the address of the broker's name is allowed once it cannot be looked up again")
+		}
+		time.Sleep(10 * time.Second) // for the lookup that check started
+	})
 }
