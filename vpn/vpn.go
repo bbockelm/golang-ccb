@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	ccbserver "github.com/bbockelm/golang-ccb"
+	"github.com/bbockelm/golang-ccb/internal/seldom"
 	"github.com/bbockelm/golang-ccb/vpn/vpnwire"
 )
 
@@ -76,6 +77,10 @@ type Server struct {
 	dns *resolver
 
 	memory memory
+
+	// refused logs sessions refused, which any user who can reach the socket
+	// can ask for as often as it likes.
+	refused seldom.Log
 
 	mu       sync.Mutex
 	sessions int
@@ -169,7 +174,7 @@ func (s *Server) serve(ctx context.Context, c *net.UnixConn) {
 	}
 	if err != nil {
 		s.cfg.Network.SessionRefused()
-		log.Warn("vpn session refused", "error", err)
+		s.refused.Warn(log, "vpn session refused", "error", err)
 		_ = c.SetWriteDeadline(time.Now().Add(helloTimeout))
 		_ = vpnwire.Answer(c, vpnwire.Plan{Error: err.Error()})
 		return

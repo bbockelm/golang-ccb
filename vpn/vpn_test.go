@@ -4,14 +4,17 @@ package vpn
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -145,6 +148,16 @@ func TestRefusals(t *testing.T) {
 		wantRefused(t, path, vpnwire.Hello{Label: "root"}, "may not use")
 		if n.refused.Load() != 1 || n.sessions.Load() != 0 {
 			t.Errorf("%d refused, %d sessions", n.refused.Load(), n.sessions.Load())
+		}
+	})
+	t.Run("logged seldom", func(t *testing.T) {
+		lines := &countingHandler{}
+		path, _ := startServer(t, Config{Network: newFakeNet(), AllowUID: func(uint32) bool { return false }, Logger: slog.New(lines)})
+		for range 20 {
+			wantRefused(t, path, vpnwire.Hello{}, "may not use")
+		}
+		if n := lines.n.Load(); n != 1 {
+			t.Errorf("20 refusals in a row were logged in %d lines", n)
 		}
 	})
 	t.Run("no exit", func(t *testing.T) {
@@ -371,3 +384,16 @@ func TestClip(t *testing.T) {
 		t.Errorf("clip keeps %d bytes", len(got))
 	}
 }
+
+// countingHandler counts the lines logged at warning or above.
+type countingHandler struct{ n atomic.Int64 }
+
+func (h *countingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h *countingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countingHandler) WithGroup(string) slog.Handler      { return h }
