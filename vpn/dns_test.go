@@ -31,6 +31,7 @@ type zone struct {
 	asked  atomic.Int64
 	answer func(q dnsmessage.Question) dnsmessage.Message // nil: standard
 	drop   func(asked int64) bool                         // close instead of answering
+	ignore func(q dnsmessage.Question) bool               // never answer
 }
 
 func (z *zone) serve(c net.Conn) {
@@ -47,6 +48,9 @@ func (z *zone) serve(c net.Conn) {
 		var m dnsmessage.Message
 		if err := m.Unpack(msg); err != nil || len(m.Questions) != 1 {
 			return
+		}
+		if z.ignore != nil && z.ignore(m.Questions[0]) {
+			continue
 		}
 		f := z.answer
 		if f == nil {
@@ -110,7 +114,7 @@ func ask(t *testing.T, r *resolver, name string, typ dnsmessage.Type, udp bool) 
 		t.Fatal(err)
 	}
 	var m dnsmessage.Message
-	if err := m.Unpack(r.answer(t.Context(), msg, udp)); err != nil {
+	if err := m.Unpack(r.answer(t.Context(), msg, udp, nil)); err != nil {
 		t.Fatal(err)
 	}
 	if m.ID != 77 || !m.Response || len(m.Questions) != 1 || m.Questions[0] != q.Questions[0] {
@@ -217,10 +221,10 @@ func TestDNSLookupsShared(t *testing.T) {
 		k := dnsKey{"www.example.org.", q.Type, q.Class}
 		first, cancel := context.WithCancel(t.Context())
 		got := make(chan *dnsResult, 3)
-		go func() { got <- r.lookup(first, k, q.Name) }()
+		go func() { got <- r.lookup(first, k, q.Name, nil) }()
 		synctest.Wait()
 		for range 2 {
-			go func() { got <- r.lookup(t.Context(), k, q.Name) }()
+			go func() { got <- r.lookup(t.Context(), k, q.Name, nil) }()
 		}
 		synctest.Wait()
 		cancel()
@@ -346,7 +350,7 @@ func TestDNSSizes(t *testing.T) {
 			t.Fatal(err)
 		}
 		var m dnsmessage.Message
-		if err := m.Unpack(r.answer(t.Context(), msg, true)); err != nil || len(m.Answers) != 100 {
+		if err := m.Unpack(r.answer(t.Context(), msg, true, nil)); err != nil || len(m.Answers) != 100 {
 			t.Errorf("over UDP with room for 4096: %d answers, %v", len(m.Answers), err)
 		}
 		time.Sleep(dnsIdle + time.Second)
@@ -379,7 +383,7 @@ func TestDNSBadQueries(t *testing.T) {
 		{name: "an update", msg: pack(dnsmessage.Message{Header: dnsmessage.Header{OpCode: 5}, Questions: []dnsmessage.Question{q}}), rcode: dnsmessage.RCodeNotImplemented},
 		{name: "another class", msg: pack(dnsmessage.Message{Questions: []dnsmessage.Question{chaos}}), rcode: dnsmessage.RCodeNotImplemented},
 	} {
-		out := r.answer(t.Context(), tc.msg, true)
+		out := r.answer(t.Context(), tc.msg, true, nil)
 		if tc.none {
 			if out != nil {
 				t.Errorf("%s: answered", tc.name)
@@ -489,4 +493,38 @@ func heapBytes() int64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return int64(m.HeapAlloc)
+}
+
+// Names whose resolvers never answer, asked for by one session, leave room for
+// another session's lookups.
+func TestDNSShareOfLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		z := &zone{ignore: func(q dnsmessage.Question) bool { return strings.Contains(q.Name.String(), "tarpit") }}
+		r := newResolver(pipeNet(map[netip.AddrPort]*zone{testResolver: z}), []netip.AddrPort{testResolver})
+		r.session(2)
+		var greedy, other dnsShare
+		lookup := func(name string, share *dnsShare) *dnsResult {
+			q := question(name, dnsmessage.TypeA)
+			return r.lookup(t.Context(), dnsKey{name, q.Type, q.Class}, q.Name, share)
+		}
+		for i := range maxDNSInFlight {
+			go lookup(fmt.Sprintf("n%d.tarpit.example.", i), &greedy)
+		}
+		synctest.Wait()
+		r.mu.Lock()
+		started := greedy.n
+		r.mu.Unlock()
+		if started != maxDNSInFlight/2 {
+			t.Errorf("one of two sessions started %d lookups, want %d", started, maxDNSInFlight/2)
+		}
+		if res := lookup("www.example.org.", &other); res == nil || res.rcode != dnsmessage.RCodeSuccess {
+			t.Errorf("the other session's lookup: %+v", res)
+		}
+		time.Sleep(dnsTimeout + dnsIdle)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if greedy.n != 0 || other.n != 0 || len(r.inFlight) != 0 {
+			t.Errorf("%d and %d lookups are counted, %d in flight", greedy.n, other.n, len(r.inFlight))
+		}
+	})
 }

@@ -201,12 +201,14 @@ func (s *Server) admit(uid uint32) (release func(), err error) {
 	}
 	s.sessions++
 	s.memory.session(1)
+	s.dns.session(1)
 	s.perUser[uid]++
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.sessions--
 		s.memory.session(-1)
+		s.dns.session(-1)
 		if s.perUser[uid]--; s.perUser[uid] == 0 {
 			delete(s.perUser, uid)
 		}

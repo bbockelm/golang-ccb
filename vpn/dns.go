@@ -87,14 +87,15 @@ func (sess *session) serveDNS(c *gonet.UDPConn, idle time.Duration) {
 		query := append([]byte(nil), buf[:n]...)
 		go func() {
 			defer func() { <-sess.lookups }()
-			if resp := sess.srv.dns.answer(sess.ctx, query, true); resp != nil {
+			if resp := sess.srv.dns.answer(sess.ctx, query, true, &sess.dnsShare); resp != nil {
 				_, _ = c.WriteTo(resp, from)
 			}
 		}()
 	}
 }
 
-// serveDNSStream answers queries on a job's TCP connection, in turn.
+// serveDNSStream answers queries on a job's TCP connection, in turn. They
+// count against the session's lookups as those over UDP do.
 func (sess *session) serveDNSStream(c net.Conn) {
 	defer func() { _ = c.Close() }()
 	defer context.AfterFunc(sess.ctx, func() { _ = c.Close() })()
@@ -104,7 +105,13 @@ func (sess *session) serveDNSStream(c net.Conn) {
 		if err != nil {
 			return
 		}
-		resp := sess.srv.dns.answer(sess.ctx, query, false)
+		select {
+		case sess.lookups <- struct{}{}:
+		case <-sess.ctx.Done():
+			return
+		}
+		resp := sess.srv.dns.answer(sess.ctx, query, false, &sess.dnsShare)
+		<-sess.lookups
 		if resp == nil || writeDNS(c, resp) != nil {
 			return
 		}
@@ -136,6 +143,29 @@ type resolver struct {
 	cache    map[dnsKey]*list.Element // of *dnsResult
 	lru      *list.List               // most recently used first
 	inFlight map[dnsKey]*dnsCall
+	sessions int
+}
+
+// dnsShare is the lookups a session has started that have not ended, which
+// may be after the session has. The resolver's mu guards it.
+type dnsShare struct{ n int }
+
+// session counts a session that may look names up, or with -1 one that ended.
+func (r *resolver) session(n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessions += n
+}
+
+// mayStartLocked reports whether the session of share may start a lookup.
+// Past half of maxDNSInFlight a session gets no more than an equal part, so
+// that names that are slow to answer, asked for by a few, leave room for the
+// others.
+func (r *resolver) mayStartLocked(share *dnsShare) bool {
+	if len(r.inFlight) >= maxDNSInFlight {
+		return false
+	}
+	return share == nil || len(r.inFlight) < maxDNSInFlight/2 || share.n < maxDNSInFlight/max(r.sessions, 1)
 }
 
 type dnsKey struct {
@@ -191,8 +221,9 @@ func newResolver(dial func(context.Context, netip.AddrPort) (net.Conn, error), s
 	return r
 }
 
-// answer answers one query, or returns nil if it is not one.
-func (r *resolver) answer(ctx context.Context, query []byte, udp bool) []byte {
+// answer answers one query, or returns nil if it is not one. A lookup it starts
+// counts against share, if not nil.
+func (r *resolver) answer(ctx context.Context, query []byte, udp bool, share *dnsShare) []byte {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(query)
 	if err != nil || hdr.Response {
@@ -225,7 +256,7 @@ func (r *resolver) answer(ctx context.Context, query []byte, udp bool) []byte {
 	if typ == dnsmessage.TypeAAAA {
 		typ = dnsmessage.TypeA
 	}
-	res := r.lookup(ctx, dnsKey{strings.ToLower(q.Name.String()), typ, q.Class}, q.Name)
+	res := r.lookup(ctx, dnsKey{strings.ToLower(q.Name.String()), typ, q.Class}, q.Name, share)
 	if res == nil {
 		resp.RCode = dnsmessage.RCodeServerFailure
 		return packDNS(resp, room)
@@ -289,8 +320,8 @@ func packDNS(m dnsmessage.Message, room int) []byte {
 
 // lookup returns what the resolvers say about k, or nil if none of them
 // answers. Sessions that ask the same thing at once share one lookup, which
-// outlives the session that started it.
-func (r *resolver) lookup(ctx context.Context, k dnsKey, name dnsmessage.Name) *dnsResult {
+// outlives the session that started it and counts against its share.
+func (r *resolver) lookup(ctx context.Context, k dnsKey, name dnsmessage.Name, share *dnsShare) *dnsResult {
 	r.mu.Lock()
 	if e := r.cache[k]; e != nil {
 		res := e.Value.(*dnsResult)
@@ -304,12 +335,15 @@ func (r *resolver) lookup(ctx context.Context, k dnsKey, name dnsmessage.Name) *
 	}
 	call := r.inFlight[k]
 	if call == nil {
-		if len(r.inFlight) >= maxDNSInFlight {
+		if !r.mayStartLocked(share) {
 			r.mu.Unlock()
 			return nil
 		}
 		call = &dnsCall{done: make(chan struct{})}
 		r.inFlight[k] = call
+		if share != nil {
+			share.n++
+		}
 		go func() {
 			lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsTimeout)
 			defer cancel()
@@ -317,6 +351,9 @@ func (r *resolver) lookup(ctx context.Context, k dnsKey, name dnsmessage.Name) *
 			r.mu.Lock()
 			call.res = res
 			delete(r.inFlight, k)
+			if share != nil {
+				share.n--
+			}
 			r.keepLocked(res)
 			r.mu.Unlock()
 			close(call.done)

@@ -52,6 +52,7 @@ type session struct {
 	flowsOpened  atomic.Int64
 	flowsRefused atomic.Int64
 	lookups      chan struct{} // the DNS queries being answered
+	dnsShare     dnsShare      // the lookups it started
 }
 
 const (
