@@ -57,7 +57,13 @@ var streamingVersionString = fmt.Sprintf(
 )
 
 func main() {
-	if err := run(); err != nil {
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "top" {
+		err = runTop(os.Args[2:])
+	} else {
+		err = run()
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "htc-ccb:", err)
 		os.Exit(1)
 	}
@@ -559,6 +565,10 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	// invalidates the ad, which stop waits for.
 	adv := newAdvertiser(ctx, d, srv)
 	defer adv.stop()
+
+	// Until this returns, so that a restarted broker finds the socket gone.
+	waitTop := startTop(ctx, d.Config(), d.Slog(), srv.Activity)
+	defer func() { cancel(); waitTop() }()
 
 	awaitCarrierReady(ctx, d, srv)
 	err := d.ServeListeners(ctx, serve, lns...)

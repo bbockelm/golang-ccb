@@ -188,7 +188,7 @@ func (s *Server) proxyRelay(ctx context.Context, requesterConn net.Conn, cmd *ce
 			cmd.FinishTrace()
 		}
 		s.log.Info("proxy splice established", "ccbid", t.id, "request", reqID)
-		st := s.splice(ctx, TracedRelay{Op: op, CCBID: t.id},
+		st := s.splice(ctx, TracedRelay{Op: op, CCBID: t.id}, reqEp, t.ep,
 			sess.requesterConn, targetConn, s.limits.bandwidthFor(reqEp, t.ep)...)
 		args := append([]any{"ccbid", t.id, "request", reqID}, st.LogArgs()...)
 		if st.OK() {
@@ -441,23 +441,19 @@ func (c countingConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// spliceChunk is how many bytes one kernel splice call moves before the
-// relay counts them.
+// spliceChunk is the most bytes one kernel splice call is asked to move
+// before the relay counts them.
 const spliceChunk = 1 << 20
 
 // copyCounting copies src to dst until src ends, adding the bytes written to
 // n as it goes. r is src, or src paced. Between two TCP connections, unpaced,
-// it lets the kernel move the bytes (splice(2) on Linux), a chunk at a time;
-// otherwise it copies through Write.
+// the kernel moves the bytes where it can (spliceTCP); otherwise it copies
+// through Write.
 func copyCounting(dst, src net.Conn, n *atomic.Int64, r io.Reader, paced bool) error {
 	if d, ok := dst.(*net.TCPConn); ok && !paced {
 		if s, ok := src.(*net.TCPConn); ok {
-			for {
-				w, err := d.ReadFrom(&io.LimitedReader{R: s, N: spliceChunk})
-				n.Add(w)
-				if err != nil || w == 0 {
-					return err
-				}
+			if done, err := spliceTCP(d, s, n); done {
+				return err
 			}
 		}
 	}
@@ -486,12 +482,13 @@ func copyCounting(dst, src net.Conn, n *atomic.Int64, r io.Reader, paced bool) e
 // smallest bucket, giving up the kernel splice fast path; an unpaced one keeps
 // it.
 func spliceConns(c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
-	return spliceConnsCounting(c1, c2, nil, lims...)
+	return spliceConnsCounting(c1, c2, nil, new(relayBytes), lims...)
 }
 
 // spliceConnsCounting is spliceConns, adding the bytes relayed to stats
-// while the relay runs, every stats.bytesEvery, and when it ends.
-func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limiter) spliceStats {
+// while the relay runs, every stats.bytesEvery, and when it ends. n counts
+// them as they are written.
+func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, n *relayBytes, lims ...*rate.Limiter) spliceStats {
 	start := time.Now()
 	pace, stopPacing := context.WithCancel(context.Background())
 	defer stopPacing()
@@ -501,7 +498,7 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limi
 	firstDone := make(chan struct{})
 	var once sync.Once
 
-	var toRequester, toTarget atomic.Int64
+	toRequester, toTarget := &n.toRequester, &n.toTarget
 	var errMu sync.Mutex
 	var firstErr error
 	var firstSide string
@@ -534,12 +531,12 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, lims ...*rate.Limi
 			close(firstDone)
 		})
 	}
-	go pipe(c1, c2, &toRequester, sideToRequester)
-	go pipe(c2, c1, &toTarget, sideToTarget)
+	go pipe(c1, c2, toRequester, sideToRequester)
+	go pipe(c2, c1, toTarget, sideToTarget)
 
 	both := make(chan struct{})
 	go func() { wg.Wait(); close(both) }()
-	counted := stats.countBytes(both, &toRequester, &toTarget)
+	counted := stats.countBytes(both, toRequester, toTarget)
 
 	<-firstDone
 	truncated := false

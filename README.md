@@ -265,6 +265,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 | `CCB` | — | path to the binary, for `condor_master` |
 | `CCB_ARGS` | — | `-listen <addr>` and `-public <host:port>` (see below) |
 | `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs. `CCB_DEBUG = general:debug` adds a `request finished` line with each request's result, at most 20 every 10 seconds; a `request results omitted` line counts the rest |
+| `CCB_TOP_SOCKET` | `$(LOG)/htc-ccb.top` | the Unix socket `htc-ccb top` asks; `none` for no socket |
 | `ENABLE_CCB_SERVER` | `True` | set `False` on the collector so the pool has one broker |
 | `CCB_ADVERTISE` | `true`; `false` on an inside broker | send the broker's ad to the collector ([docs/MONITORING.md](docs/MONITORING.md)) |
 
@@ -272,6 +273,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 |---|---|
 | `-listen <addr>` | the public TCP port peers connect to. Under `condor_master` this is bound *in addition* to the inherited command socket |
 | `-public <host:port>` | the address advertised in contacts. Defaults to the listen address, which is wrong whenever that is a wildcard or behind a NAT |
+| `top` (first, in place of the flags) | show what the broker on this host is doing ([docs/MONITORING.md](docs/MONITORING.md#htc-ccb-top)) |
 | `-carrier-check` | run the tunnel diagnostic and exit; starts no daemon ([§7](#7-execution-points-with-no-outbound-network)) |
 | `-finish-login <address>` | attach to that broker's operator console and finish a login it is waiting on — a password or a one-time code its `ssh` carrier cannot answer by itself ([docs/ADMIN_TUNNELING.md §4.6](docs/ADMIN_TUNNELING.md)) |
 | `-carrier-stdio` | take this process's stdin and stdout as the carrier and run as the inside broker over it. What `ssh <node> htc-ccb -carrier-stdio` starts at the far end of a tunnel ([docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md)) |

@@ -378,6 +378,9 @@ type limiter struct {
 	blocks *trustStore
 	asn    asnShrinks
 
+	// activity is what each source has been doing (activity.go).
+	activity *activity
+
 	// runDone is closed when run returns, after the last save of the known
 	// blocks.
 	runDone chan struct{}
@@ -402,6 +405,8 @@ func newLimiter(l Limits, log *slog.Logger) (*limiter, error) {
 		holdersUnknown: map[string]int{},
 		blocks:         newTrustStore(log),
 	}
+	lm.activity = newActivity(p, nil)
+	lm.refusals.activity = lm.activity
 	lm.refusals.log = log
 	lm.rep = newReputation(p, log, &lm.refusals)
 	lm.rep.lockedOut = lm.lockedOut
@@ -441,6 +446,7 @@ func (l *limiter) setPolicy(p *policy) {
 	l.buckets = map[bucketKey]*bucket{}
 	l.tracked = map[limitKind]int{}
 	l.mu.Unlock()
+	l.activity.setPolicy(p)
 	l.rep.setPolicy(p)
 	l.blocks.setTable(p.asn)
 }
@@ -455,6 +461,7 @@ func (l *limiter) setTable(p *policy) {
 	l.mu.Lock()
 	l.pol = p
 	l.mu.Unlock()
+	l.activity.setPolicy(p)
 	l.rep.setPolicy(p)
 	// The known blocks' ASNs are counted by the new table. Counts held
 	// against ASN keys keep the keys they were taken under, and are given
@@ -1134,8 +1141,10 @@ func (l *limiter) run(ctx context.Context, every time.Duration) {
 type refusalLog struct {
 	log   *slog.Logger
 	stats *brokerStats // counts the refusals that are not lockouts
-	mu    sync.Mutex
-	agg   map[string]*refusalAgg
+	// activity counts them all, against the source refused.
+	activity *activity
+	mu       sync.Mutex
+	agg      map[string]*refusalAgg
 	// prio summarises the refusals by the tiers and the ASN budgets for the
 	// journal (tiers.go).
 	prio    map[string]*priorityAgg
@@ -1155,6 +1164,7 @@ func (r *refusalLog) note(e *LimitError) {
 	if e.Scope != scopeLockedOut {
 		r.stats.inc(statLimitRefusals)
 	}
+	r.activity.refused(e)
 	r.notePriority(e)
 	if r.log == nil {
 		return
