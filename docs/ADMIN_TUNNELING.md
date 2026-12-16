@@ -1184,6 +1184,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_TLS_CERT` / `CCB_CARRIER_TLS_KEY` | the certificate for that endpoint |
 | `CCB_OUTBOUND_PROXY` | enable relaying tunneled nodes' outbound connections |
 | `CCB_OUTBOUND_TARGET_ALLOWLIST` | what those connections may reach — deny by default |
+| `CCB_VPN_EXIT` / `CCB_VPN_TARGET_ALLOWLIST` | carry the traffic of jobs on tunneled hosts, and where it may go; see [JOB_VPN.md](JOB_VPN.md) |
 | `CCB_SESSION_CACHE_FILE` | keeps registrations across a restart, so an inside broker gets its id back and the contacts it handed out keep working (§4.2) |
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_MAX_SESSIONS` | concurrent tunnels, one per glidein broker (32768) |
@@ -1231,6 +1232,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_READY_TIMEOUT` | seconds to wait for the tunnel before reporting ready (120) |
 | `CCB_TUNNEL_READY_FILE` | written once registered; a barrier for wrappers outside the master. Holds the tunnel contacts, space-separated, and is rewritten when one changes |
 | `CCB_OUTBOUND_PROXY` | enable relaying the local daemons' outbound connections |
+| `CCB_VPN_SOCKET` / `CCB_VPN_USERS` / `CCB_VPN_DNS` / `CCB_VPN_MAX_SESSIONS` / `CCB_VPN_MAX_SESSIONS_PER_USER` / `CCB_VPN_MAX_FLOWS` | give jobs on the node a network through the tunnel (off); see [JOB_VPN.md](JOB_VPN.md) |
 | `CCB_LISTEN` | the config spelling of `-listen`. Needed in a *staged* broker's configuration, which is the only channel to a process on a host you do not install on, and where the default `:9618` usually collides (§4.6) |
 | `CCB_PUBLIC` | the config spelling of `-public` |
 

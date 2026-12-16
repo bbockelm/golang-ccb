@@ -72,6 +72,11 @@ publishes in the collector ad, so a query written for one reads the other.
 | `CCBOutboundSessions` | counter | Relays of `CCB_PROXY_CONNECT`s. Also counted in `CCBStreamingSessions`. |
 | `CCBOutboundActive` | gauge | Relays of `CCB_PROXY_CONNECT`s running now. |
 | `CCBCarriersConnected` | gauge | Inside brokers attached over a carrier (`CCB_CARRIER_LISTEN`). |
+| `CCBVPNSessions` | counter | Jobs given a network ([JOB_VPN.md](JOB_VPN.md)). Like the other `CCBVPN` attributes, published only by a broker with `CCB_VPN_SOCKET` or `CCB_VPN_EXIT`. |
+| `CCBVPNSessionsRefused` | counter | Jobs refused one: not a permitted user, over a cap, or no exit that carries job traffic. |
+| `CCBVPNSessionsActive` | gauge | Jobs with a network now. |
+| `CCBVPNFlows` | counter | Connections and UDP flows of jobs, at the broker on their host and at the exit. At the exit they also count as `CCB_PROXY_CONNECT`s. |
+| `CCBVPNFlowsFailed` | counter | Those whose destination was refused or could not be reached. |
 | `CCBPendingBytes` | gauge | Bytes held for connections and carrier pipes not yet authorized, against `CCB_LIMIT_MAX_PENDING_BYTES_TOTAL` ([RATE_LIMITS.md](RATE_LIMITS.md#bytes-held-before-authorization)). |
 | `CCBLimitRefusals` | counter | Connections and commands refused by a rate limit or cap ([RATE_LIMITS.md](RATE_LIMITS.md)). |
 | `CCBLockoutMode` | | `CCB_LIMIT_BAN_MODE` in force: `off`, `observe` or `enforce`. |

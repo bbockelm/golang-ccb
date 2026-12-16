@@ -1,0 +1,185 @@
+# A network for jobs, through the tunnel
+
+A job can have the Internet as seen from the outside broker, and nothing of the
+network its machine is on. Its container (or, without Docker, its process) gets
+one interface, a tunnel to the `htc-ccb` on the same host. That broker ends the
+job's TCP connections and UDP flows itself and sends each down its carrier to
+the outside broker, which makes the connection.
+
+```
+job -- condor0 -- htc-ccb on the host == one carrier == outside htc-ccb -- Internet
+```
+
+The tunnel is the only interface the job has. When the broker or the carrier is
+down the job has no network, not another one.
+
+This page takes the two brokers of [ADMIN_TUNNELING.md](ADMIN_TUNNELING.md) as
+running.
+
+## 1. The exit
+
+On the outside broker:
+
+```
+CCB_OUTBOUND_PROXY = true
+CCB_VPN_EXIT       = true
+```
+
+Jobs then reach every public IPv4 address. `CCB_OUTBOUND_TARGET_ALLOWLIST` does
+not apply to them, and is still all that daemons may reach.
+
+| Knob | Meaning |
+|---|---|
+| `CCB_VPN_EXIT` | carry jobs' traffic (`false`) |
+| `CCB_VPN_TARGET_ALLOWLIST` | where jobs may connect, as IPv4 addresses and CIDR blocks. Empty, the default, is every public address |
+
+What the list does not name is refused once there is a list, and besides that:
+
+- Loopback, link-local (cloud metadata services among them), multicast and
+  broadcast addresses are always refused.
+- Private, carrier-grade NAT and other special-purpose addresses are refused
+  unless an entry lies inside such a range: `10.3.0.0/16` allows it,
+  `0.0.0.0/0` does not.
+- The broker's own addresses are refused unless an entry is exactly that
+  address.
+
+An entry that does not parse stops the broker from starting. A name cannot be
+an entry: the exit sees addresses only.
+
+Any peer authorized to use the broker as an outbound proxy (`ALLOW_DAEMON`) can
+send it jobs' traffic. An outside broker without `CCB_VPN_EXIT`, or too old to
+have it, refuses that traffic, and jobs are told so when they start.
+
+A tunnel whose broker is not authorized is limited to
+`CCB_CARRIER_MAX_UNAUTHORIZED_STREAMS` connections and closed after
+`CCB_CARRIER_PIPE_PROBATION`, so the two brokers must authenticate.
+
+## 2. The broker on the jobs' host
+
+```
+CCB_OUTBOUND_NEXT_HOP = wss://ccb.example.org:443/ccb/tunnel
+CCB_VPN_SOCKET        = /run/htc-ccb/vpn.sock
+```
+
+| Knob | Meaning |
+|---|---|
+| `CCB_VPN_SOCKET` | the unix socket `htc-ccb-vpn` hands interfaces to. An absolute path, in a directory made if it is missing. Unset, the default, turns all of this off |
+| `CCB_VPN_USERS` | who may use it: names, uids, or `*` (root and the broker's own user). Checked against the caller's uid, as the kernel reports it |
+| `CCB_VPN_DNS` | the resolvers jobs' names are looked up at, through the exit and over TCP: IPv4 addresses, each with an optional port (`8.8.8.8, 1.1.1.1`) |
+| `CCB_VPN_MAX_SESSIONS` | jobs, or commands under `htc-ccb-vpn exec`, at once (256) |
+| `CCB_VPN_MAX_SESSIONS_PER_USER` | the same for one uid (128) |
+| `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One whose reader has stopped can hold about 2 MiB in the broker |
+
+The broker needs no privileges for this. It needs the uids of its callers to
+mean the same to it as to them, so do not give it a user namespace of its own.
+When it runs in a container, share the socket's *directory* with it and with
+whatever uses the socket: the socket is a new file each time the broker starts.
+
+Where the exit's resolvers must be used, list them in `CCB_VPN_DNS`; at the
+exit, a resolver on a private address needs an entry in
+`CCB_VPN_TARGET_ALLOWLIST`.
+
+Without `CCB_OUTBOUND_NEXT_HOP` the broker is its own exit, and needs §1's
+knobs.
+
+## 3. Docker containers
+
+`htc-ccb-vpn plugin` is a Docker network driver named `htc-ccb-vpn`. Run one
+per host:
+
+```sh
+docker run -d --name htc-ccb-vpn --restart always \
+  --user 0 --network host \
+  --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE \
+  --device /dev/net/tun \
+  -v /run/docker/plugins:/run/docker/plugins \
+  -v /run/htc-ccb:/run/htc-ccb \
+  --entrypoint /usr/local/bin/htc-ccb-vpn \
+  ghcr.io/bbockelm/golang-ccb:latest plugin
+```
+
+The binary is static, so any other image will do too.
+
+Then make a network, once, and start containers on it:
+
+```sh
+docker network create -d htc-ccb-vpn --subnet 10.77.0.0/24 --gateway 10.77.0.1 jobs
+docker run --rm --network jobs --dns 10.77.0.1 alpine wget -qO- http://example.org/
+```
+
+`--dns` with the gateway's address is required. Without a DNS server of the
+container's own Docker looks its names up from the host, so the driver refuses
+to start it.
+
+The subnet is seen only inside the containers; change it if it hides something
+they need at the exit. The gateway is its first address. Containers on one
+network cannot reach each other, and ports cannot be published.
+
+What happens when something restarts:
+
+| | |
+|---|---|
+| the broker | running containers get their network back when it returns; connections are lost. Until then no container starts on the network |
+| the plugin | containers running at the time lose their network until they are restarted. Networks remain |
+| Docker, with `live-restore` | nothing |
+| Docker, without it | containers with a restart policy come back, once the plugin has |
+
+| Flag | Environment | Default |
+|---|---|---|
+| `-socket` | `HTC_CCB_VPN_SOCKET` | `/run/htc-ccb/vpn.sock` |
+| `-plugin-socket` | `HTC_CCB_VPN_PLUGIN_SOCKET` | `/run/docker/plugins/htc-ccb-vpn.sock` |
+
+## 4. One command, without Docker
+
+```sh
+htc-ccb-vpn exec -- curl https://example.org/
+```
+
+runs a command in a network namespace of its own with the tunnel in it, as the
+user who ran it and with no capabilities. It needs no privileges, but it does
+need:
+
+- `/dev/net/tun`, openable by the user;
+- a kernel that lets users make user namespaces. Ubuntu 24.04 does not by
+  default: set `kernel.apparmor_restrict_unprivileged_userns = 0`, or give the
+  binary an AppArmor profile that allows `userns`;
+- inside a Docker container, `--device /dev/net/tun` and seccomp and AppArmor
+  profiles that allow `unshare` and `mount`. Docker's defaults do not;
+- the user named in the broker's `CCB_VPN_USERS`.
+
+When any of it is missing the command is not run and the status is 125. It is
+126 if the command cannot be executed, 127 if there is none, 128 + N if signal
+N killed it, and otherwise the command's own.
+
+The session ends with the command. Processes it leaves behind have no network.
+If the broker stops, the command loses its network for good.
+
+`-label TEXT` (`HTC_CCB_VPN_LABEL`) is what the broker's log calls the session.
+A command whose only argument is `-classad`, which is how HTCondor asks a file
+transfer plugin to describe itself, is run with no network and without asking
+the broker.
+
+Files are not hidden from the command, only the network. The sockets of the
+host's own resolvers (systemd-resolved, nscd, Avahi, D-Bus) are, as names would
+be looked up through them from the host.
+
+## 5. What is carried
+
+TCP and UDP over IPv4. There is no IPv6 and no ICMP beyond the gateway, so
+`ping` works only on the gateway. Incoming connections are not carried.
+
+A connection the exit refuses or cannot make fails in the job as it would on an
+ordinary network: refused, or unreachable.
+
+Names are answered at the gateway, whatever protocol they are asked over. Only
+IPv4 addresses are given out; a question for an IPv6 address gets an empty
+answer.
+
+`http_proxy` and the like naming a proxy on the host's network do not work in a
+job, as that network is not there.
+
+## 6. Watching it
+
+Each session is logged by the broker when it starts and ends, with the user and
+label. `CCBVPNSessions`, `CCBVPNFlows` and the rest are in the broker's ad
+([MONITORING.md](MONITORING.md#htc-ccbs-own)).
