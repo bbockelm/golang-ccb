@@ -423,6 +423,11 @@ func (l *MuxListener) acceptPipes() {
 		if err != nil {
 			return // inner closed or fatal
 		}
+		if sp, ok := pipe.(StreamPipe); ok {
+			l.wg.Add(1)
+			go l.acceptStreams(pipeSession{sp}, pipe, l.nextPipe.Add(1), nil)
+			continue
+		}
 		// yamux reads through the meter while the pipe's peer must still
 		// be authorized.
 		var m *meter
@@ -439,11 +444,11 @@ func (l *MuxListener) acceptPipes() {
 			continue
 		}
 		l.wg.Add(1)
-		go l.acceptStreams(sess, pipe, l.nextPipe.Add(1), m)
+		go l.acceptStreams(yamuxSession{sess}, pipe, l.nextPipe.Add(1), m)
 	}
 }
 
-func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID uint64, m *meter) {
+func (l *MuxListener) acceptStreams(sess session, pipe net.Conn, pipeID uint64, m *meter) {
 	defer l.wg.Done()
 	defer sess.Close()
 	// The listener's Close ends the session, which nothing else would.
@@ -544,7 +549,7 @@ func (r *meteredReader) Read(p []byte) (int, error) {
 // cap: each is closed and drained until its peer closes it too.
 type refusedStreams struct {
 	l        *MuxListener
-	sess     *yamux.Session
+	sess     session
 	pipe     net.Conn
 	state    *pipeState
 	draining atomic.Int32
@@ -552,7 +557,7 @@ type refusedStreams struct {
 	overrun  sync.Once
 }
 
-func (r *refusedStreams) refuse(raw *yamux.Stream) {
+func (r *refusedStreams) refuse(raw Stream) {
 	_ = raw.Close()
 	if m := r.state.meter; m != nil {
 		m.closedLocally(raw.StreamID())
@@ -565,7 +570,7 @@ func (r *refusedStreams) refuse(raw *yamux.Stream) {
 	go r.drain(raw)
 }
 
-func (r *refusedStreams) drain(raw *yamux.Stream) {
+func (r *refusedStreams) drain(raw Stream) {
 	defer r.l.wg.Done()
 	defer func() {
 		r.draining.Add(-1)
@@ -651,11 +656,12 @@ func (l *MuxListener) Close() error {
 
 func (l *MuxListener) Addr() net.Addr { return l.inner.Addr() }
 
-// MuxDialer holds one yamux client session over a single carrier pipe. Each Open
-// yields a fresh logical connection (a yamux stream) to the outside CCB.
+// MuxDialer holds one yamux client session over a single carrier pipe, or the
+// pipe itself when it is a StreamPipe. Each Open yields a fresh logical
+// connection (a stream) to the outside CCB.
 type MuxDialer struct {
 	pipe net.Conn
-	sess *yamux.Session
+	sess session
 }
 
 // NewMuxDialer wraps an already-established carrier pipe in a yamux client. It
@@ -665,25 +671,32 @@ func NewMuxDialer(pipe net.Conn) (*MuxDialer, error) {
 }
 
 // NewMuxDialerKeepalive is NewMuxDialer with an explicit keepalive interval;
-// 0 uses DefaultKeepalive.
+// 0 uses DefaultKeepalive. A StreamPipe keeps itself alive, and keepalive is
+// not used.
 func NewMuxDialerKeepalive(pipe net.Conn, keepalive time.Duration) (*MuxDialer, error) {
+	if sp, ok := pipe.(StreamPipe); ok {
+		return &MuxDialer{pipe: pipe, sess: pipeSession{sp}}, nil
+	}
 	sess, err := yamux.Client(pipe, yamuxConfig(keepalive))
 	if err != nil {
 		return nil, err
 	}
-	return &MuxDialer{pipe: pipe, sess: sess}, nil
+	return &MuxDialer{pipe: pipe, sess: yamuxSession{sess}}, nil
 }
 
 // Open starts a new logical connection over the shared pipe. The ctx bounds only
 // the stream-open handshake; the returned conn outlives it.
 func (d *MuxDialer) Open(ctx context.Context) (net.Conn, error) {
+	if ps, ok := d.sess.(pipeSession); ok {
+		return ps.OpenStream(ctx)
+	}
 	type res struct {
 		st  net.Conn
 		err error
 	}
 	ch := make(chan res, 1)
 	go func() {
-		st, err := d.sess.OpenStream()
+		st, err := d.sess.OpenStream(ctx)
 		if err != nil {
 			ch <- res{nil, err}
 			return
