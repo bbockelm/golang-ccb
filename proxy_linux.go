@@ -41,19 +41,27 @@ func awaitBytes(raw interface {
 }) (int64, error) {
 	want := int64(1)
 	err := raw.Read(func(fd uintptr) bool {
-		if n, err := unix.IoctlGetInt(int(fd), unix.TIOCINQ); err != nil {
-			want = spliceChunk
-			return true
-		} else if n > 0 {
-			want = int64(min(n, spliceChunk))
-			return true
+		for {
+			n, err := unix.IoctlGetInt(int(fd), unix.TIOCINQ)
+			if err != nil {
+				want = spliceChunk
+				return true
+			}
+			if n > 0 {
+				want = int64(min(n, spliceChunk))
+				return true
+			}
+			// None, which is also what the end of the stream looks like.
+			// Waiting is safe only once the kernel has said there is nothing
+			// to wait for yet: the poller reports the end once, and may
+			// already have.
+			var b [1]byte
+			n, _, err = unix.Recvfrom(int(fd), b[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
+			if n <= 0 || err != nil {
+				return !errors.Is(err, unix.EAGAIN)
+			}
+			// Some arrived in between: ask again how many.
 		}
-		// None, which is also what the end of the stream looks like. Waiting
-		// is safe only once the kernel has said there is nothing to wait for
-		// yet: the poller reports the end once, and may already have.
-		var b [1]byte
-		_, _, err := unix.Recvfrom(int(fd), b[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-		return !errors.Is(err, unix.EAGAIN)
 	})
 	return want, err
 }
