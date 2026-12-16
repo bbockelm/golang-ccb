@@ -215,10 +215,10 @@ func TestNoOverrunOnceAuthorized(t *testing.T) {
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
-		_, _ = refused.Write(make([]byte, 16*overrunBytes))
+		_, _ = refused.Write(make([]byte, 4*streamWindow))
 	}()
 	// The write completes only once the broker has read most of it: it is
-	// four times yamux's 256 KiB window.
+	// four times the stream's window.
 	<-written
 	_ = refused.Close()
 	b.stream(t, d) // the pipe still carries new streams

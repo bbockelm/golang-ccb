@@ -407,9 +407,10 @@ const (
 	// session limit.
 	DefaultMaxUnauthorized = 1024
 	// DefaultUnauthReadLimit bounds one inbound message when the upgrade
-	// carries no credential. yamux's default stream window is 256 KiB and a
-	// frame payload cannot exceed the window, so this is ample headroom while
-	// still bounding per-connection buffer growth.
+	// carries no credential. A yamux frame is a message, and what a peer sends
+	// before it is authorized is CEDAR's handshake, a few KiB at a time, so
+	// this is ample headroom while still bounding per-connection buffer
+	// growth.
 	DefaultUnauthReadLimit = 1 << 20
 	// DefaultReadHeaderTimeout bounds how long a peer may take to send its
 	// request headers.

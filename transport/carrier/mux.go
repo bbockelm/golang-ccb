@@ -46,11 +46,20 @@ func PingWait(keepalive time.Duration) time.Duration {
 	return yamuxConfig(keepalive).ConnectionWriteTimeout
 }
 
+// streamWindow is how much of one stream may be on its way to this end, or
+// held here unread. It is the most one stream can carry in a round trip:
+// yamux's default of 256 KiB holds a file transfer to about 10 MB/s over 20 ms.
+// It is also what a stream whose reader has stopped can cost in memory, which
+// is why it is not larger. Each end sets its own, and any yamux peer uses what
+// it is given.
+const streamWindow = 1 << 20
+
 // yamuxConfig returns a yamux config with logging silenced and the keepalive
 // interval set. keepalive <= 0 uses DefaultKeepalive.
 func yamuxConfig(keepalive time.Duration) *yamux.Config {
 	c := yamux.DefaultConfig()
 	c.LogOutput = io.Discard
+	c.MaxStreamWindowSize = streamWindow
 	if keepalive <= 0 {
 		keepalive = DefaultKeepalive
 	}
