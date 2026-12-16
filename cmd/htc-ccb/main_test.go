@@ -269,14 +269,15 @@ func TestPolicyReloadWithoutRestart(t *testing.T) {
 }
 
 // TestAuditJournalOverAuditRead: with a journal configured, a command the
-// broker refuses is recorded in it, and a DAEMON identity reads it back over
-// AUDIT_READ; a READ identity is refused the read.
+// broker refuses is recorded in it, and an identity ALLOW_AUDIT names reads it
+// back over AUDIT_READ; one with READ or DAEMON alone is refused.
 func TestAuditJournalOverAuditRead(t *testing.T) {
 	b := startTestBroker(t, map[string]string{
 		"LOG":                  t.TempDir(),
 		"AUDIT_FLUSH_INTERVAL": "0",
 		"ALLOW_READ":           "*",
-		"ALLOW_DAEMON":         "reader@pool",
+		"ALLOW_DAEMON":         "node@pool",
+		"ALLOW_AUDIT":          "reader@pool",
 	})
 	if b.reconfig(b.as("mallory@pool")) {
 		t.Fatal("DC_RECONFIG as mallory@pool ran, want refused")
@@ -304,10 +305,12 @@ func TestAuditJournalOverAuditRead(t *testing.T) {
 		t.Fatalf("reading the journal over AUDIT_READ: %v; want the refused DC_RECONFIG", err)
 	}
 
-	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := audit.ReadRemote(ctx, b.addr, b.as("alice@pool"), audit.ReadRequest{FromSeq: 1}, audit.ReadCallbacks{}); err == nil {
-		t.Fatal("AUDIT_READ as alice@pool (READ) succeeded, want refused")
+	for _, user := range []string{"alice@pool", "node@pool"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := audit.ReadRemote(ctx, b.addr, b.as(user), audit.ReadRequest{FromSeq: 1}, audit.ReadCallbacks{}); !errors.Is(err, audit.ErrReadRefused) {
+			t.Errorf("AUDIT_READ as %s: error %v, want ErrReadRefused", user, err)
+		}
 	}
 }
 
