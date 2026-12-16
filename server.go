@@ -10,10 +10,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -1200,30 +1202,31 @@ func (s *Server) handleRegister(ctx context.Context, c *cedarserver.Conn) error 
 	// The command is answered; the registration it opened lives for days, and
 	// a span is exported only when it ends.
 	c.FinishTrace()
-	s.log.Info("target registered", "ccbid", contact, "name", name)
+	s.log.Info("target registered", "ccbid", contact, "name", name, "remote", c.RemoteAddr)
 
 	// Service the persistent socket until it drops.
-	s.serveTarget(ctx, t)
-	if s.removeTarget(t) {
-		s.log.Info("target deregistered", "ccbid", contact, "name", name)
-	} else {
-		s.log.Info("target's previous connection closed", "ccbid", contact, "name", name)
+	reason := dropReason(ctx, s.serveTarget(ctx, t))
+	ended := "target deregistered"
+	if !s.removeTarget(t) {
+		ended = "target's previous connection closed"
 	}
+	s.log.Info(ended, "ccbid", contact, "name", name, "remote", c.RemoteAddr,
+		"connected_for", time.Since(t.registeredAt).Round(time.Second), "reason", reason)
 	return nil
 }
 
 // serveTarget reads result reports and heartbeats from a target's persistent
-// connection until it errors. If TargetIdleTimeout is set, a target that sends
+// connection until it errors, and returns that error. If TargetIdleTimeout is set, a target that sends
 // nothing (not even a heartbeat) for that long is reaped -- the goroutine-per-
 // target equivalent of the C++ CCB's polling reap of a silently-dead target
 // (e.g. a network partition with no TCP RST), so its registration does not leak.
-func (s *Server) serveTarget(ctx context.Context, t *target) {
+func (s *Server) serveTarget(ctx context.Context, t *target) error {
 	for {
 		// Pace a daemon that talks too much by reading from it more slowly:
 		// TCP pushes back on it, and nothing it sent is lost.
 		if ml := t.lim.Load().message; ml != nil {
 			if err := ml.Wait(ctx); err != nil {
-				return
+				return err
 			}
 		}
 		if s.cfg.TargetIdleTimeout > 0 {
@@ -1231,13 +1234,7 @@ func (s *Server) serveTarget(ctx context.Context, t *target) {
 		}
 		ad, err := ccb.ReadControlAd(ctx, t.stream)
 		if err != nil {
-			if s.cfg.TargetIdleTimeout > 0 {
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() {
-					s.log.Info("target reaped: idle past TargetIdleTimeout", "ccbid", t.id, "name", t.name)
-				}
-			}
-			return
+			return err
 		}
 		t.lastHeard.Store(time.Now().UnixNano())
 		if cmd, ok := ccb.AdInt(ad, ccb.AttrCommand); ok && int(cmd) == ccb.CommandAlive {
@@ -1248,6 +1245,28 @@ func (s *Server) serveTarget(ctx context.Context, t *target) {
 		// Otherwise a result report for a standard-mode request.
 		s.deliverResult(ad)
 	}
+}
+
+// dropReason says in a log line why a target's connection ended, given the
+// error serveTarget returned.
+func dropReason(ctx context.Context, err error) string {
+	switch {
+	case ctx.Err() != nil:
+		return "broker stopping"
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return "idle past TargetIdleTimeout"
+	case errors.Is(err, syscall.ETIMEDOUT):
+		// TCP keepalive or retransmission: the path is gone, not the daemon's
+		// heartbeat.
+		return "connection timed out"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(err, io.EOF):
+		return "closed by the other end"
+	case errors.Is(err, net.ErrClosed):
+		return "closed by the broker"
+	}
+	return err.Error()
 }
 
 // deliverResult routes a target's result report to the waiting requester.

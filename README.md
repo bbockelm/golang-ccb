@@ -204,7 +204,13 @@ peers cannot dial that, and you want `-public`.
 **Daemons are registering.** One line per target:
 
 ```
-target registered  ccbid="ccb.example.org:9618#42" name=slot1@node042.hpc.example
+target registered  ccbid="ccb.example.org:9618#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112
+```
+
+and one when its connection ends, with the reason:
+
+```
+target deregistered  ccbid="ccb.example.org:9618#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112 connected_for=3h12m4s reason="connection reset"
 ```
 
 A `register denied` warning, carrying the remote address and the reason, means
