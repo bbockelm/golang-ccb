@@ -65,11 +65,6 @@ const (
 	// One past it is dropped, and its sender asks again.
 	maxLookups = 64
 
-	// flowBuffer is what one flow may hold in the stack in each direction.
-	// The job's kernel is the only other end, a few microseconds away, so it
-	// need hold only what the relay is slow to take.
-	flowBuffer = 512 << 10
-
 	// timeWait is short because packets on the interface cannot be late.
 	timeWait = 5 * time.Second
 )
@@ -177,15 +172,20 @@ func (sess *session) local(a netip.Addr) bool {
 	return sess.plan.Address.Contains(a) || a.IsMulticast() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255})
 }
 
-// takeFlow counts a flow against the session's cap.
+// takeFlow counts a flow against the session's cap and the memory of all. It
+// is released once nothing is held for the flow any more.
 func (sess *session) takeFlow() (release func(), ok bool) {
-	if sess.flows.Add(1) > int64(sess.srv.cfg.MaxFlows) {
+	n := sess.flows.Add(1)
+	if n > int64(sess.srv.cfg.MaxFlows) || !sess.srv.memory.take(n-1) {
 		sess.flows.Add(-1)
 		sess.flowsRefused.Add(1)
 		return nil, false
 	}
 	sess.flowsOpened.Add(1)
-	return func() { sess.flows.Add(-1) }, true
+	return func() {
+		sess.srv.memory.give()
+		sess.flows.Add(-1)
+	}, true
 }
 
 // openTCP handles a SYN, on a goroutine of its own. The job's connect succeeds
@@ -204,6 +204,12 @@ func (sess *session) openTCP(r *tcp.ForwarderRequest) {
 	}
 	defer release()
 	answered := false
+	var conn *tcpConn
+	defer func() {
+		if conn != nil {
+			conn.drain(sess.ctx)
+		}
+	}()
 	accept := func() (net.Conn, error) {
 		answered = true
 		var wq waiter.Queue
@@ -213,7 +219,8 @@ func (sess *session) openTCP(r *tcp.ForwarderRequest) {
 			return nil, fmt.Errorf("the job's end of the connection: %s", terr)
 		}
 		r.Complete(false)
-		return gonet.NewTCPConn(&wq, ep), nil
+		conn = newTCPConn(&wq, ep)
+		return conn, nil
 	}
 	if dns {
 		if c, err := accept(); err == nil {
@@ -255,8 +262,9 @@ func (sess *session) openUDP(r *udp.ForwarderRequest) bool {
 			sess.serveDNS(c, strayDNSIdle)
 			return
 		}
+		queued := newUDPConn(c)
 		_ = sess.srv.cfg.Network.Relay(sess.ctx, sess.flow("udp", dst), func() (net.Conn, error) {
-			return vpnwire.NewDatagramStream(c), nil
+			return vpnwire.NewDatagramStream(queued), nil
 		})
 	}()
 	return true

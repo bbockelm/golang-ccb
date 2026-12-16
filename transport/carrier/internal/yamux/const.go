@@ -52,7 +52,7 @@ var (
 	ErrTimeout = &NetError{
 		err: fmt.Errorf("i/o deadline reached"),
 
-		// Error should meet net.Error interface for timeouts for compatability
+		// Error should meet net.Error interface for timeouts for compatibility
 		// with standard library expectations, such as http servers.
 		timeout: true,
 	}

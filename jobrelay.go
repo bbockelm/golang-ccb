@@ -104,101 +104,34 @@ func relayJob(ctx context.Context, requester, target net.Conn, stats *brokerStat
 	go func() { copying.Wait(); close(copied) }()
 	counted := stats.countBytes(copied, &n.toRequester, &n.toTarget)
 
-	var st spliceStats
-	running, first := 2, ""
-	// sentAll has the ends that have sent all they had, and the other end got
-	// it.
-	sentAll := map[net.Conn]bool{}
-
-	// Once one end takes no more, what it sent before may still be on its way
-	// to the other, which is to have it before it is told. Until then what
-	// other sends goes nowhere.
-	var (
-		other     net.Conn
-		lingering <-chan time.Time
-		dropped   = make(chan error, 1)
-		otherDone bool
-	)
-	linger := func(c net.Conn) {
-		other, lingering = c, time.After(jobLinger)
-		go func() {
-			_, err := io.Copy(io.Discard, c)
-			dropped <- err
-		}()
-	}
-	// lost is that c no longer stands. It reports whether the flow is over.
-	lost := func(c, peer net.Conn) bool {
-		if !sentAll[c] {
-			return true
-		}
-		if other == nil {
-			linger(peer)
-		}
-		return other == c
-	}
-
+	f := &jobFlowState{requester: requester, target: target, n: n,
+		running: 2, sentAll: map[net.Conn]bool{}, dropped: make(chan error, 1), movedAt: start}
 	requesterGone, targetGone := goneOf(requester), goneOf(target)
-	movedAt, moved := start, int64(0)
 	poll := time.NewTicker(jobRelayPoll)
 	defer poll.Stop()
-	for over := false; !over && (running > 0 || other != nil && !otherDone); {
+	for over := false; !over && (f.running > 0 || f.other != nil && !f.otherDone); {
 		select {
 		case e := <-ends:
-			running--
-			movedAt = time.Now()
-			if first == "" {
-				first = e.side
-			}
-			st.NoHalfClose = st.NoHalfClose || e.noHalf
-			if e.err != nil && st.Err == nil {
-				st.Err, st.Side = e.err, e.side
-			}
-			switch {
-			case e.err == nil:
-				sentAll[e.src] = true
-			case !e.dstFailed:
-				over = true
-			case other == nil:
-				linger(e.src)
-			default:
-				over = other == e.dst
-			}
-		case err := <-dropped:
-			otherDone, over = true, err != nil
-		case <-lingering:
+			over = f.halfEnded(e)
+		case err := <-f.dropped:
+			f.otherDone, over = true, err != nil
+		case <-f.lingering:
 			over = true
 		case <-requesterGone:
-			requesterGone, over = nil, lost(requester, target)
+			requesterGone, over = nil, f.lost(requester, target)
 		case <-targetGone:
-			targetGone, over = nil, lost(target, requester)
+			targetGone, over = nil, f.lost(target, requester)
 		case <-ctx.Done():
 			over = true
 		case now := <-poll.C:
-			switch m := n.toRequester.Load() + n.toTarget.Load(); {
-			case m != moved:
-				moved, movedAt = m, now
-			case other != nil:
-			case tcpFailed(requester):
-				over = lost(requester, target)
-			case tcpFailed(target):
-				over = lost(target, requester)
-			case running == 1:
-				idle := jobHalfOpenIdle
-				if moved == 0 {
-					idle = jobUnusedIdle
-				}
-				if now.Sub(movedAt) >= idle {
-					st.Truncated, st.HalfOpen, st.Side = true, true, otherSide(first)
-					over = true
-				}
-			}
+			over = f.look(now)
 		}
 	}
 
 	// An end that sent all it had and got all there was is closed.
-	whole := sentAll[requester] && sentAll[target]
+	whole := f.sentAll[requester] && f.sentAll[target]
 	for _, c := range []net.Conn{requester, target} {
-		if whole || c == other && otherDone && running == 0 {
+		if whole || c == f.other && f.otherDone && f.running == 0 {
 			_ = c.Close()
 		} else {
 			reset(c)
@@ -209,11 +142,106 @@ func relayJob(ctx context.Context, requester, target net.Conn, stats *brokerStat
 	if s, ok := target.(settler); ok {
 		s.Settle()
 	}
+	st := f.st
 	if !whole && st.Err == nil && !st.Truncated {
 		st.Err, st.Side = errJobFlowCut, "relay"
 	}
 	st.ToRequester, st.ToTarget, st.Duration = n.toRequester.Load(), n.toTarget.Load(), time.Since(start)
 	return st
+}
+
+// jobFlowState is how far the relay of a job's flow has come.
+type jobFlowState struct {
+	requester, target net.Conn
+	n                 *relayBytes
+	st                spliceStats
+
+	running int    // halves
+	first   string // the half that ended first
+	// sentAll has the ends that have sent all they had, and the other end got
+	// it.
+	sentAll map[net.Conn]bool
+
+	// Once one end takes no more, what it sent before may still be on its way
+	// to the other, which is to have it before it is told. Until then what
+	// other sends goes nowhere.
+	other     net.Conn
+	lingering <-chan time.Time
+	dropped   chan error // how what other sent ended
+	otherDone bool
+
+	moved   int64 // bytes
+	movedAt time.Time
+}
+
+func (f *jobFlowState) linger(c net.Conn) {
+	f.other, f.lingering = c, time.After(jobLinger)
+	go func() {
+		_, err := io.Copy(io.Discard, c)
+		f.dropped <- err
+	}()
+}
+
+// halfEnded takes the end of one half, and reports whether the flow is over.
+func (f *jobFlowState) halfEnded(e jobHalfEnd) (over bool) {
+	f.running--
+	f.movedAt = time.Now()
+	if f.first == "" {
+		f.first = e.side
+	}
+	f.st.NoHalfClose = f.st.NoHalfClose || e.noHalf
+	if e.err != nil && f.st.Err == nil {
+		f.st.Err, f.st.Side = e.err, e.side
+	}
+	switch {
+	case e.err == nil:
+		f.sentAll[e.src] = true
+		return false
+	case !e.dstFailed:
+		return true
+	case f.other == nil:
+		f.linger(e.src)
+		return false
+	}
+	return f.other == e.dst
+}
+
+// lost is that c no longer stands. It reports whether the flow is over.
+func (f *jobFlowState) lost(c, peer net.Conn) (over bool) {
+	if !f.sentAll[c] {
+		return true
+	}
+	if f.other == nil {
+		f.linger(peer)
+	}
+	return f.other == c
+}
+
+// look is for what nothing tells of. It reports whether the flow is over.
+func (f *jobFlowState) look(now time.Time) (over bool) {
+	if m := f.n.toRequester.Load() + f.n.toTarget.Load(); m != f.moved {
+		f.moved, f.movedAt = m, now
+		return false
+	}
+	switch {
+	case f.other != nil:
+		return false
+	case tcpFailed(f.requester):
+		return f.lost(f.requester, f.target)
+	case tcpFailed(f.target):
+		return f.lost(f.target, f.requester)
+	case f.running != 1:
+		return false
+	}
+	idle := jobHalfOpenIdle
+	if f.moved == 0 {
+		idle = jobUnusedIdle
+	}
+	if now.Sub(f.movedAt) < idle {
+		return false
+	}
+	f.st.Truncated, f.st.HalfOpen, f.st.Side = true, true, otherSide(f.first)
+	return true
 }
 
 // jobHalfEnd is how one direction of a job's flow ended.

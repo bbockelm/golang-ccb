@@ -105,6 +105,7 @@ func (v *vpnSocket) configure(cfg *config.Config, log *logging.Logger) error {
 		MaxSessions:        configInt(cfg, "CCB_VPN_MAX_SESSIONS", vpn.DefaultMaxSessions),
 		MaxSessionsPerUser: configInt(cfg, "CCB_VPN_MAX_SESSIONS_PER_USER", vpn.DefaultMaxSessionsPerUser),
 		MaxFlows:           configInt(cfg, "CCB_VPN_MAX_FLOWS", vpn.DefaultMaxFlows),
+		MaxMemory:          int64(configInt(cfg, "CCB_VPN_MAX_MEMORY", vpn.DefaultMaxMemory>>20)) << 20,
 	}
 	return nil
 }

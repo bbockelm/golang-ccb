@@ -74,7 +74,7 @@ replaced. 0 means no limit, for rates and caps alike.
 | Unanswered requests to one daemon | 100 | |
 | Control messages from one daemon | 50/s, burst 500 | Heartbeats come every 20 minutes and results one per request, so only a broken daemon reaches it. |
 | Relayed connections, broker-wide | descriptor limit ÷ 4 | A relay holds two descriptors. This leaves half the descriptors for registrations and new connections, so a relay flood cannot stop the broker accepting. |
-| Jobs' flows, all together | 500/s, burst 2000; 4096 at once | Opening one costs about a millisecond of CPU, and one that is backed up holds up to 1 MiB. See [Jobs' flows](#jobs-flows). |
+| Jobs' flows, all together | 500/s, burst 2000; 4096 at once | Opening one costs about a millisecond of CPU, and one that is backed up holds 256 KiB, besides up to 32 MiB more for all of one tunnel. See [Jobs' flows](#jobs-flows). |
 | Queue wait | 5 s | Smooths a burst into the configured rate instead of refusing most of it. |
 | HTTPS carrier sessions per source | For a block not known, 4 at first and at most 64; for a known one, a fair share once the HTTPS limit is three quarters full | An HTTPS session costs more than a WebSocket one, and is the fallback for the few nodes that cannot upgrade. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | Share of blocks not known, past three quarters of a shared limit | 15% | Leaves the pool's own blocks most of a limit a flood fills. See [Automatic admission priorities](#automatic-admission-priorities). |

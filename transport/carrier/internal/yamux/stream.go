@@ -138,7 +138,7 @@ START:
 
 	// Send a window update potentially
 	err = s.sendWindowUpdate()
-	if err == ErrSessionShutdown {
+	if errors.Is(err, ErrSessionShutdown) {
 		err = nil
 	}
 	return n, err
@@ -229,7 +229,7 @@ START:
 	}
 
 	// Reduce our send window
-	atomic.AddUint32(&s.sendWindow, ^uint32(max-1))
+	atomic.AddUint32(&s.sendWindow, ^(max - 1))
 
 	// Unlock
 	return int(max), err

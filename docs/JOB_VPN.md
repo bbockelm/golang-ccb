@@ -119,7 +119,8 @@ CCB_VPN_SOCKET        = /run/htc-ccb/vpn.sock
 | `CCB_VPN_DNS` | the resolvers jobs' names are looked up at, through the exit and over TCP: IPv4 addresses, each with an optional port (`8.8.8.8, 1.1.1.1`) |
 | `CCB_VPN_MAX_SESSIONS` | jobs, or commands under `htc-ccb-vpn exec`, at once (256) |
 | `CCB_VPN_MAX_SESSIONS_PER_USER` | the same for one uid (128) |
-| `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One whose reader has stopped can hold about 2 MiB in the broker |
+| `CCB_VPN_MAX_FLOWS` | connections of one job at once (256). One that has ended counts until the job has taken all that came over it |
+| `CCB_VPN_MAX_MEMORY` | MiB the connections of all jobs may hold in the broker (2048). Each counts as 768 KiB, and past half of the whole a job gets no more than an equal part. A connection past it is refused |
 
 The broker needs no privileges for this. It needs the uids of its callers to
 mean the same to it as to them, so do not give it a user namespace of its own.
@@ -221,6 +222,11 @@ TCP and UDP over IPv4. There is no IPv6 and no ICMP beyond the gateway, so
 
 A connection the exit refuses or cannot make fails in the job as it would on an
 ordinary network: refused, or unreachable.
+
+One side of a connection may finish sending and the other go on for as long as
+it likes. Once one has, the connection is reset when nothing has moved for an
+hour, or for two minutes if nothing ever did. A reset by either end reaches the
+other as a reset.
 
 Names are answered at the gateway, whatever protocol they are asked over. Only
 IPv4 addresses are given out; a question for an IPv6 address gets an empty

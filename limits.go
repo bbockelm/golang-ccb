@@ -349,8 +349,8 @@ var DefaultPipeChurn = Rate{PerSecond: 50, Burst: 2000}
 
 // Defaults for jobs' flows. Opening one costs the broker about a millisecond
 // of CPU and an audit record, so 500 a second leave it most of a processor. One
-// that a stalled destination backs up holds up to 1 MiB (the carrier's stream
-// window), so 4096 hold at most 4 GiB.
+// that a stalled destination backs up holds 256 KiB (the carrier's stream
+// window), so 4096 hold about 1 GiB, and up to 32 MiB more for each carrier.
 var DefaultJobFlow = Rate{PerSecond: 500, Burst: 2000}
 
 const DefaultMaxJobFlows = 4096

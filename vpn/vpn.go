@@ -36,6 +36,7 @@ const (
 	DefaultMaxSessions        = 256
 	DefaultMaxSessionsPerUser = 128
 	DefaultMaxFlows           = 256
+	DefaultMaxMemory          = 2 << 30
 )
 
 // Network is where jobs' flows go: a *ccbserver.JobNetwork.
@@ -59,7 +60,10 @@ type Config struct {
 	// of one user, and MaxFlows the connections open at once in one session.
 	// 0 means the default.
 	MaxSessions, MaxSessionsPerUser, MaxFlows int
-	Logger                                    *slog.Logger
+	// MaxMemory is how many bytes the connections of all sessions may hold
+	// together, at flowMemory each. 0 means the default.
+	MaxMemory int64
+	Logger    *slog.Logger
 
 	openTun func(fd int) (tun, error)             // for tests
 	peerUID func(c syscallConner) (uint32, error) // for tests
@@ -70,6 +74,8 @@ type Server struct {
 	cfg Config
 	log *slog.Logger
 	dns *resolver
+
+	memory memory
 
 	mu       sync.Mutex
 	sessions int
@@ -90,6 +96,9 @@ func New(cfg Config) (*Server, error) {
 			*p = def
 		}
 	}
+	if cfg.MaxMemory <= 0 {
+		cfg.MaxMemory = DefaultMaxMemory
+	}
 	if cfg.AllowUID == nil {
 		cfg.AllowUID = func(uint32) bool { return false }
 	}
@@ -103,7 +112,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.peerUID = peerUID
 	}
 	return &Server{cfg: cfg, log: cfg.Logger, dns: newResolver(cfg.Network.Dial, cfg.Resolvers),
-		perUser: map[uint32]int{}}, nil
+		memory: memory{max: cfg.MaxMemory}, perUser: map[uint32]int{}}, nil
 }
 
 // How long a client has to send its hello, and the exit to say that it carries
@@ -191,11 +200,13 @@ func (s *Server) admit(uid uint32) (release func(), err error) {
 		return nil, fmt.Errorf("user %d has %d VPN sessions open, the most one user may", uid, s.perUser[uid])
 	}
 	s.sessions++
+	s.memory.session(1)
 	s.perUser[uid]++
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.sessions--
+		s.memory.session(-1)
 		if s.perUser[uid]--; s.perUser[uid] == 0 {
 			delete(s.perUser, uid)
 		}

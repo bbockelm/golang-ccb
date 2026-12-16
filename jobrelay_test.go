@@ -184,7 +184,7 @@ func wantRead(t *testing.T, who string, c net.Conn, want string) {
 func wantEnd(t *testing.T, who string, c net.Conn, reset bool) {
 	t.Helper()
 	n, err := c.Read(make([]byte, 1))
-	if n != 0 || err == nil || (err != io.EOF) != reset {
+	if n != 0 || err == nil || errors.Is(err, io.EOF) == reset {
 		t.Errorf("%s read %d bytes, %v; a reset is %v", who, n, err, reset)
 	}
 }
