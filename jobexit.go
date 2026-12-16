@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -104,7 +103,6 @@ func jobExitAnswer(x JobExit) (net.Conn, error) {
 		defer func() { _ = far.Close() }()
 		_ = far.SetDeadline(time.Now().Add(10 * time.Second))
 		_, _ = far.Write(msg)
-		_, _ = io.Copy(io.Discard, far)
 	}()
 	return near, nil
 }

@@ -68,17 +68,19 @@ A tunnel whose broker is not authorized is limited to
 ### What jobs may use of it
 
 Jobs' connections are counted apart from the pool's own, and get at most half of
-any broker-wide limit on relays, proxy requests or bandwidth. Within that:
+any broker-wide limit on relays or proxy requests. Within that:
 
 | Knob | Meaning |
 |---|---|
 | `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | connections jobs open per second, all jobs together (500, burst 2000) |
 | `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | connections jobs have open at once (4096, or half of `CCB_LIMIT_MAX_SPLICES_TOTAL` if that is less) |
-| `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | bytes per second, both directions together (no limit but half of `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`, if that is set) |
+| `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | bytes per second, both directions together (no limit) |
 
-Set the bandwidth: without either knob jobs can fill the broker's link. The same
-limits apply on the jobs' host, to the jobs there. `CCB_LIMIT_ENABLE = false`
-turns them all off. See [RATE_LIMITS.md](RATE_LIMITS.md#jobs-flows).
+Jobs' bytes also count against `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`. With that set
+and no limit of their own, jobs can use all of it; with neither, all of the
+broker's link. The same limits apply on the jobs' host, to the jobs there.
+`CCB_LIMIT_ENABLE = false` turns them all off. See
+[RATE_LIMITS.md](RATE_LIMITS.md#jobs-flows).
 
 ## 2. The broker on the jobs' host
 

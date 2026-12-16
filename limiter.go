@@ -177,9 +177,9 @@ type endpoint struct {
 
 // forJob is the endpoint as an end of a job's flow. The broker that carries
 // jobs' flows also carries the pool's own connections, so the two are counted
-// apart: a source's or a class's limits apply to each separately, and of what
-// the whole broker may do, jobs may use at most half (jobRate, jobCap). No
-// endpoint is exempt: the peer is another broker, and the flow a stranger's.
+// apart: a source's or a class's limits apply to each separately, and of the
+// connections the whole broker may open or hold, jobs may have at most half
+// (jobRate, jobCap). No endpoint is exempt: the peer is another broker, and the flow a stranger's.
 func (ep endpoint) forJob() endpoint {
 	if ep.exempt {
 		ep = endpoint{noSource: true}
@@ -590,33 +590,26 @@ func totalRate(t *TotalLimits, kind limitKind) Rate {
 }
 
 // jobRate is what jobs' flows may use of the broker's rate for kind: what is
-// set for them, and at most half of the whole.
+// set for them and, of the flows opened, at most half of the whole.
 func jobRate(t *TotalLimits, kind limitKind) Rate {
-	var own Rate
 	switch kind {
-	case kindProxyConnect:
-		own = t.JobFlow
 	case kindBandwidth:
-		own = t.JobBandwidth
+		return t.JobBandwidth
+	case kindProxyConnect:
+		own, whole := t.JobFlow, t.ProxyConnect
+		if !whole.Limited() {
+			return own
+		}
+		half := Rate{PerSecond: whole.PerSecond / 2, Burst: max(1, whole.opBurst()/2)}
+		if !own.Limited() {
+			return half
+		}
+		return Rate{PerSecond: min(own.PerSecond, half.PerSecond), Burst: min(own.opBurst(), half.Burst)}
 	}
-	whole := totalRate(t, kind)
-	if !whole.Limited() {
-		return own
-	}
-	burst, half := Rate.opBurst, Rate{PerSecond: whole.PerSecond / 2}
-	if kind == kindBandwidth {
-		burst = Rate.byteBurst
-		half.Burst = max(minBandwidthBurst, burst(whole)/2)
-	} else {
-		half.Burst = max(1, burst(whole)/2)
-	}
-	if !own.Limited() {
-		return half
-	}
-	return Rate{PerSecond: min(own.PerSecond, half.PerSecond), Burst: min(burst(own), half.Burst)}
+	return Rate{}
 }
 
-// jobCap is jobRate for what is held at once.
+// jobCap is jobRate for the flows held at once.
 func jobCap(t *TotalLimits, kind limitKind) int {
 	if kind != kindSplices {
 		return 0

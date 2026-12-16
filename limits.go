@@ -210,10 +210,11 @@ type TotalLimits struct {
 	Connect, Register, Request, ProxyConnect Rate
 	MaxRegistrations, MaxSplices             int
 	Bandwidth                                Rate
-	// JobFlow and JobBandwidth limit what jobs' flows do of ProxyConnect and
-	// Bandwidth, and MaxJobFlows caps what they hold of MaxSplices. Whatever
-	// they say, jobs' flows get at most half of each, so that the pool's own
-	// connections through the broker have the rest.
+	// JobFlow limits what jobs' flows do of ProxyConnect, and MaxJobFlows
+	// caps what they hold of MaxSplices. Whatever they say, jobs' flows get at
+	// most half of each, so that the pool's own connections through the broker
+	// have the rest. JobBandwidth limits what they use of Bandwidth, and is
+	// the only limit on that share.
 	JobFlow, JobBandwidth Rate
 	MaxJobFlows           int
 	// MaxPendingBytes caps the bytes held for pending connections and carrier
