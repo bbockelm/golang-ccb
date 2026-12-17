@@ -250,6 +250,15 @@ func TestEndsAsTheOtherSideDid(t *testing.T) {
 		_ = l.Close()
 		exit.CarrierListen = tunnel
 		startBroker(t, exit)
+		// The exit listens for the tunnel once it is serving; a session that
+		// came first would find no exit.
+		eventually(t, "the exit's tunnel", func() bool {
+			c, err := net.Dial("tcp", l.Addr().String())
+			if err == nil {
+				_ = c.Close()
+			}
+			return err == nil
+		})
 		local := startBroker(t, ccbserver.Config{OutboundNextHop: tunnel, OutboundNextHopSecurity: plaintext()})
 		endsAsTheOtherSideDid(t, ln, local)
 	})
