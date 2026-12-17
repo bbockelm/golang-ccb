@@ -511,9 +511,10 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, n *relayBytes, lim
 	var noHalfClose bool
 	var finishedFirst string
 
+	broken := newRelayAbort(c1, c2)
 	pipe := func(dst, src net.Conn, n *atomic.Int64, side string) {
 		defer wg.Done()
-		err := copyCounting(dst, src, n, newThrottledReader(pace, src, lims), len(lims) > 0)
+		err := copyCounting(dst, src, n, broken.reader(newThrottledReader(pace, src, lims)), len(lims) > 0)
 		if err != nil {
 			errMu.Lock()
 			if firstErr == nil {
@@ -550,6 +551,7 @@ func spliceConnsCounting(c1, c2 net.Conn, stats *brokerStats, n *relayBytes, lim
 	case <-both:
 	case <-time.After(spliceDrainGrace):
 		truncated = true
+		broken.abort()
 	}
 	_ = c1.Close()
 	_ = c2.Close()

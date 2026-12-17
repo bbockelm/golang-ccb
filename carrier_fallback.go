@@ -11,20 +11,30 @@ import (
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 	"github.com/bbockelm/golang-ccb/transport/wscarrier"
+	"github.com/bbockelm/golang-ccb/transport/wtcarrier"
 )
 
 // fallbackRetry is how long a WebSocket carrier that fell back to HTTPS keeps
 // doing so before its next dial tries the WebSocket again.
 const fallbackRetry = time.Hour
 
-// pollURL is a WebSocket carrier URL spelled for the HTTPS carrier: the same
-// endpoint, which the broker serves both on.
+// pollURL is a WebSocket or WebTransport carrier URL spelled for the HTTPS
+// carrier: the same endpoint, which the broker serves them all on.
 func pollURL(wsURL string) string {
+	wsURL = wtcarrier.WebSocketURL(wsURL)
 	if rest, ok := strings.CutPrefix(wsURL, "wss://"); ok {
 		return "https://" + rest
 	}
 	if rest, ok := strings.CutPrefix(wsURL, "ws://"); ok {
 		return "http://" + rest
+	}
+	return wsURL
+}
+
+// webTransportURL is a wss:// carrier URL spelled for the WebTransport carrier.
+func webTransportURL(wsURL string) string {
+	if rest, ok := strings.CutPrefix(wsURL, "wss://"); ok {
+		return wtcarrier.Scheme + "://" + rest
 	}
 	return wsURL
 }

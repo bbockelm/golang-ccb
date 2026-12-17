@@ -38,6 +38,7 @@ import (
 	"github.com/bbockelm/golang-ccb/internal/seldom"
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
+	"github.com/bbockelm/golang-ccb/transport/wtcarrier"
 )
 
 // Config configures a CCB Server.
@@ -198,6 +199,22 @@ type Config struct {
 	// wss). Ignored for fs: and ws://.
 	CarrierTLS *tls.Config
 
+	// CarrierWebTransport also serves the WebTransport carrier, over UDP at
+	// the address and path of a wss:// (or https://) CarrierListen, with its
+	// certificate, its credential and its limits. Off by default. Mirrors
+	// config CCB_CARRIER_WEBTRANSPORT.
+	CarrierWebTransport bool
+
+	// CarrierWebTransportConn, if set, is the already-bound UDP socket to
+	// serve it on, as CarrierInner is the TCP listener.
+	CarrierWebTransportConn net.PacketConn
+
+	// CarrierWebTransportMaxStreams is how many streams a peer may have open
+	// at once over a WebTransport carrier, on either side. 0 uses
+	// wtcarrier.DefaultMaxStreams. Mirrors config
+	// CCB_CARRIER_WEBTRANSPORT_MAX_STREAMS.
+	CarrierWebTransportMaxStreams int
+
 	// CarrierTokenVerify validates an inside CCB's bearer token for a WebSocket
 	// CarrierListen and returns an identity for logging. Required for ws/wss
 	// unless CarrierUnauthenticated is set. BearerTokenVerifier, IDTokenVerifier
@@ -301,6 +318,12 @@ type Config struct {
 	// sent -- fall back to the HTTPS request/response carrier at the same URL.
 	// Off by default. Mirrors config CCB_CARRIER_FALLBACK = https.
 	CarrierFallback bool
+
+	// CarrierWebTransportOnly keeps a wts:// carrier from falling back to the
+	// WebSocket at the same address, which it does by default. CarrierFallback
+	// lets that WebSocket fall back to HTTPS in turn. Mirrors config
+	// CCB_CARRIER_FALLBACK = none.
+	CarrierWebTransportOnly bool
 
 	// CarrierPollHold is how long the HTTPS carrier asks the far broker to hold
 	// a poll with nothing to return. 0 uses httpcarrier.DefaultHold. Mirrors
@@ -593,6 +616,9 @@ type Server struct {
 	// jobCarriers are the second carriers of hopCarriers, for jobs' traffic
 	// alone (Config.VPNOwnCarrier).
 	jobCarriers []*carrierClient
+
+	// webTransport serves the WebTransport carrier; nil when it is off.
+	webTransport atomic.Pointer[wtcarrier.Server]
 
 	// console rendezvouses a carrier that needs a person with an administrator
 	// who has attached to finish the login.

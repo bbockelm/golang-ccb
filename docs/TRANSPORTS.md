@@ -10,7 +10,8 @@ throttles live socket counts to ~1) can still tunnel:
    outside CCB, token-authenticated, optionally through a site HTTP proxy. (§3.)
    Where something in the path will not pass a WebSocket upgrade, the **HTTPS
    request/response carrier** reaches the same port with ordinary POSTs.
-   (§3.3.)
+   (§3.3.) Where UDP gets through, the **WebTransport carrier** gives each
+   connection its own QUIC stream. (§3.4.)
 2. **Filesystem tunnel** — no sockets at all between the brokers: they rendezvous
    through a shared (NFS-like) directory. (§4. The fun one.)
 3. **Command and stdio** — the pipe is a child process's stdin and stdout, so the
@@ -531,6 +532,97 @@ does not fall back. After the switch, redials use the HTTPS carrier for an
 hour; the first redial after that tries the WebSocket again. A working pipe is
 never torn down to do so. Off by default: the health check, which applies the
 same test, reports when it would help.
+
+### 3.4 The WebTransport carrier (`transport/wtcarrier`)
+
+A WebTransport session (draft-ietf-webtrans-http3) over HTTP/3, at the path of
+the `wss://` listener and on the UDP port of the same number. Its pipe
+implements `carrier.StreamPipe`: `MuxListener` and `MuxDialer` use its streams,
+one bidirectional QUIC stream per connection, opened by either side, and run no
+yamux. Everything above them is the same as for the other carriers.
+
+**Admission.** The session request is checked as a WebSocket upgrade is, by the
+same `wscarrier.Admission`: token, lockouts, rates and limits, with the same
+answers, and the pipe comes out of the same listener. Before that, every client
+proves its address with a QUIC Retry; a locked out address is refused before
+its handshake; connections without a session are bounded in number and time.
+There is no 0-RTT. Before the peer is authorized it may send 1 MiB, its streams
+are charged for in advance, and a change of address closes the pipe.
+
+**Flow control.** A stream starts with a window of 256 KiB, which grows to 8
+MiB as the round trip needs. The streams of one connection do not limit each
+other.
+
+**Congestion control** is QUIC's NewReno, for the connection as a whole.
+Streams with data to send take turns, a packet at a time. The library offers no
+priorities between them.
+
+**Health.** The client sends something every `CCB_CARRIER_KEEPALIVE` (15 s)
+when it is quiet, and asks at that interval with a datagram that fills a packet,
+which the server answers with another. Six questions in a row without an answer,
+two seconds apart, close the pipe as failed by its path. A pipe that has sent
+data and heard nothing for three seconds asks at once.
+
+**Fallback and return** are in `carrier_webtransport.go`. Attempts are made one
+after the other, not side by side: a WebSocket opened and not used counts
+against the client's address at the broker.
+
+**Measured** with `test/carrierbench`: eight bulk flows in each direction at
+1 Gbit/s with a 20 ms queue, and a small request and its answer on a flow of its
+own. "Two WebSockets" has the bulk flows on one and the small flow on the other;
+the broker opens one. "8 MiB" is the yamux stream window, which the broker has at
+256 KiB. CPU is seconds per GB, client and server.
+
+| Round trip, loss | Carrier | Mbit/s up / down | Delay, median / p99 | CPU |
+|---|---|---|---|---|
+| 20 ms, 0 | WebSocket | 639 / 640 | 25 / 31 ms | 2.1 / 2.7 |
+| | WebSocket, 8 MiB | 730 / 691 | 73 / 104 ms | 2.7 / 2.5 |
+| | two WebSockets | 649 / 648 | 22 / 27 ms | 2.3 / 2.7 |
+| | two WebSockets, 8 MiB | 733 / 729 | 29 / 42 ms | 2.7 / 2.6 |
+| | WebTransport | 904 / 882 | 32 / 33 ms | 3.5 / 3.7 |
+| 20 ms, 0.1% | WebSocket | 16 / 17 | 960 / 1495 ms | 8.7 / 7.1 |
+| | WebSocket, 8 MiB | 20 / 21 | 11.1 / 23.4 s | 6.9 / 6.1 |
+| | two WebSockets | 23 / 16 | 23 / 48 ms | 11.0 / 9.6 |
+| | two WebSockets, 8 MiB | 23 / 21 | 23 / 45 ms | 9.1 / 8.3 |
+| | WebTransport | 25 / 28 | 29 / 43 ms | 23.9 / 24.8 |
+| 80 ms, 0 | WebSocket | 202 / 202 | 82 / 87 ms | 2.4 / 2.7 |
+| | WebSocket, 8 MiB | 257 / 279 | 116 / 151 ms | 2.2 / 2.3 |
+| | two WebSockets | 201 / 202 | 82 / 88 ms | 2.4 / 2.9 |
+| | two WebSockets, 8 MiB | 249 / 281 | 82 / 90 ms | 2.4 / 2.4 |
+| | WebTransport | 846 / 718 | 82 / 97 ms | 3.7 / 4.3 |
+| 80 ms, 0.1% | WebSocket | 8 / 11 | 4.7 / 7.0 s | 10.5 / 6.5 |
+| | WebSocket, 8 MiB (2 runs) | 6 / 5 | 47 / 90 s | 6.7 / 6.8 |
+| | two WebSockets | 8 / 10 | 83 / 91 ms | 17.6 / 15.1 |
+| | two WebSockets, 8 MiB | 10 / 12 | 83 / 153 ms | 20.5 / 13.5 |
+| | WebTransport | 13 / 8 | 101 / 147 ms | 49.4 / 50.7 |
+
+Uploads alone on a slow uplink, 40 ms round trip with a 100 ms queue; the
+throughput is the same for all. The two WebSockets have a window of 1 MiB here;
+one WebSocket with that window has a delay within 5% of the one shown.
+
+| Uplink, uploads | Carrier | Delay, median / p99 | CPU |
+|---|---|---|---|
+| 2 Mbit/s, 64 | WebSocket | 9.8 / 9.8 s | 8.7 / 65.2 |
+| | two WebSockets | 113 / 132 ms | 22.6 / 68.3 |
+| | WebTransport | 480 / 550 ms | 81.6 / 91.3 |
+| 10 Mbit/s, 64 | WebSocket | 2.2 / 2.3 s | 5.3 / 36.1 |
+| | two WebSockets | 119 / 138 ms | 7.2 / 36.2 |
+| | WebTransport | 189 / 213 ms | 59.0 / 66.6 |
+| 50 Mbit/s, 256 | WebSocket | 1.8 / 1.8 s | 3.7 / 15.6 |
+| | two WebSockets | 119 / 139 ms | 3.3 / 15.7 |
+| | WebTransport | 177 / 200 ms | 26.3 / 32.8 |
+
+The median delay over two WebSockets is as low as over WebTransport or lower in
+all of these networks, for less CPU. WebTransport carries more on paths without
+loss, and most on long ones: at 80 ms about four times as much as a WebSocket
+with the broker's window, which is what limits that one, and about three times
+as much as one with 8 MiB. With 0.1% loss all of them carry little.
+
+Limits of these numbers: they are medians of three runs, and runs differ
+(WebTransport at 80 ms without loss: 594 to 949 Mbit/s up). Both ends ran on one
+otherwise idle machine (Linux 7.0, arm64), in network namespaces with `netem`
+between them, not over a real network. TCP used CUBIC; the kernel had no BBR,
+and QUIC has NewReno only.
 
 ---
 

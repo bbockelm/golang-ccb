@@ -555,6 +555,7 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 	ad.InsertAttrString("CCBLockoutMode", string(s.limits.rep.currentMode()))
 	s.publishASNTable(ad)
 	s.publishPriorities(ad)
+	s.publishWebTransport(ad)
 
 	if hops := s.cfg.nextHops(); len(hops) > 0 {
 		pub := make([]string, len(hops))
