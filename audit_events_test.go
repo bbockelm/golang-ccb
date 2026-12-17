@@ -466,7 +466,20 @@ func TestAuditRecordsNoSecrets(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	if recs[0].Outcome != htaudit.OutcomeSuccess || recs[1].Outcome != htaudit.OutcomeSuccess || regs[2].Reason != "reconnect" {
+	// A streaming request is recorded when its relay ends, which may be after
+	// the request sent next; count, do not index.
+	succeeded, reconnected := 0, 0
+	for _, r := range recs {
+		if r.Outcome == htaudit.OutcomeSuccess {
+			succeeded++
+		}
+	}
+	for _, r := range regs {
+		if r.Reason == "reconnect" {
+			reconnected++
+		}
+	}
+	if succeeded != 2 || reconnected != 1 {
 		t.Fatalf("the requests and reconnect this checks did not all succeed: %+v %+v", recs, regs)
 	}
 	for _, e := range j.all() {
