@@ -335,7 +335,13 @@ func (s *Session) goAway(reason uint32) header {
 func (s *Session) Ping() (time.Duration, error) { return s.ping(nil) }
 
 // ping is Ping, calling sent once the request is written.
-func (s *Session) ping(sent func()) (time.Duration, error) {
+func (s *Session) ping(sent func()) (time.Duration, error) { return s.queuePing(sent)() }
+
+// queuePing sends a ping, calling sent once it is written, and returns what
+// waits for the answer. When there is room it queues the ping before it
+// returns, so that one queued from a frame's Sent goes ahead of whatever the
+// writer would have taken next.
+func (s *Session) queuePing(sent func()) (answered func() (time.Duration, error)) {
 	// Get a channel for the ping
 	ch := make(chan struct{})
 
@@ -349,25 +355,43 @@ func (s *Session) ping(sent func()) (time.Duration, error) {
 	// Send the ping request
 	hdr := header(make([]byte, headerSize))
 	hdr.encode(typePing, flagSYN, 0, id)
-	if err := s.waitForSendVia(s.pingCh(), &sendReady{Hdr: hdr, Err: make(chan error, 1), Sent: sent}); err != nil {
-		return 0, err
-	}
-
-	// Wait for a response
-	start := time.Now()
+	ready := &sendReady{Hdr: hdr, Err: make(chan error, 1), Sent: sent}
+	sendCh := s.pingCh()
 	select {
-	case <-ch:
-	case <-time.After(s.config.ConnectionWriteTimeout):
-		s.pingLock.Lock()
-		delete(s.pings, id) // Ignore it if a response comes later.
-		s.pingLock.Unlock()
-		return 0, ErrTimeout
-	case <-s.shutdownCh:
-		return 0, ErrSessionShutdown
+	case sendCh <- ready:
+		sendCh = nil
+	default:
 	}
 
-	// Compute the RTT
-	return time.Since(start), nil
+	return func() (time.Duration, error) {
+		var err error
+		if sendCh == nil {
+			timer := time.NewTimer(s.config.ConnectionWriteTimeout)
+			defer timer.Stop()
+			err = s.waitForSent(ready, nil, timer.C)
+		} else {
+			err = s.waitForSendVia(sendCh, ready)
+		}
+		if err != nil {
+			return 0, err
+		}
+
+		// Wait for a response
+		start := time.Now()
+		select {
+		case <-ch:
+		case <-time.After(s.config.ConnectionWriteTimeout):
+			s.pingLock.Lock()
+			delete(s.pings, id) // Ignore it if a response comes later.
+			s.pingLock.Unlock()
+			return 0, ErrTimeout
+		case <-s.shutdownCh:
+			return 0, ErrSessionShutdown
+		}
+
+		// Compute the RTT
+		return time.Since(start), nil
+	}
 }
 
 // keepalive is a long running goroutine that periodically does
@@ -419,7 +443,7 @@ func (s *Session) waitForSendVia(sendCh chan *sendReady, ready *sendReady) error
 		defer timer.Stop()
 		timeout = timer.C
 	}
-	body, errCh := ready.Body, ready.Err
+	body := ready.Body
 	select {
 	case sendCh <- ready:
 	case <-s.shutdownCh:
@@ -427,7 +451,13 @@ func (s *Session) waitForSendVia(sendCh chan *sendReady, ready *sendReady) error
 	case <-timeout:
 		return ErrConnectionWriteTimeout
 	}
+	return s.waitForSent(ready, body, timeout)
+}
 
+// waitForSent waits until ready, which is queued with body, has been written.
+// body is what ready had before it was queued: once it is, send may change it.
+func (s *Session) waitForSent(ready *sendReady, body []byte, timeout <-chan time.Time) error {
+	errCh := ready.Err
 	bodyCopy := func() {
 		if body == nil {
 			return // A nil body is ignored.

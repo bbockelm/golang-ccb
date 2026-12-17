@@ -175,10 +175,11 @@ func serve(accept func() (net.Conn, error)) *sync.Map {
 	return &got
 }
 
-func received(got *sync.Map) (total int64, each []int64) {
-	got.Range(func(_, n any) bool {
-		each = append(each, n.(*atomic.Int64).Load())
-		total += n.(*atomic.Int64).Load()
+func received(got *sync.Map) (total int64, each map[byte]int64) {
+	each = map[byte]int64{}
+	got.Range(func(id, n any) bool {
+		each[id.(byte)] = n.(*atomic.Int64).Load()
+		total += each[id.(byte)]
 		return true
 	})
 	return total, each
@@ -247,7 +248,7 @@ func TestBackgroundYields(t *testing.T) {
 					upload(t, client, byte(i))
 				}
 				time.Sleep(5 * time.Second)
-				before, _ := received(got)
+				before, eachBefore := received(got)
 				var worst time.Duration
 				const during = 10 * time.Second
 				for start := time.Now(); time.Since(start) < during; time.Sleep(200 * time.Millisecond) {
@@ -263,9 +264,12 @@ func TestBackgroundYields(t *testing.T) {
 				if used < tc.use {
 					t.Errorf("%.0f%% of the path used, want %.0f%%", 100*used, 100*tc.use)
 				}
-				for _, n := range each {
-					if fair := after / streams; n < fair*8/10 || n > fair*12/10 {
-						t.Errorf("a stream got %d bytes of %d, with %d streams", n, after, streams)
+				// Over the same time: which of them happened to be first to
+				// the window when they started is no part of it.
+				for id, n := range each {
+					n -= eachBefore[id]
+					if fair := (after - before) / streams; n < fair*8/10 || n > fair*12/10 {
+						t.Errorf("a stream got %d bytes of %d, with %d streams", n, after-before, streams)
 					}
 				}
 			})

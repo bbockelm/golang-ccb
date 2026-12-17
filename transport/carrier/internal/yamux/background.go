@@ -330,14 +330,17 @@ func (b *background) written(n uint64) {
 func (b *background) measureLocked() {
 	b.measuring++
 	b.marked = b.wrote
+	// Queued here, the ping goes next: one that waited for its own goroutine
+	// could find another frame ahead of it, and take that frame's time too.
+	var at time.Time
+	var wrote, acked, waiting uint64
+	answered := b.sess.queuePing(func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		at, wrote, acked, waiting = time.Now(), b.wrote, b.acked, b.granted-b.acked
+	})
 	go func() {
-		var at time.Time
-		var wrote, acked, waiting uint64
-		_, err := b.sess.ping(func() {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			at, wrote, acked, waiting = time.Now(), b.wrote, b.acked, b.granted-b.acked
-		})
+		_, err := answered()
 		now := time.Now()
 
 		b.mu.Lock()
@@ -376,7 +379,13 @@ func (b *background) learnLocked(took time.Duration, wrote, acked uint64, alone 
 		b.window = min(b.window, uint64(rate*(b.idle+backgroundDelay).Seconds()))
 		b.window = max(b.window, backgroundMin)
 	case took < b.idle+backgroundDelay/2 && b.limited:
-		b.window = min(b.window+arrived, backgroundMax)
+		// Less the nearer the ping came to the limit. Several pings are
+		// answered before what a larger window sends reaches the path's
+		// buffer: each growing by all that arrived would take the window far
+		// past what it may be before the first of them told of it.
+		room := b.idle + backgroundDelay/2 - took
+		grow := uint64(float64(arrived) * float64(room) / float64(backgroundDelay/2))
+		b.window = min(b.window+grow, backgroundMax)
 	}
 	b.limited = false
 	if now.Sub(b.idleAt) > backgroundProbe {
