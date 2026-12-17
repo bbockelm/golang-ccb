@@ -116,17 +116,17 @@ second place to configure this daemon.
 
 ### 3.1 On the broker host
 
-A public address and an open port — 9618 by default. Put this in
-`/etc/condor/config.d/50-htc-ccb.conf`:
+A public address, and the host's shared port (9618 by default) open to the
+pool. Put this in `/etc/condor/config.d/50-htc-ccb.conf`:
 
 ```
 CCB            = /usr/sbin/htc-ccb
 DAEMON_LIST    = $(DAEMON_LIST), CCB
 DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 
-# -public is the address peers put in their contacts, so it must be the one
-# they can reach. Not a wildcard, and not a private address.
-CCB_ARGS = -listen :9618 -public ccb.example.org:9618
+# The broker is an endpoint on condor_shared_port, with a fixed id so its
+# contacts stay valid across restarts. It opens no port of its own.
+CCB_ARGS = -sock ccb
 
 CCB_LOG     = $(LOG)/CcbLog
 MAX_CCB_LOG = 10000000
@@ -170,13 +170,16 @@ Each daemon that needs to be reachable names the broker. That is the whole of
 it: the daemon registers at startup and advertises a contact through it.
 
 ```
-CCB_ADDRESS = ccb.example.org:9618
+CCB_ADDRESS = ccb.example.org:9618?sock=ccb
 ```
 
-An address with a shared-port id, such as `ccb.example.org:9618?sock=collector3`
-for a CCB hosted in a collector behind `condor_shared_port`, reaches the broker
-on its own port too, whatever the id. Machines already configured that way need
-no change when the broker takes the CCB's place.
+Without `?sock=ccb` the shared port hands the connection to the collector.
+Machines whose `CCB_ADDRESS` names the collector's CCB need this change when the
+broker takes its place.
+
+A broker with a port of its own (no shared port, below) answers any `?sock=`
+id, so an address such as `ccb.example.org:9619?sock=collector3` reaches it
+too.
 
 If several of these machines share a private network and should reach *each
 other* directly rather than through the broker, give them a common
@@ -197,23 +200,26 @@ configuration at all. They learn each machine's contact from its ad.
 **The daemon is up.** `CcbLog` opens with:
 
 ```
-htc-ccb starting  public=ccb.example.org:9618 listen=[::]:9618 listeners=2 under_master=true
-CCB server started  address=ccb.example.org:9618 listen=[::]:9618
+advertising shared-port CCB contact  address="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" sock=ccb
+htc-ccb starting  public="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" listen=... sock=ccb under_master=true
 ```
 
-If `public` is a wildcard (`0.0.0.0:9618`) there is a warning right beside it:
-peers cannot dial that, and you want `-public`.
+`sock=` is the id from `-sock`. Without it there is a warning that the id
+was generated and changes when `condor_master` restarts. A broker on a port of
+its own logs `public=ccb.example.org:9619`; if that is a wildcard
+(`0.0.0.0:9619`) there is a warning right beside it: peers cannot dial that,
+and you want `-public`.
 
 **Daemons are registering.** One line per target:
 
 ```
-target registered  ccbid="ccb.example.org:9618#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112
+target registered  ccbid="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112
 ```
 
 and one when its connection ends, with the reason:
 
 ```
-target deregistered  ccbid="ccb.example.org:9618#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112 connected_for=3h12m4s reason="connection reset"
+target deregistered  ccbid="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb#42" name=slot1@node042.hpc.example remote=192.0.2.17:40112 connected_for=3h12m4s reason="connection reset"
 ```
 
 A `register denied` warning, carrying the remote address and the reason, means
@@ -227,13 +233,13 @@ the broker:
 condor_status -af Name MyAddress
 ```
 
-A CCB-routed address carries a `ccbid=` parameter:
+A CCB-routed address carries a `CCBID=` parameter:
 
 ```
-<10.4.2.19:9618?addrs=...&ccbid=ccb.example.org:9618%2342&noUDP>
+<10.4.2.19:9618?addrs=...&CCBID=ccb.example.org:9618%3faddrs%3d...%26sock%3dccb#42&noUDP>
 ```
 
-If `ccbid=` is missing, the daemon did not register — look at *its* log, not
+If `CCBID=` is missing, the daemon did not register — look at *its* log, not
 the broker's.
 
 **The broker's own ad.** The broker advertises itself to the collector, with
@@ -266,7 +272,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 | Knob | Default | Meaning |
 |---|---|---|
 | `CCB` | — | path to the binary, for `condor_master` |
-| `CCB_ARGS` | — | `-listen <addr>` and `-public <host:port>` (see below) |
+| `CCB_ARGS` | — | `-sock ccb`, and `-public` if needed (see below) |
 | `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs. `CCB_DEBUG = general:debug` adds a `request finished` line with each request's result, at most 20 every 10 seconds; a `request results omitted` line counts the rest |
 | `CCB_TOP_SOCKET` | `$(LOG)/htc-ccb.top` | the Unix socket `htc-ccb top` asks; `none` for no socket |
 | `ENABLE_CCB_SERVER` | `True` | set `False` on the collector so the pool has one broker |
@@ -274,8 +280,10 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 
 | Flag | Meaning |
 |---|---|
-| `-listen <addr>` | the public TCP port peers connect to. Under `condor_master` this is bound *in addition* to the inherited command socket |
-| `-public <host:port>` | the address advertised in contacts. Defaults to the listen address, which is wrong whenever that is a wildcard or behind a NAT |
+| `-sock <id>` | the broker's shared-port id. Under `condor_master` the master names the endpoint it creates after it; without one the master makes up an id that changes when the master restarts. Run without the master, the id it registers with the host's `condor_shared_port` (default `ccb`) |
+| `-p <port>` | with `USE_SHARED_PORT = False`: the port `condor_master` creates the broker's command socket on |
+| `-listen <addr>` | the TCP port of a broker that runs alone: no `condor_master` and no `condor_shared_port`. Ignored, with a log line, otherwise: the broker never opens a second CEDAR port |
+| `-public <addr>` | the address advertised in contacts. Defaults to the shared-port address (`host:port?sock=<id>`), else the listen address. Behind the shared port it must keep `?sock=<id>` |
 | `top` (first, in place of the flags) | show what the broker on this host is doing ([docs/MONITORING.md](docs/MONITORING.md#htc-ccb-top)) |
 | `-carrier-check` | run the tunnel diagnostic and exit; starts no daemon ([§7](#7-execution-points-with-no-outbound-network)) |
 | `-carrier-check-webtransport` | the same for the WebTransport carrier: whether UDP gets through to the next hop |
