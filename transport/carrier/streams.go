@@ -4,7 +4,7 @@ import (
 	"context"
 	"net"
 
-	"github.com/hashicorp/yamux"
+	"github.com/bbockelm/golang-ccb/transport/carrier/internal/yamux"
 )
 
 // StreamPipe is a pipe whose transport carries many streams of its own, as
@@ -62,7 +62,8 @@ type session interface {
 	Close() error
 }
 
-// yamuxSession is yamux over a byte pipe. OpenStream does not heed ctx.
+// yamuxSession is yamux over a byte pipe. OpenStream does not heed ctx. Its
+// streams have their own CloseWrite and Reset.
 type yamuxSession struct{ *yamux.Session }
 
 func (s yamuxSession) AcceptStream() (Stream, error) {
@@ -70,7 +71,7 @@ func (s yamuxSession) AcceptStream() (Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return halfCloseStream{Stream: st}, nil
+	return st, nil
 }
 
 func (s yamuxSession) OpenStream(context.Context) (Stream, error) {
@@ -78,7 +79,7 @@ func (s yamuxSession) OpenStream(context.Context) (Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return halfCloseStream{Stream: st}, nil
+	return st, nil
 }
 
 // pipeSession is a StreamPipe's own streams.
