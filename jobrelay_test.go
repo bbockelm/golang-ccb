@@ -340,36 +340,44 @@ func TestJobFlowAnsweredEarly(t *testing.T) {
 
 // Between TCP connections the kernel tells of resets.
 func TestJobFlowOverTCP(t *testing.T) {
-	start := func(t *testing.T) (job, server net.Conn, done chan spliceStats) {
+	start := func(t *testing.T) (job, server net.Conn, ended func()) {
 		job, requester := tcpPair(t)
 		server, target := tcpPair(t)
-		done = make(chan spliceStats, 1)
+		done := make(chan spliceStats, 1)
 		go func() { done <- relayJob(t.Context(), requester, target, nil, new(relayBytes)) }()
-		return job, server, done
+		ended = func() {
+			t.Helper()
+			select {
+			case <-done:
+			case <-time.After(time.Minute):
+				t.Fatal("the relay goes on")
+			}
+		}
+		return job, server, ended
 	}
 	t.Run("reset", func(t *testing.T) {
-		job, server, done := start(t)
+		job, server, ended := start(t)
 		send(t, server, "partial")
 		wantRead(t, "the job", job, "partial")
 		reset(server)
 		wantEnd(t, "the job", job, true)
-		<-done
+		ended()
 	})
 	t.Run("reset unread", func(t *testing.T) {
-		job, server, done := start(t)
+		job, server, ended := start(t)
 		for _, c := range []net.Conn{job, server} {
 			go func() { _, _ = c.Write(make([]byte, 64<<20)) }()
 		}
 		// Let both directions fill, so that the relay is only writing.
 		time.Sleep(200 * time.Millisecond)
 		reset(server)
-		<-done
+		ended()
 		if _, err := io.Copy(io.Discard, job); err == nil {
 			t.Error("the job's connection ended cleanly")
 		}
 	})
 	t.Run("answered early", func(t *testing.T) {
-		job, server, done := start(t)
+		job, server, ended := start(t)
 		go func() {
 			for {
 				if _, err := job.Write(make([]byte, 1<<10)); err != nil {
@@ -384,7 +392,7 @@ func TestJobFlowOverTCP(t *testing.T) {
 		wantEnd(t, "the job", job, false)
 		_ = server.Close() // which resets it
 		_ = job.Close()
-		<-done
+		ended()
 	})
 }
 
