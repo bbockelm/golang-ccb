@@ -542,8 +542,10 @@ func Listen(cfg ListenConfig) (*Listener, error) {
 		}
 	}
 	l.srv = &http.Server{
-		Handler:           mux,
-		TLSConfig:         cfg.TLS,
+		Handler: mux,
+		// A copy: the server adds its protocols to the one it is given as it
+		// starts, while the caller may be using it for another listener.
+		TLSConfig:         cfg.TLS.Clone(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: orDuration(cfg.ReadHeaderTimeout, DefaultReadHeaderTimeout),
 		ReadTimeout:       orDuration(cfg.ReadTimeout, DefaultReadTimeout),
