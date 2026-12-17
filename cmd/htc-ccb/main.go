@@ -2,8 +2,8 @@
 // a Go daemon. It is intended to behave like the CCB embedded in the
 // condor_collector: it loads its policy from the HTCondor configuration, runs
 // under condor_master (DC_SET_READY / DC_CHILDALIVE), and accepts connections
-// on one command socket: through condor_shared_port whenever the host runs one,
-// otherwise on a TCP port of its own.
+// on its command socket: the one condor_master passes it, an endpoint on the
+// host's condor_shared_port, or a TCP port of its own when it runs alone.
 package main
 
 import (
@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
@@ -71,14 +72,14 @@ func main() {
 }
 
 func run() error {
-	listen := flag.String("listen", ":9618", "TCP address of the broker's command port when it runs alone: no condor_master and no condor_shared_port on the host. Ignored otherwise; the broker then serves through the shared port, or on the master's command socket, and opens no CEDAR port of its own")
-	public := flag.String("public", "", "address advertised in CCB contacts; defaults to the shared-port address (host:port?sock=ID), or the TCP listen address. Behind the shared port it must carry ?sock=ID")
+	listen := flag.String("listen", ":9618", "TCP address of the broker's command port when it runs alone (no condor_master, no condor_shared_port). Given explicitly, it is bound as well as the socket condor_master passes or the shared-port endpoint, and advertised")
+	public := flag.String("public", "", "address advertised in CCB contacts; defaults to the explicit -listen address, else the shared-port address (host:port?sock=ID), else the command socket's address")
 	// condor_master appends these standard DaemonCore flags when it launches a
 	// daemon that is not in its built-in list (see masterDaemon.cpp); accept them
 	// so flag.Parse() does not reject our launch. -local-name additionally scopes
 	// config lookups (CCB.<key> / <local-name>.<key> beat the bare key).
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master. Used as a config-lookup prefix.")
-	sock := flag.String("sock", "", "shared-port id (default "+defaultSharedPortID+"). Under condor_master set it in CCB_ARGS (-sock "+defaultSharedPortID+"): the master names the endpoint it passes down after it, and a fixed id keeps CCB contacts valid across restarts. Without the master, the id the broker registers with the host's condor_shared_port")
+	sock := flag.String("sock", "", "shared-port id, as for any DaemonCore daemon. In CCB_ARGS, condor_master names the endpoint it passes down after it; when no endpoint is passed down, the broker registers this id with the host's condor_shared_port itself. Unset, the id is generated (<name>_<pid>_<random>) and changes with the process that chose it")
 	// In CCB_ARGS, -p makes condor_master create the command socket on that
 	// port before it starts the broker, so daemons started alongside it can
 	// connect at once. The master leaves -p in the arguments.
@@ -91,8 +92,8 @@ func run() error {
 	flag.Parse()
 	checkOnly(carrierCheck, *webTransportCheck)
 
-	// Whether the operator set -listen, so that ignoring it behind the shared
-	// port is worth a log line.
+	// Whether the operator set -listen: if so it is bound even when the
+	// broker has a command socket from condor_master or condor_shared_port.
 	listenExplicit := flagWasSet("listen")
 
 	// Claim stdin and stdout for the carrier before anything else runs. The
@@ -184,13 +185,14 @@ func run() error {
 
 	// The command socket: condor_master's (shared-port endpoint or command
 	// socket), an endpoint on the host's condor_shared_port, or -listen when
-	// the broker runs alone. Only one; see openCommandSocket.
-	cmdSock, err := openCommandSocket(d, *listen, listenExplicit, *sock, *carrierCheck || *finishLogin != "", log)
+	// the broker runs alone; and an explicit -listen besides. See
+	// openCommandSocket.
+	cmdSock, err := openCommandSocket(d, *listen, listenExplicit, *sock, *localName, *carrierCheck || *finishLogin != "", log)
 	if err != nil {
 		return err
 	}
 	ln := cmdSock.ln
-	defer ln.Close()
+	defer cmdSock.close()
 
 	// Address advertised inside CCB contact strings ("<public>#<id>").
 	pub, err := advertisedAddress(d, cmdSock, *public, log)
@@ -215,7 +217,7 @@ func run() error {
 		return fmt.Errorf("building security config: %w", err)
 	}
 	sec.RemoteVersion = streamingVersionString
-	if cmdSock.advertised != "" {
+	if cmdSock.renamed(d) {
 		sec.SharedPortID = cmdSock.sharedPortID
 	}
 
@@ -360,7 +362,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if cmdSock.advertised != "" {
+	if cmdSock.renamed(d) {
 		bindSharedPortID(srv.CommandServer(), cmdSock.sharedPortID)
 	}
 
@@ -372,9 +374,9 @@ func run() error {
 	}
 
 	log.Info(logging.DestinationGeneral, "htc-ccb starting",
-		"public", pub, "listen", ln.Addr().String(), "sock", cmdSock.sharedPortID, "under_master", d.UnderMaster())
+		"public", pub, "listen", ln.Addr().String(), "sock", cmdSock.sharedPortID, "listeners", len(cmdSock.listeners()), "under_master", d.UnderMaster())
 
-	return serveBroker(context.Background(), d, srv, az, jobs, ln)
+	return serveBroker(context.Background(), d, srv, az, jobs, cmdSock.listeners()...)
 }
 
 // logCarrierSettings records what the carrier was configured with, before
@@ -1374,46 +1376,57 @@ func promptOnTerminal(c ccbserver.OperatorChallenge) ([]string, error) {
 // advertisedAddress decides what goes inside the CCB contacts this broker
 // hands out -- the "<public>#<id>" an external peer dials.
 //
-// The flag wins. Without it, behind the shared port the answer is the
-// shared-port sinful (host:port?sock=ID); otherwise the TCP listener's own
-// address, except that a wildcard bind is not an address anyone can dial.
+// The flag wins. Then an explicit -listen bind; then, behind the shared port,
+// the shared-port sinful (host:port?sock=ID); then the command socket's
+// address. A TCP address has a wildcard host replaced as a DaemonCore daemon
+// does (daemon.ListenerAddress).
 func advertisedAddress(d *daemon.Daemon, cs commandSocket, flagValue string, log *logging.Logger) (string, error) {
 	if flagValue != "" {
-		// Behind the shared port, an address without ?sock= reaches
-		// condor_shared_port's default daemon (the collector), not this one.
-		if cs.sharedPortID != "" && !strings.Contains(flagValue, "sock=") {
-			log.Warn(logging.DestinationGeneral,
-				"-public has no ?sock=; behind condor_shared_port peers dialing it reach the shared port's default daemon, not this broker",
-				"public", flagValue, "want", "host:port?sock="+cs.sharedPortID)
+		// Behind the shared port, an address naming no id, or another one,
+		// reaches some other daemon.
+		if cs.extra == nil && cs.sharedPortID != "" {
+			if info, err := addresses.ParseSinful(flagValue); err == nil && info.SharedPortID != cs.sharedPortID {
+				log.Warn(logging.DestinationGeneral,
+					"-public does not name this broker's shared-port id; peers dialing it reach another daemon behind condor_shared_port",
+					"public", flagValue, "public_sock", info.SharedPortID, "sock", cs.sharedPortID)
+			}
 		}
 		return flagValue, nil
 	}
-	if cs.advertised != "" {
-		log.Info(logging.DestinationGeneral, "advertising shared-port CCB contact",
-			"address", cs.advertised, "sock", cs.sharedPortID)
-		return cs.advertised, nil
+	if cs.extra != nil {
+		return tcpAddress(d, cs.extra, log), nil
 	}
-	if tcp, ok := cs.ln.Addr().(*net.TCPAddr); ok {
-		pub := tcp.String()
-		// A wildcard bind (0.0.0.0 / ::) is not a routable contact address; EPs
-		// cannot dial it. Warn so the operator supplies -public (or
-		// TCP_FORWARDING_HOST).
-		if tcp.IP == nil || tcp.IP.IsUnspecified() {
-			log.Warn(logging.DestinationGeneral,
-				"advertising a wildcard CCB address; external peers cannot dial it -- pass -public <routable-host:port>",
-				"address", pub)
+	if cs.sharedPortID != "" {
+		sinful := cs.advertised
+		if sinful == "" {
+			s, ok := d.AdvertisedSinful()
+			if !ok {
+				return "", fmt.Errorf("running behind shared port but could not derive an advertised address; pass -public <host:port?sock=name>")
+			}
+			sinful = s
 		}
-		return pub, nil
-	}
-	// A shared-port (Unix socket) listener has no routable address of its own;
-	// advertise the broker's shared-port command sinful (the shared-port server
-	// host:port routed to our sock id).
-	if sinful, ok := d.AdvertisedSinful(); ok {
 		log.Info(logging.DestinationGeneral, "advertising shared-port CCB contact",
-			"address", sinful, "sock", d.SharedPortName())
+			"address", sinful, "sock", cs.sharedPortID)
 		return sinful, nil
 	}
-	return "", fmt.Errorf("running behind shared port but could not derive an advertised address; pass -public <host:port?sock=name>")
+	return tcpAddress(d, cs.ln, log), nil
+}
+
+// tcpAddress is the address peers dial to reach ln, a TCP socket; a wildcard
+// host is replaced by the host's address. If none is known the wildcard
+// stays, with a warning.
+func tcpAddress(d *daemon.Daemon, ln net.Listener, log *logging.Logger) string {
+	pub := d.ListenerAddress(ln)
+	host := pub
+	if h, _, err := net.SplitHostPort(strings.SplitN(pub, "?", 2)[0]); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		log.Warn(logging.DestinationGeneral,
+			"advertising a wildcard CCB address; external peers cannot dial it -- pass -public <routable-host:port>",
+			"address", pub)
+	}
+	return pub
 }
 
 // flagWasSet reports whether a flag was given on the command line, as opposed

@@ -1,13 +1,18 @@
 package main
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/htcondor/cedar/addresses"
+	"github.com/htcondor/cedar/security"
+	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
@@ -69,136 +74,247 @@ func (h sharedPortHost) logText(t *testing.T) string {
 	return string(b)
 }
 
-// TestCommandSocketJoinsSharedPort: a broker with no master, on a host with a
-// condor_shared_port, registers there under the fixed id "ccb", advertises the
-// shared port's address with sock=ccb, and binds no TCP port, even with
-// -listen given.
-func TestCommandSocketJoinsSharedPort(t *testing.T) {
-	h := newSharedPortHost(t)
-	d, log := h.daemon(t, nil)
-	cs, err := openCommandSocket(d, "127.0.0.1:0", true, "", false, log)
+// open runs openCommandSocket and closes what it opened when the test ends.
+func open(t *testing.T, d *daemon.Daemon, log *logging.Logger, listen string, explicit bool, sock, localName string) commandSocket {
+	t.Helper()
+	cs, err := openCommandSocket(d, listen, explicit, sock, localName, false, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cs.ln.Close()
-	if _, tcp := cs.ln.Addr().(*net.TCPAddr); tcp {
-		t.Fatalf("command socket is TCP %s, want the shared-port endpoint", cs.ln.Addr())
+	t.Cleanup(func() {
+		for _, ln := range cs.listeners() {
+			_ = ln.Close()
+		}
+	})
+	return cs
+}
+
+// sockets lists the socket directory.
+func (h sharedPortHost) sockets(t *testing.T) []string {
+	t.Helper()
+	ents, err := os.ReadDir(filepath.Join(h.lock, "daemon_sock"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cs.sharedPortID != defaultSharedPortID {
-		t.Errorf("shared-port id %q, want %q", cs.sharedPortID, defaultSharedPortID)
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
 	}
-	if _, err := os.Stat(filepath.Join(h.lock, "daemon_sock", "ccb")); err != nil {
-		t.Errorf("no endpoint in the shared-port socket directory: %v", err)
+	return names
+}
+
+func sockOf(t *testing.T, addr string) string {
+	t.Helper()
+	info, err := addresses.ParseSinful(addr)
+	if err != nil {
+		t.Fatalf("parsing %q: %v", addr, err)
+	}
+	return info.SharedPortID
+}
+
+// TestCommandSocketSock: a broker with no master, on a host with a
+// condor_shared_port, registers there under exactly the -sock id, as
+// DaemonCore does, advertises the shared port's address with that id, and
+// binds no TCP port when -listen is not given.
+func TestCommandSocketSock(t *testing.T) {
+	h := newSharedPortHost(t)
+	d, log := h.daemon(t, nil)
+	cs := open(t, d, log, "127.0.0.1:0", false, "ccb", "")
+	if _, tcp := cs.ln.Addr().(*net.TCPAddr); tcp || cs.extra != nil {
+		t.Fatalf("listeners %v, want only the shared-port endpoint", cs.listeners())
+	}
+	if cs.sharedPortID != "ccb" || !cs.renamed(d) {
+		t.Errorf("shared-port id %q (renamed %v), want ccb", cs.sharedPortID, cs.renamed(d))
+	}
+	if got := h.sockets(t); len(got) != 1 || got[0] != "ccb" {
+		t.Errorf("socket directory holds %v, want only ccb", got)
 	}
 	pub, err := advertisedAddress(d, cs, "", log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(pub, "192.0.2.7:9618?") || !strings.Contains(pub, "sock=ccb") || !strings.Contains(pub, "alias=cm.example.org") {
+	if !strings.HasPrefix(pub, "192.0.2.7:9618?") || sockOf(t, pub) != "ccb" || !strings.Contains(pub, "alias=cm.example.org") {
 		t.Errorf("advertised %q, want the shared port's address with sock=ccb", pub)
 	}
-	if !strings.Contains(h.logText(t), "-listen (CCB_LISTEN) is ignored") {
-		t.Errorf("ignoring -listen was not logged:\n%s", h.logText(t))
-	}
-
-	// A second broker may not take the id from the running one.
-	d2, log2 := h.daemon(t, nil)
-	if cs2, err := openCommandSocket(d2, "127.0.0.1:0", false, "", false, log2); err == nil {
-		_ = cs2.ln.Close()
-		t.Fatal("a second broker took the shared-port id of a running one")
-	} else if !strings.Contains(err.Error(), "held by a running daemon") {
-		t.Errorf("second broker: %v", err)
-	}
-	// It may take one of its own.
-	cs3, err := openCommandSocket(d2, "127.0.0.1:0", false, "ccb2", false, log2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs3.ln.Close()
-	if cs3.sharedPortID != "ccb2" || !strings.Contains(cs3.advertised, "sock=ccb2") {
-		t.Errorf("-sock ccb2 gave id %q, address %q", cs3.sharedPortID, cs3.advertised)
+	if strings.Contains(h.logText(t), "was generated") {
+		t.Error("a -sock id was reported as generated")
 	}
 }
 
-// TestCommandSocketReplacesStaleEndpoint: the socket a stopped broker left
-// behind is not in use, so a restarted broker takes the same id, and with it
-// the same contact.
-func TestCommandSocketReplacesStaleEndpoint(t *testing.T) {
-	h := newSharedPortHost(t)
-	dir := filepath.Join(h.lock, "daemon_sock")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, "ccb"), Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale.SetUnlinkOnClose(false)
-	_ = stale.Close()
-
-	d, log := h.daemon(t, nil)
-	cs, err := openCommandSocket(d, "127.0.0.1:0", false, "", false, log)
-	if err != nil {
-		t.Fatalf("restarted broker could not take its id back: %v", err)
-	}
-	defer cs.ln.Close()
-	if cs.sharedPortID != "ccb" {
-		t.Errorf("shared-port id %q, want ccb", cs.sharedPortID)
-	}
-}
-
-// TestCommandSocketAlone: with shared port off, or no shared-port server on
-// the host, the broker binds -listen.
-func TestCommandSocketAlone(t *testing.T) {
-	for name, knobs := range map[string]map[string]string{
-		"shared port off":       {"USE_SHARED_PORT": "false"},
-		"CCB shared port off":   {"CCB_USE_SHARED_PORT": "false"},
-		"no shared-port server": {"SHARED_PORT_DAEMON_AD_FILE": "/nonexistent/shared_port_ad"},
-	} {
-		t.Run(name, func(t *testing.T) {
+// TestCommandSocketGeneratedID: without -sock the id is generated as
+// SharedPortEndpoint does, from -local-name if given, else the subsystem.
+func TestCommandSocketGeneratedID(t *testing.T) {
+	for _, tc := range []struct{ localName, base string }{{"", "ccb"}, {"West", "west"}} {
+		t.Run(tc.base, func(t *testing.T) {
 			h := newSharedPortHost(t)
-			d, log := h.daemon(t, knobs)
-			cs, err := openCommandSocket(d, "127.0.0.1:0", true, "", false, log)
-			if err != nil {
-				t.Fatal(err)
+			d, log := h.daemon(t, nil)
+			cs := open(t, d, log, "127.0.0.1:0", false, "", tc.localName)
+			want := regexp.MustCompile(fmt.Sprintf(`^%s_%d_[0-9a-f]{4}$`, tc.base, os.Getpid()))
+			if !want.MatchString(cs.sharedPortID) {
+				t.Errorf("shared-port id %q, want %s", cs.sharedPortID, want)
 			}
-			defer cs.ln.Close()
-			if _, tcp := cs.ln.Addr().(*net.TCPAddr); !tcp || cs.sharedPortID != "" {
-				t.Fatalf("command socket %s (id %q), want the -listen TCP port", cs.ln.Addr(), cs.sharedPortID)
+			if got := h.sockets(t); len(got) != 1 || got[0] != cs.sharedPortID {
+				t.Errorf("socket directory holds %v, want only %s", got, cs.sharedPortID)
 			}
-			if strings.Contains(h.logText(t), "is ignored") {
-				t.Errorf("-listen reported ignored while bound:\n%s", h.logText(t))
+			if !strings.Contains(h.logText(t), "the shared-port id was generated") {
+				t.Error("a generated id was not reported")
 			}
 		})
 	}
 }
 
-// TestPublicWithoutSockWarns: behind the shared port, a -public with no
-// ?sock= reaches the shared port's default daemon, so it is warned about; it
-// is still what is advertised.
-func TestPublicWithoutSockWarns(t *testing.T) {
+// TestCommandSocketSockReplacesSocket: a socket already at the -sock name is
+// removed and replaced, as SharedPortEndpoint does.
+func TestCommandSocketSockReplacesSocket(t *testing.T) {
 	h := newSharedPortHost(t)
 	d, log := h.daemon(t, nil)
-	cs, err := openCommandSocket(d, "", false, "", false, log)
+	first := open(t, d, log, "127.0.0.1:0", false, "ccb", "")
+	d2, log2 := h.daemon(t, nil)
+	second := open(t, d2, log2, "127.0.0.1:0", false, "ccb", "")
+	if second.sharedPortID != "ccb" {
+		t.Fatalf("second id %q", second.sharedPortID)
+	}
+	path := filepath.Join(h.lock, "daemon_sock", "ccb")
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatalf("dialing the replaced socket: %v", err)
+	}
+	_ = c.Close()
+	_ = first
+}
+
+// TestCommandSocketBadSock: ids C++ cannot bind in the socket directory are
+// refused.
+func TestCommandSocketBadSock(t *testing.T) {
+	h := newSharedPortHost(t)
+	for _, id := range []string{".", "..", "a/b", "../x", "a b"} {
+		d, log := h.daemon(t, nil)
+		if cs, err := openCommandSocket(d, "127.0.0.1:0", false, id, "", false, log); err == nil {
+			for _, ln := range cs.listeners() {
+				_ = ln.Close()
+			}
+			t.Errorf("-sock %q accepted", id)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.lock, "daemon_sock")); err != nil && !os.IsNotExist(err) {
+		t.Errorf("socket directory: %v", err)
+	}
+	if _, err := os.Stat(h.lock); err != nil {
+		t.Errorf("lock directory removed: %v", err)
+	}
+}
+
+// TestCommandSocketExplicitListen: an explicit -listen is bound beside the
+// shared-port endpoint, and its address is advertised.
+func TestCommandSocketExplicitListen(t *testing.T) {
+	h := newSharedPortHost(t)
+	d, log := h.daemon(t, nil)
+	cs := open(t, d, log, "127.0.0.1:0", true, "ccb", "")
+	if cs.sharedPortID != "ccb" || cs.extra == nil || len(cs.listeners()) != 2 {
+		t.Fatalf("listeners %v (id %q), want the endpoint and the -listen port", cs.listeners(), cs.sharedPortID)
+	}
+	pub, err := advertisedAddress(d, cs, "", log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cs.ln.Close()
-	if pub, _ := advertisedAddress(d, cs, "ccb.example.org:9618?sock=ccb", log); pub != "ccb.example.org:9618?sock=ccb" {
-		t.Errorf("advertised %q, want -public", pub)
+	if want := cs.extra.Addr().String(); !strings.HasPrefix(pub, want) {
+		t.Errorf("advertised %q, want the -listen address %s", pub, want)
 	}
-	if strings.Contains(h.logText(t), "-public has no ?sock=") {
-		t.Error("warned about a -public that carries ?sock=")
+}
+
+// TestCommandSocketAlone: with shared port off, no shared-port server, or a
+// socket directory it cannot write (SharedPortEndpoint::UseSharedPort), the
+// broker binds -listen, and only that.
+func TestCommandSocketAlone(t *testing.T) {
+	for name, knobs := range map[string]map[string]string{
+		"shared port off":       {"USE_SHARED_PORT": "false"},
+		"CCB shared port off":   {"CCB_USE_SHARED_PORT": "false"},
+		"no shared-port server": {"SHARED_PORT_DAEMON_AD_FILE": "/nonexistent/shared_port_ad"},
+		"unwritable socket dir": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSharedPortHost(t)
+			if knobs == nil {
+				if os.Geteuid() == 0 {
+					t.Skip("root writes any directory")
+				}
+				dir := filepath.Join(h.lock, "daemon_sock")
+				if err := os.Mkdir(dir, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			}
+			d, log := h.daemon(t, knobs)
+			cs := open(t, d, log, "127.0.0.1:0", true, "ccb", "")
+			if _, tcp := cs.ln.Addr().(*net.TCPAddr); !tcp || cs.sharedPortID != "" || cs.extra != nil {
+				t.Fatalf("listeners %v (id %q), want the -listen TCP port alone", cs.listeners(), cs.sharedPortID)
+			}
+		})
 	}
-	if pub, _ := advertisedAddress(d, cs, "ccb.example.org:9618", log); pub != "ccb.example.org:9618" {
-		t.Errorf("advertised %q, want -public", pub)
+}
+
+// TestAdvertisedTCPAddress: a wildcard bind is advertised with a dialable
+// host in place of the wildcard (here TCP_FORWARDING_HOST, first on C++'s
+// ladder).
+func TestAdvertisedTCPAddress(t *testing.T) {
+	h := newSharedPortHost(t)
+	d, log := h.daemon(t, map[string]string{"USE_SHARED_PORT": "false", "TCP_FORWARDING_HOST": "ccb.example.org"})
+	cs := open(t, d, log, "0.0.0.0:0", false, "", "")
+	pub, err := advertisedAddress(d, cs, "", log)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(h.logText(t), "-public has no ?sock=") {
-		t.Error("no warning for a -public without ?sock= behind the shared port")
+	port := cs.ln.Addr().(*net.TCPAddr).Port
+	if !strings.HasPrefix(pub, fmt.Sprintf("ccb.example.org:%d", port)) {
+		t.Errorf("advertised %q, want ccb.example.org:%d", pub, port)
+	}
+}
+
+// TestPublicNamesAnotherSock: behind the shared port, a -public naming no id
+// or another one is warned about; it is still what is advertised.
+func TestPublicNamesAnotherSock(t *testing.T) {
+	h := newSharedPortHost(t)
+	d, log := h.daemon(t, nil)
+	cs := open(t, d, log, "", false, "ccb", "")
+	const warning = "-public does not name this broker's shared-port id"
+	for _, tc := range []struct {
+		public string
+		warn   bool
+	}{
+		{"ccb.example.org:9618?sock=ccb", false},
+		{"ccb.example.org:9618?sock=ccb_123_abcd", true},
+		{"ccb.example.org:9618", true},
+	} {
+		before := strings.Count(h.logText(t), warning)
+		if pub, _ := advertisedAddress(d, cs, tc.public, log); pub != tc.public {
+			t.Errorf("advertised %q, want -public %q", pub, tc.public)
+		}
+		if warned := strings.Count(h.logText(t), warning) > before; warned != tc.warn {
+			t.Errorf("-public %s: warned %v, want %v", tc.public, warned, tc.warn)
+		}
+	}
+}
+
+// TestBindSharedPortID: every per-level policy checks FS channel binding
+// against the id the endpoint was registered under, without changing the
+// policy it was built from.
+func TestBindSharedPortID(t *testing.T) {
+	built := &security.SecurityConfig{SharedPortID: "ccb_1_abcd"}
+	srv := cedarserver.New(&security.SecurityConfig{})
+	srv.SecurityConfigForCommand = func(int) *security.SecurityConfig { return built }
+	bindSharedPortID(srv, "ccb")
+	if got := srv.SecurityConfigForCommand(67).SharedPortID; got != "ccb" {
+		t.Errorf("SharedPortID %q, want ccb", got)
+	}
+	if built.SharedPortID != "ccb_1_abcd" {
+		t.Errorf("the built policy was changed to %q", built.SharedPortID)
 	}
 }
 
 func TestGeneratedSharedPortID(t *testing.T) {
+	if id := generateEndpointName("CCB"); !regexp.MustCompile(fmt.Sprintf(`^ccb_%d_[0-9a-f]{4}$`, os.Getpid())).MatchString(id) {
+		t.Errorf("generateEndpointName(CCB) = %q", id)
+	}
 	for id, want := range map[string]bool{
 		"ccb_12345_a1b2":   true,
 		"ccb_12345_a1b2_3": true,

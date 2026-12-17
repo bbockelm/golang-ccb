@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
 )
@@ -24,10 +26,12 @@ import (
 // completion proves the Go CCB serves C++ daemons seamlessly.
 //
 // The pool runs condor_shared_port, as pools do by default, and the broker is
-// an endpoint on it with the fixed id CCB_ARGS = -sock ccb gives it: the
-// startd's CCB_ADDRESS is the shared port's address with ?sock=ccb. The
-// broker is given -listen too, and must not bind it. The restart case then
-// restarts the broker and runs a second job through the same CCB_ADDRESS.
+// an endpoint on it with the id CCB_ARGS = -sock ccb gives it: the startd's
+// CCB_ADDRESS is the shared port's address with ?sock=ccb. The restart case
+// restarts the broker and runs a second job through the same CCB_ADDRESS and
+// ccbid. The listen case also gives the broker -listen, which it binds as
+// well: the startd registers through the shared port, and the contact it gets
+// names the -listen port, which the shadow's request goes to.
 //
 // It runs under two policies the startd registers (CCB_REGISTER, at DAEMON)
 // under: integrity required with encryption optional, and encryption required
@@ -53,6 +57,7 @@ func TestGoCCBUnderCondorMaster(t *testing.T) {
 		{"encryption", masterPoolOpts{policy: encryption, sharedPort: true}},
 		{"schedccb", masterPoolOpts{policy: encryption + "\nSEC_DEFAULT_CRYPTO_METHODS = AES, BLOWFISH, 3DES", sharedPort: true, privateSchedd: true}},
 		{"restart", masterPoolOpts{policy: encryption, sharedPort: true, restart: true}},
+		{"listen", masterPoolOpts{policy: encryption, sharedPort: true, listen: true}},
 		// Shared port off: the broker serves on the command socket the master
 		// creates for it (-p), and still binds nothing more.
 		{"noSharedPort", masterPoolOpts{policy: encryption}},
@@ -71,6 +76,7 @@ type masterPoolOpts struct {
 	sharedPort    bool   // USE_SHARED_PORT, with the broker at ?sock=ccb on it
 	privateSchedd bool   // the schedd is CCB-routed too
 	restart       bool   // restart the broker and run a second job
+	listen        bool   // give the broker -listen as well
 	sock          string // without shared port: a ?sock= to add to the startd's CCB_ADDRESS
 }
 
@@ -109,17 +115,19 @@ func testGoCCBUnderCondorMaster(t *testing.T, o masterPoolOpts) {
 	// the broker has a port of its own, which -p has the master create.
 	collectorPort := freePort(t)
 	ccbPort := freePort(t)
-	// -listen is given in both modes and must be bound in neither.
-	unusedPort := freePort(t)
+	listenPort := freePort(t)
 	var ccbAddr, ccbArgs, sharedPort string
 	if o.sharedPort {
 		ccbAddr = fmt.Sprintf("127.0.0.1:%d?sock=ccb", collectorPort)
-		ccbArgs = fmt.Sprintf("-sock ccb -listen 127.0.0.1:%d", unusedPort)
+		ccbArgs = "-sock ccb"
 		sharedPort = "True"
 	} else {
 		ccbAddr = fmt.Sprintf("127.0.0.1:%d", ccbPort)
-		ccbArgs = fmt.Sprintf("-p %d -public %s -listen 127.0.0.1:%d", ccbPort, ccbAddr, unusedPort)
+		ccbArgs = fmt.Sprintf("-p %d", ccbPort)
 		sharedPort = "False"
+	}
+	if o.listen {
+		ccbArgs += fmt.Sprintf(" -listen 127.0.0.1:%d", listenPort)
 	}
 	startdCCBAddr := ccbAddr
 	if o.sock != "" {
@@ -220,11 +228,31 @@ NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 	// registering (the startd) and/or a request being brokered.
 	assertGoCCBActive(t, logDir)
 	ccbLog := filepath.Join(logDir, "CcbLog")
-	assertListenIgnored(t, ccbLog, unusedPort)
-	if o.sharedPort {
+	switch {
+	case o.listen:
+		// Registered through the shared port; the contact names -listen.
+		want := fmt.Sprintf("127.0.0.1:%d", listenPort)
+		if c, err := net.DialTimeout("tcp", want, 2*time.Second); err != nil {
+			t.Fatalf("the -listen port %s is not bound: %v", want, err)
+		} else {
+			_ = c.Close()
+		}
+		re := regexp.MustCompile(`registered with CCB server ` + regexp.QuoteMeta(ccbAddr) + ` as ccbid (\S+)`)
+		data, _ := os.ReadFile(filepath.Join(logDir, "StartLog"))
+		m := re.FindSubmatch(data)
+		if m == nil {
+			dumpLog(t, filepath.Join(logDir, "StartLog"))
+			t.Fatalf("the startd did not register through %s", ccbAddr)
+		}
+		if !strings.HasPrefix(string(m[1]), want) {
+			t.Fatalf("the startd's ccbid is %s, want the -listen address %s", m[1], want)
+		}
+	case o.sharedPort:
 		// The contact the broker hands out is the address the startd was
 		// given: the shared port's, with sock=ccb.
-		if got := waitForCCBContact(t, ccbLog); !strings.HasPrefix(got, fmt.Sprintf("127.0.0.1:%d?", collectorPort)) || !strings.Contains(got, "sock=ccb") {
+		got := waitForCCBContact(t, ccbLog)
+		info, err := addresses.ParseSinful(got)
+		if err != nil || !strings.HasPrefix(got, fmt.Sprintf("127.0.0.1:%d?", collectorPort)) || info.SharedPortID != "ccb" {
 			t.Fatalf("Go CCB advertises %s, want the shared port 127.0.0.1:%d with sock=ccb", got, collectorPort)
 		}
 	}
@@ -292,28 +320,27 @@ queue 1
 	if after := waitForNthCCBContact(t, ccbLog, 2); after != before {
 		t.Fatalf("Go CCB advertised %s before its restart and %s after", before, after)
 	}
-	assertListenIgnored(t, ccbLog, unusedPort)
-	// The startd registers again (keeping its ccbid, from the session cache);
+	// The startd registers again, keeping its ccbid (from the session cache);
 	// then a job runs through the restarted broker.
 	waitForLogCount(t, ccbLog, "target registered", 2)
+	ids := registeredCCBIDs(t, ccbLog)
+	if len(ids) < 2 || ids[0] != ids[len(ids)-1] {
+		t.Fatalf("the startd's ccbid changed across the restart: %q", ids)
+	}
 	runJob(filepath.Join(tmp, "job2.log"))
 	assertBrokered(t, ccbLog, 2)
 	t.Log("second job completed through the restarted Go CCB")
 }
 
-// assertListenIgnored checks that the broker did not bind its -listen port
-// and logged that it ignored it.
-func assertListenIgnored(t *testing.T, ccbLog string, port int) {
+// registeredCCBIDs lists the ccbid of each "target registered" line.
+func registeredCCBIDs(t *testing.T, ccbLog string) []string {
 	t.Helper()
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
-		_ = c.Close()
-		dumpLog(t, ccbLog)
-		t.Fatalf("something listens on the -listen port %d; under condor_master the broker must bind no port of its own", port)
+	data, _ := os.ReadFile(ccbLog)
+	var ids []string
+	for _, m := range regexp.MustCompile(`msg="target registered".* ccbid="([^"]+)"`).FindAllSubmatch(data, -1) {
+		ids = append(ids, string(m[1]))
 	}
-	if data, _ := os.ReadFile(ccbLog); !strings.Contains(string(data), "-listen (CCB_LISTEN) is ignored") {
-		dumpLog(t, ccbLog)
-		t.Fatal("the Go CCB did not log that it ignored -listen")
-	}
+	return ids
 }
 
 // assertBrokered checks the broker forwarded at least n requests.
@@ -526,7 +553,7 @@ SEC_CLIENT_ENCRYPTION = OPTIONAL
 	}
 	// Without -sock in CCB_ARGS the master makes the id up, and it changes
 	// when the master restarts; the broker says so.
-	if data, _ := os.ReadFile(ccbLog); !strings.Contains(string(data), "set CCB_ARGS = -sock ccb") {
+	if data, _ := os.ReadFile(ccbLog); !strings.Contains(string(data), "the shared-port id was generated") {
 		dumpLog(t, ccbLog)
 		t.Error("the Go CCB did not warn that its shared-port id was generated")
 	}
@@ -618,6 +645,75 @@ SEC_CLIENT_ENCRYPTION = OPTIONAL
 	}
 	if got := pingTable(t, configFile, addr)["ADMINISTRATOR"].decision; got != "ALLOW" {
 		t.Errorf("condor_ping ADMINISTRATOR after admitting the caller: decision %q, want ALLOW", got)
+	}
+}
+
+// TestGoCCBSelfRegisteredSock runs the Go CCB outside condor_master on a host
+// whose master runs condor_shared_port. It registers its own endpoint there
+// under exactly -sock, as a DaemonCore daemon does, and advertises the shared
+// port's address with that id. condor_ping reaches it there with FS, which an
+// HTCondor 25.14+ client binds to the id it dialed: the broker must check the
+// binding against -sock, not against the id golang-htcondor first registered.
+func TestGoCCBSelfRegisteredSock(t *testing.T) {
+	for _, tool := range []string{"condor_master", "condor_ping"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not found in PATH, skipping integration test", tool)
+		}
+	}
+	tmp := t.TempDir()
+	ccbBin := filepath.Join(tmp, "htc-ccb")
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", ccbBin, "./cmd/htc-ccb").CombinedOutput(); err != nil {
+		t.Fatalf("building htc-ccb: %v\n%s", err, out)
+	}
+	// A Unix socket path is limited to about 100 bytes, which the harness's
+	// directories on macOS exceed; give the pool a short socket directory.
+	sockDir, err := os.MkdirTemp("", "ds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	h := htcondor.SetupCondorHarnessWithConfig(t, `
+DAEMON_LIST = MASTER, COLLECTOR
+DAEMON_SOCKET_DIR = `+sockDir+`
+CCB_ADVERTISE = false
+CCB_LOG = $(LOG)/CcbLog
+CCB_DEBUG = D_FULLDEBUG D_SECURITY
+CCB_LIMIT_ASN_DOWNLOAD = false
+SEC_DEFAULT_CRYPTO_METHODS = AES
+SEC_DEFAULT_AUTHENTICATION_METHODS = FS
+SEC_CLIENT_AUTHENTICATION_METHODS = FS
+SEC_DAEMON_AUTHENTICATION = REQUIRED
+`)
+	defer h.Shutdown()
+	configFile := h.GetConfigFile()
+	logDir := h.GetLogDir()
+	ccbLog := filepath.Join(logDir, "CcbLog")
+	defer saveLogs(t, logDir)
+
+	cmd := exec.Command(ccbBin, "-sock", "ccbsolo")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "CONDOR_INHERIT=") && !strings.HasPrefix(kv, "CONDOR_PRIVATE_INHERIT=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "CONDOR_CONFIG="+configFile)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	}()
+
+	contact := waitForCCBContact(t, ccbLog)
+	if info, err := addresses.ParseSinful(contact); err != nil || info.SharedPortID != "ccbsolo" {
+		dumpLog(t, ccbLog)
+		t.Fatalf("Go CCB advertises %s, want sock=ccbsolo", contact)
+	}
+	row := pingTableOf(t, configFile, "-addr", "<"+contact+">")["DAEMON"]
+	if row.decision != "ALLOW" || row.auth != "FS" {
+		dumpLog(t, ccbLog)
+		t.Fatalf("condor_ping DAEMON through the shared port: %+v, want ALLOW with FS", row)
 	}
 }
 
