@@ -23,9 +23,14 @@ const (
 type AuditEvents struct {
 	// Registrations records each CCB_REGISTER (app.ccb.register).
 	Registrations bool
-	// Requests records each CCB_REQUEST, CCB_PROXY_CONNECT and relay hop
-	// forwarded down this broker's upstream registration (app.ccb.request).
+	// Requests records each CCB_REQUEST, CCB_PROXY_CONNECT, relay hop
+	// forwarded down this broker's upstream registration, and flow of a job
+	// through this broker's VPN (app.ccb.request).
 	Requests bool
+	// JobFlows records the flows of jobs alone, as Requests would: each
+	// CCB_PROXY_CONNECT that opens one, and each flow through this broker's
+	// VPN.
+	JobFlows bool
 }
 
 // SetAuditEvents changes which registrations and requests are recorded,
@@ -33,11 +38,13 @@ type AuditEvents struct {
 func (s *Server) SetAuditEvents(ev AuditEvents) {
 	s.auditRegistrations.Store(ev.Registrations)
 	s.auditRequests.Store(ev.Requests)
+	s.auditJobFlows.Store(ev.JobFlows)
 }
 
 // AuditEvents returns which registrations and requests are recorded.
 func (s *Server) AuditEvents() AuditEvents {
-	return AuditEvents{Registrations: s.auditRegistrations.Load(), Requests: s.auditRequests.Load()}
+	return AuditEvents{Registrations: s.auditRegistrations.Load(), Requests: s.auditRequests.Load(),
+		JobFlows: s.auditJobFlows.Load()}
 }
 
 // maxAuditString bounds each string a peer chose (a name, an address, a
@@ -147,6 +154,8 @@ func limitDetails(d map[string]any, err error) {
 type requestAudit struct {
 	j  audit.AppRecorder
 	op string
+	// jobsOnly records the request only if it is a job's flow.
+	jobsOnly bool
 	auditPeer
 
 	requested  string // the ccbid (or, for CCB_PROXY_CONNECT, the address) asked for, as sent

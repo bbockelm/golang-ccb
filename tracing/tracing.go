@@ -248,6 +248,8 @@ func requestSpanName(op string) string {
 		return "ccb.proxy_connect"
 	case ccbserver.OpInboundRelay:
 		return "ccb.inbound_relay"
+	case ccbserver.OpJobFlow:
+		return "ccb.job_flow"
 	}
 	return "ccb." + strings.ToLower(op)
 }

@@ -1,7 +1,10 @@
 package ccbserver
 
 import (
+	"errors"
 	"net"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -45,6 +48,41 @@ func TestAwaitBytesNeverSplitsWhatArrived(t *testing.T) {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatal("still waiting after the end of the stream")
+		}
+	}
+}
+
+// TestSpliceTCPPassesOnAReset: a connection reset while the relay waits for
+// it ends the relay with the reset, not as if it had ended cleanly.
+func TestSpliceTCPPassesOnAReset(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		src, peer := tcpPair(t)
+		dst, _ := tcpPair(t)
+		done := make(chan error, 1)
+		if !wait {
+			reset(peer)
+			// Poll, which leaves the error for the relay to find.
+			for deadline := time.Now().Add(5 * time.Second); !tcpFailed(src); {
+				if time.Now().After(deadline) {
+					t.Fatal("the reset never arrived")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		go func() {
+			_, err := spliceTCP(dst.(*net.TCPConn), src.(*net.TCPConn), new(atomic.Int64))
+			done <- err
+		}()
+		if wait {
+			reset(peer)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, syscall.ECONNRESET) {
+				t.Errorf("reset while waiting is %v: the relay ended with %v, want a reset", wait, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("reset while waiting is %v: the relay is still waiting", wait)
 		}
 	}
 }

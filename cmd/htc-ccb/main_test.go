@@ -91,7 +91,7 @@ func startTestBroker(t *testing.T, knobs map[string]string) *testBroker {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		_ = serveBroker(ctx, d, srv, az, ln)
+		_ = serveBroker(ctx, d, srv, az, nil, ln)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -371,5 +371,16 @@ func TestAuditRequestsKnob(t *testing.T) {
 	}
 	if len(requests) != 1 {
 		t.Errorf("app.ccb.request records by actor = %q, want only bob's: the knob was off for alice's", requests)
+	}
+}
+
+// Jobs' flows are recorded unless the configuration says not to; other
+// requests only if it says to.
+func TestAuditEventsDefaults(t *testing.T) {
+	if ev := auditEvents(mapGetter{}); ev.Registrations || ev.Requests || !ev.JobFlows {
+		t.Errorf("by default: %+v", ev)
+	}
+	if ev := auditEvents(mapGetter{"CCB_AUDIT_JOB_FLOWS": "false"}); ev.JobFlows {
+		t.Errorf("CCB_AUDIT_JOB_FLOWS = false: %+v", ev)
 	}
 }

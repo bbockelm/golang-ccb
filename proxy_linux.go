@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -23,7 +24,7 @@ func spliceTCP(dst, src *net.TCPConn, n *atomic.Int64) (done bool, err error) {
 	for {
 		want, err := awaitBytes(raw)
 		if err != nil {
-			return true, err
+			return true, &net.OpError{Op: "read", Net: "tcp", Source: src.LocalAddr(), Addr: src.RemoteAddr(), Err: err}
 		}
 		w, err := dst.ReadFrom(&io.LimitedReader{R: src, N: want})
 		n.Add(w)
@@ -34,12 +35,17 @@ func spliceTCP(dst, src *net.TCPConn, n *atomic.Int64) (done bool, err error) {
 }
 
 // awaitBytes waits until a connection has bytes to read, and returns how many
-// there are, up to spliceChunk. At the end of the stream, or on an error, it
-// is not 0, so that the read that follows finds which.
+// there are, up to spliceChunk. At the end of the stream it is not 0, so that
+// the read that follows finds it.
+//
+// A connection that failed, as one that was reset, returns its error. The
+// kernel tells a socket's error once, to whichever call asks first, and here
+// that is the peek: a read after it would find only the end of the stream.
 func awaitBytes(raw interface {
 	Read(func(uintptr) bool) error
 }) (int64, error) {
 	want := int64(1)
+	var failed error
 	err := raw.Read(func(fd uintptr) bool {
 		for {
 			n, err := unix.IoctlGetInt(int(fd), unix.TIOCINQ)
@@ -57,11 +63,22 @@ func awaitBytes(raw interface {
 			// already have.
 			var b [1]byte
 			n, _, err = unix.Recvfrom(int(fd), b[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-			if n <= 0 || err != nil {
-				return !errors.Is(err, unix.EAGAIN)
+			switch {
+			case errors.Is(err, unix.EINTR):
+				continue
+			case errors.Is(err, unix.EAGAIN):
+				return false
+			case err != nil:
+				failed = os.NewSyscallError("recvfrom", err)
+				return true
+			case n == 0:
+				return true
 			}
 			// Some arrived in between: ask again how many.
 		}
 	})
+	if err == nil {
+		err = failed
+	}
 	return want, err
 }

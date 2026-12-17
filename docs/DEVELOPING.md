@@ -40,8 +40,11 @@ A release is cut with `gh release create vX.Y.Z --target <commit on main>`; the
 | `transport/carrier/` | yamux multiplexing over one byte pipe — what turns a single tunnel into many connections |
 | `transport/wscarrier/` | the WebSocket carrier, including HTTP `CONNECT` through a site proxy |
 | `transport/fstun/` | the filesystem carrier |
+| `vpn/`, `vpn/vpnwire/` | jobs' networks: a userspace TCP/IP stack (gVisor's) per job behind a unix socket, and the messages on that socket. `jobnet.go` sends jobs' flows to the next hop and `jobexit.go` is the policy at the exit. Only `vpn/` links the stack |
+| `cmd/htc-ccb-vpn/` | makes jobs' interfaces and hands them to the broker: a Docker network driver, and `exec`. Linux only |
 | `internal/proxytest/` | the in-process `CONNECT` proxy the fast tests use |
 | `test/e2e-squid/` | the container tier: a real squid, a node with no route out |
+| `test/e2e-vpn/` | the container tier for jobs' networks: both brokers, the Docker driver and `exec`, in a Docker of their own |
 | `test/load/` | a load generator: a large pool's registrations and requests, restarts, rate limits and lockouts |
 | `packaging/` | nfpm configuration, the RPM build, the no-cgo check |
 
@@ -49,6 +52,9 @@ Dependencies of note: [`cedar`](https://github.com/htcondor/cedar) for the
 CEDAR wire protocol and security, and
 [`golang-htcondor`](https://github.com/htcondor/golang-htcondor) for
 configuration, logging and the DaemonCore conventions.
+gVisor (`vpn/`) has no releases for Go modules, so `go.mod` pins a commit of its
+`go` branch. It also sets the oldest Go this builds with; take a newer commit
+only if its own `go` directive is one to require.
 
 ---
 
@@ -118,7 +124,7 @@ go test ./... -short                # skip the process-level pool tests
 go test ./... -race -timeout=15m    # what CI runs
 ```
 
-Four tiers, in ascending cost:
+The tiers, in ascending cost:
 
 | Tier | Where | Needs | Runs |
 |---|---|---|---|
@@ -127,6 +133,7 @@ Four tiers, in ascending cost:
 | pool integration | `ccb_master_integration_test.go`, `binary_e2e_test.go` | `condor_master`, `condor_submit`, `condor_wait` on `PATH` | every push in CI, which installs HTCondor |
 | SSH carrier | `ssh_integration_test.go` | nothing — the sshd is `internal/sshtest`, in-process | every push |
 | helper staging | `ssh_integration_test.go` | nothing; builds `cmd/htc-ccb-splice` once per run | every push |
+| jobs' networks | `test/e2e-vpn/` | Docker that runs privileged containers | every push, on amd64 and arm64 |
 | container | `test/e2e-squid/` | Docker, a real squid | nightly, on push, or on a PR labelled `squid-e2e` |
 
 The SSH tier runs the *real* binary at the far end: an in-process sshd that
@@ -157,6 +164,18 @@ docker compose down -v
 
 Its first assertion is that the worker-node container has no route off its own
 network. Everything after it would be vacuous otherwise.
+
+The tier for jobs' networks builds for the Docker server's platform and runs in
+one privileged container, so nothing is added to your own Docker. None of its
+tests skip. Arguments go to the test binary:
+
+```sh
+test/e2e-vpn/run.sh -test.run Exec
+```
+
+On Ubuntu 24.04 `exec` needs `sysctl kernel.apparmor_restrict_unprivileged_userns=0`
+on the host. With `-race` on arm64 gVisor's stack spins where it should sleep,
+so `go test -race ./vpn/...` is slow there.
 
 Lint with the repository's own configuration:
 
@@ -265,8 +284,9 @@ HTTP proxy, or a shared filesystem) with yamux multiplexing on top.
 ## 5. Packaging and releases
 
 Tagging `vX.Y.Z` runs `.github/workflows/release.yml`, which builds the daemon
-for linux and darwin on amd64 and arm64, checks every binary is static and
-cgo-free, packages a tarball each and an RPM per Linux architecture, and
+for linux and darwin on amd64 and arm64, and `htc-ccb-vpn` for linux, checks
+every binary is static and cgo-free, packages a tarball each and an RPM per
+Linux architecture, and
 attaches them to a **draft** GitHub release with a `SHA256SUMS.txt`. Publishing
 the draft is a separate, human act. A `workflow_dispatch` run does the same
 build and uploads the result as a workflow artifact without touching releases,
@@ -276,8 +296,9 @@ Build an RPM locally:
 
 ```sh
 (cd .github/tools && GOWORK=off go build -o "$HOME/go/bin/nfpm" github.com/goreleaser/nfpm/v2/cmd/nfpm)
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o build/htc-ccb-amd64 ./cmd/htc-ccb
-packaging/build-rpm.sh build/htc-ccb-amd64 amd64 v0.0.0-dev
+mkdir -p build/amd64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o build/amd64 ./cmd/htc-ccb ./cmd/htc-ccb-vpn
+packaging/build-rpm.sh build/amd64 amd64 v0.0.0-dev
 ```
 
 - `packaging/nfpm.yaml` — what goes where. `nfpm` expands environment variables

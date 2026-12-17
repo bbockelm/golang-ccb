@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"github.com/htcondor/golang-htcondor/audit"
 
 	"github.com/bbockelm/golang-ccb/asn"
+	"github.com/bbockelm/golang-ccb/internal/seldom"
 	"github.com/bbockelm/golang-ccb/transport/carrier"
 	"github.com/bbockelm/golang-ccb/transport/httpcarrier"
 )
@@ -97,12 +99,44 @@ type Config struct {
 
 	// OutboundTargetAllowlist bounds which targets an outbound proxy may dial
 	// (host, CIDR, or "*"-glob patterns matched against the target host).
-	// Deny-by-default: an empty list permits NO remote targets. Loopback and
-	// link-local targets are always refused regardless of the list. Mirrors
+	// An empty list permits every target but loopback and link-local ones,
+	// which are refused whatever the list says. Mirrors
 	// config CCB_OUTBOUND_TARGET_ALLOWLIST. Enforced by the broker that performs
 	// the actual TCP dial (the exit); a next-hop forwarder defers egress control
 	// to the exit. Only meaningful with OutboundProxy.
 	OutboundTargetAllowlist []string
+
+	// VPNExit has this broker dial the flows of jobs on the networks of
+	// other brokers' VPNs (jobexit.go), which reach it as CCB_PROXY_CONNECTs.
+	// Those go by VPNTargetAllowlist, not OutboundTargetAllowlist. It needs
+	// OutboundProxy. Mirrors config CCB_VPN_EXIT.
+	VPNExit bool
+
+	// VPNAuthorizer reports whether the peer at peerAddr, authenticated as user,
+	// may send jobs' traffic to this broker, to dial or to forward, on top of
+	// what Authorizer lets it do. Nil lets nobody. Mirrors config CCB_VPN_ALLOW
+	// and CCB_VPN_DENY.
+	VPNAuthorizer func(peerAddr, user string) bool
+
+	// VPNTargetAllowlist is where jobs may connect. Empty is every public
+	// address. An address that is not public needs an entry of its own: see
+	// jobExitPolicy. Mirrors config CCB_VPN_TARGET_ALLOWLIST.
+	VPNTargetAllowlist []netip.Prefix
+
+	// VPNTargetDenylist is where jobs may not connect, whatever
+	// VPNTargetAllowlist says. Mirrors config CCB_VPN_TARGET_DENYLIST.
+	VPNTargetDenylist []netip.Prefix
+
+	// VPNBlockedPorts are ports jobs may not connect to over TCP or UDP, at
+	// any address. Nil is DefaultVPNBlockedPorts; to block none, make it
+	// empty and not nil. Mirrors config CCB_VPN_BLOCKED_PORTS.
+	VPNBlockedPorts []uint16
+
+	// VPNOwnCarrier gives jobs' traffic a carrier of its own to each next hop
+	// that is a wss://, ws://, https:// or tcp:// one, opened when the first of
+	// their flows needs it. Otherwise it shares the carrier of the broker's other
+	// connections. Mirrors config CCB_VPN_OWN_TUNNEL.
+	VPNOwnCarrier bool
 
 	// OutboundNextHop, if set, makes this an "inside" CCB: instead of dialing an
 	// outbound target directly, it forwards the CCB_PROXY_CONNECT to this next-hop
@@ -473,6 +507,10 @@ type Server struct {
 	srv      *cedarserver.Server
 	outbound outboundTransport // how an outbound proxy reaches a target (direct dial or next-hop CCB)
 
+	jobNet      atomic.Pointer[JobNetwork] // set once this broker serves jobs a network
+	jobsRefused seldom.Log                 // requests that mayCarryJobs refused
+	jobExit     jobExitPolicy              // where the jobs this broker dials for may connect
+
 	mu         sync.Mutex
 	nextID     uint64
 	nextReq    uint64
@@ -501,6 +539,7 @@ type Server struct {
 	// What Config.AuditJournal records (see audit_events.go).
 	auditRegistrations atomic.Bool
 	auditRequests      atomic.Bool
+	auditJobFlows      atomic.Bool
 
 	// setLimits serializes SetLimits, so the policy and the per-target
 	// limits derived from it always come from the same reconfig.
@@ -551,6 +590,9 @@ type Server struct {
 	// or nil when no hop is a carrier.
 	hopCarriers []*carrierClient
 	carrier     *carrierClient
+	// jobCarriers are the second carriers of hopCarriers, for jobs' traffic
+	// alone (Config.VPNOwnCarrier).
+	jobCarriers []*carrierClient
 
 	// console rendezvouses a carrier that needs a person with an administrator
 	// who has attached to finish the login.
@@ -618,13 +660,25 @@ type replyResult struct {
 	errMsg  string
 }
 
+func (c *Config) check() error {
+	switch {
+	case c.PublicAddress == "":
+		return fmt.Errorf("ccbserver: PublicAddress is required")
+	case c.Security == nil:
+		return fmt.Errorf("ccbserver: Security is required")
+	case c.VPNExit && !c.OutboundProxy:
+		return fmt.Errorf("ccbserver: VPNExit needs OutboundProxy")
+	}
+	return nil
+}
+
 // New creates a CCB Server.
 func New(cfg Config) (*Server, error) {
-	if cfg.PublicAddress == "" {
-		return nil, fmt.Errorf("ccbserver: PublicAddress is required")
+	if err := cfg.check(); err != nil {
+		return nil, err
 	}
-	if cfg.Security == nil {
-		return nil, fmt.Errorf("ccbserver: Security is required")
+	if cfg.VPNBlockedPorts == nil {
+		cfg.VPNBlockedPorts = DefaultVPNBlockedPorts
 	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 60 * time.Second
@@ -672,6 +726,7 @@ func New(cfg Config) (*Server, error) {
 		carrierExhausted: make(chan struct{}),
 		console:          newOperatorConsole(),
 		gate:             &carrier.HumanGate{},
+		jobExit:          jobExitPolicy{allow: cfg.VPNTargetAllowlist, deny: cfg.VPNTargetDenylist, blocked: cfg.VPNBlockedPorts, public: cfg.PublicAddress},
 	}
 	s.pipes.setCaps(s.carrierUnauthorizedLimit(), s.carrierHTTPSLimit())
 	if s.pipes.holdPending {
@@ -873,7 +928,7 @@ func (s *Server) startBackground(ctx context.Context) {
 	if len(s.hopCarriers) > 0 {
 		go func() {
 			<-ctx.Done()
-			for _, cc := range s.hopCarriers {
+			for _, cc := range append(s.hopCarriers, s.jobCarriers...) {
 				cc.close()
 			}
 		}()
@@ -978,6 +1033,11 @@ func (s *Server) authorize(c *cedarserver.Conn, command int) error {
 		}
 	}
 	return fmt.Errorf("authorization denied for command %d from %s (user %q)", command, c.RemoteAddr, user)
+}
+
+// mayCarryJobs reports whether c's peer may send jobs' traffic here.
+func (s *Server) mayCarryJobs(c *cedarserver.Conn) bool {
+	return s.cfg.VPNAuthorizer != nil && s.cfg.VPNAuthorizer(c.RemoteAddr, c.AuthorizationUser())
 }
 
 // notePipeAuthorized records, for a command that arrived over a carrier pipe,
@@ -1789,6 +1849,7 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		return nil, fmt.Errorf("ccbserver: OutboundNextHopSecurity is required when OutboundNextHop is set")
 	}
 	var nts []hopTransport
+	var err error
 	for _, hop := range hops {
 		// Trivial self-loop guard. A deeper A->B->A cycle is a
 		// misconfiguration bounded by the connect timeout; the wire format
@@ -1807,6 +1868,9 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		}
 		if cc := s.carrierFor(hop); cc != nil {
 			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
+			if nt.jobs, err = s.jobCarrier(cc.ref); err != nil {
+				return nil, err
+			}
 		}
 		nts = append(nts, hopTransport{broker: hop, t: nt})
 	}

@@ -33,10 +33,10 @@ type bubbleBroker struct {
 	conns map[string][]net.Conn // the broker's end of each connection, by peer
 }
 
-func newBubbleBroker(t *testing.T, lim Limits) *bubbleBroker {
+func newBubbleBroker(t *testing.T, lim Limits, mods ...func(*Config)) *bubbleBroker {
 	t.Helper()
 	b := &bubbleBroker{t: t, journal: &fakeJournal{}, log: &logCatcher{}, port: 30000, conns: map[string][]net.Conn{}}
-	srv, err := New(Config{
+	cfg := Config{
 		PublicAddress:  "192.0.2.100:9618",
 		Security:       plaintextSec(),
 		RequestTimeout: 30 * time.Second,
@@ -46,7 +46,11 @@ func newBubbleBroker(t *testing.T, lim Limits) *bubbleBroker {
 		// The scenarios register without credentials and are about what a
 		// registration's vouching does, not who may vouch.
 		anyIdentityVouches: true,
-	})
+	}
+	for _, mod := range mods {
+		mod(&cfg)
+	}
+	srv, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

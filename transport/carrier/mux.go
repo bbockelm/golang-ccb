@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	hashicorp "github.com/hashicorp/yamux"
+
+	"github.com/bbockelm/golang-ccb/transport/carrier/internal/yamux"
 )
 
 // DefaultKeepalive is how often an idle carrier sends a yamux ping when no
@@ -126,7 +128,7 @@ type PipeHooks struct {
 // It must forward CloseWrite. A relay probes for that method, and an embedded
 // net.Conn does not expose it, so a wrapper that forgets leaves every spliced
 // bulk transfer looking truncated while control traffic still works -- see
-// halfCloseStream.
+// halfCloseStream. The same goes for Reset.
 type pipeConn struct {
 	net.Conn
 	pipeID uint64
@@ -255,6 +257,54 @@ func (c *pipeConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return fmt.Errorf("carrier: %T cannot half-close", c.Conn)
+}
+
+// Reset ends the stream both ways at once, and its peer's reads and writes
+// fail where Close would let the peer take what it has for all there is.
+func (c *pipeConn) Reset() {
+	if !c.readTried.Load() {
+		c.state.started()
+	}
+	c.closeOnce.Do(func() { c.state.open.Add(-1) })
+	if st, ok := c.Conn.(*yamux.Stream); ok {
+		st.Reset()
+	} else {
+		_ = c.Conn.Close()
+	}
+	if m := c.state.meter; m != nil {
+		m.closedLocally(c.id)
+	}
+}
+
+// Gone returns a channel that is closed when the stream has been reset, by
+// either end, or its carrier has ended, whether or not anything is using it.
+func (c *pipeConn) Gone() <-chan struct{} {
+	if st, ok := c.Conn.(*yamux.Stream); ok {
+		return st.Gone()
+	}
+	return nil
+}
+
+// Settle waits, after Reset, until the peer has had time to see it.
+func (c *pipeConn) Settle() {
+	if st, ok := c.Conn.(*yamux.Stream); ok {
+		st.Settle()
+	}
+}
+
+// Background marks c, if it is a stream of a carrier, as one that must not get
+// in the way of the others: it sends when they have nothing to, and no more
+// than delays them little. A background stream may have more on its way to this
+// end than others, so that it is not slow when it has the carrier to itself,
+// and once closed for writing it stays open until the peer ends it or Close is
+// called. Each end marks its own.
+func Background(c net.Conn) {
+	if pc, ok := c.(*pipeConn); ok {
+		c = pc.Conn
+	}
+	if st, ok := c.(*yamux.Stream); ok {
+		st.SetBackground()
+	}
 }
 
 // PipeOf returns the carrier pipe a connection arrived on, for a connection
@@ -456,7 +506,7 @@ func (l *MuxListener) acceptStreams(sess *yamux.Session, pipe net.Conn, pipeID u
 			continue
 		}
 		state.open.Add(1)
-		st := net.Conn(&pipeConn{Conn: withHalfClose(raw), pipeID: pipeID, id: raw.StreamID(), state: state})
+		st := net.Conn(&pipeConn{Conn: raw, pipeID: pipeID, id: raw.StreamID(), state: state})
 		if probation != nil && !mustAuthorize {
 			probation.Stop()
 		}
@@ -638,7 +688,7 @@ func (d *MuxDialer) Open(ctx context.Context) (net.Conn, error) {
 			ch <- res{nil, err}
 			return
 		}
-		ch <- res{withHalfClose(st), nil}
+		ch <- res{st, nil}
 	}()
 	select {
 	case r := <-ch:
@@ -656,7 +706,8 @@ func (d *MuxDialer) Closed() bool { return d.sess.IsClosed() }
 
 func (d *MuxDialer) Close() error { return d.sess.Close() }
 
-// halfCloseStream gives a yamux stream the CloseWrite a relay needs.
+// halfCloseStream gives a stream of hashicorp's yamux the CloseWrite a relay
+// needs. This package's own streams have one.
 //
 // yamux has no CloseWrite method, so a relay that probes for one finds nothing
 // and cannot tell its peer that the sender has finished. The peer then waits
@@ -670,7 +721,7 @@ func (d *MuxDialer) Close() error { return d.sess.Close() }
 // says so -- "LocalClose only prohibits further local writes. Handle reads
 // normally." A stream whose peer has already closed goes fully closed instead,
 // which is also right: there is nothing left to read.
-type halfCloseStream struct{ *yamux.Stream }
+type halfCloseStream struct{ *hashicorp.Stream }
 
 // CloseWrite ends this side's sending without disturbing what is still
 // arriving the other way.
@@ -679,12 +730,7 @@ type halfCloseStream struct{ *yamux.Stream }
 // declares no Close of its own, so there is no recursion.
 func (s halfCloseStream) CloseWrite() error { return s.Close() }
 
-// withHalfClose adapts a yamux stream for use as a relay endpoint. It is
-// applied wherever a stream leaves this package, so nothing downstream has to
-// know that yamux spells half-close differently.
-func withHalfClose(s *yamux.Stream) net.Conn { return halfCloseStream{Stream: s} }
-
 // WithHalfClose gives a yamux stream the CloseWrite a relay needs. Anything
 // that splices onto a yamux stream must use it -- see halfCloseStream for what
 // goes wrong without it, which is silent truncation of bulk transfers only.
-func WithHalfClose(s *yamux.Stream) net.Conn { return withHalfClose(s) }
+func WithHalfClose(s *hashicorp.Stream) net.Conn { return halfCloseStream{Stream: s} }

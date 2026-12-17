@@ -74,6 +74,7 @@ replaced. 0 means no limit, for rates and caps alike.
 | Unanswered requests to one daemon | 100 | |
 | Control messages from one daemon | 50/s, burst 500 | Heartbeats come every 20 minutes and results one per request, so only a broken daemon reaches it. |
 | Relayed connections, broker-wide | descriptor limit ÷ 4 | A relay holds two descriptors. This leaves half the descriptors for registrations and new connections, so a relay flood cannot stop the broker accepting. |
+| Jobs' flows, all together | 500/s, burst 2000; 4096 at once | Opening one costs about a millisecond of CPU, and one that is backed up holds 256 KiB, besides up to 32 MiB more for all of one tunnel. See [Jobs' flows](#jobs-flows). |
 | Queue wait | 5 s | Smooths a burst into the configured rate instead of refusing most of it. |
 | HTTPS carrier sessions per source | For a block not known, 4 at first and at most 64; for a known one, a fair share once the HTTPS limit is three quarters full | An HTTPS session costs more than a WebSocket one, and is the fallback for the few nodes that cannot upgrade. See [HTTPS carrier sessions per source](#https-carrier-sessions-per-source). |
 | Share of blocks not known, past three quarters of a shared limit | 15% | Leaves the pool's own blocks most of a limit a flood fills. See [Automatic admission priorities](#automatic-admission-priorities). |
@@ -100,6 +101,30 @@ a class with connection, pending and relay limits sized for the whole cluster.
 `htc-ccb` logs the policy in force at startup and after every reconfig, one
 line per class. A reconfig whose limits do not parse keeps the previous
 policy and logs why.
+
+## Jobs' flows
+
+A broker that carries jobs' traffic ([JOB_VPN.md](JOB_VPN.md)) counts each TCP
+connection or UDP flow of a job as an outbound proxy request and a relayed
+connection, apart from those of daemons:
+
+- A source's or a class's limits apply to jobs' flows and to everything else
+  separately. A class whose jobs have used up its relays can still relay for its
+  daemons.
+- Of the broker-wide limits on proxy requests and relays, jobs get what
+  `CCB_LIMIT_JOB_FLOW_TOTAL_RATE` and `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` say and
+  never more than half, even with those set to 0.
+- Of what jobs get, the flows sent by one authenticated identity get at most
+  `CCB_LIMIT_JOB_IDENTITY_SHARE` per cent (25): by default 125 a second and 1024
+  at once. The lookups of jobs' names count with them, and so does asking the
+  exit what it does. Set it to 100 where all the execution points authenticate as
+  one identity.
+- Jobs' bytes count against `CCB_LIMIT_BANDWIDTH_TOTAL_RATE` like any others,
+  and against `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE` exactly as it is set. With a
+  broker-wide limit and none for jobs, jobs can use all of it.
+
+A refusal by these is reported as the `jobs'` limit, or the `per-identity` one.
+In the job the connection is refused.
 
 ## Carrier pipes
 
@@ -1115,7 +1140,10 @@ With `CCB_AUDIT_LOG` set, `CCB_AUDIT_REGISTRATIONS = true` records each
 `CCB_REGISTER`, and `CCB_AUDIT_REQUESTS = true` each `CCB_REQUEST`,
 `CCB_PROXY_CONNECT` and relay hop forwarded down this broker's upstream
 registration: one record when the broker answers or refuses it. Both default
-to `false`. A reconfig applies them from the next registration or request.
+to `false`. `CCB_AUDIT_JOB_FLOWS`, `true` by default, records jobs' flows
+alone: at an exit each `CCB_PROXY_CONNECT` that opens one, and on the jobs'
+host each flow its VPN carries. A reconfig applies them from the next
+registration or request.
 
 A command refused in the security handshake, by the `ALLOW_`/`DENY_` policy,
 is never dispatched and has no record here; cedar's `authz.denied` record
@@ -1125,7 +1153,7 @@ command, and the lockout records for a source refused at accept.
 | `Type` | Fields |
 |---|---|
 | `app.ccb.register` | `Subject`: the ccbid assigned. `Actor`: the identity the registrant authenticated as, empty if it did not. `Peer`: its address. `Reason` on success: `new` or `reconnect`. `Details`: `Name` (the name it registered under), `Contact` (the contact handed out), `ClaimedCCBID` (the prior contact it asked to keep), `ReconnectRefused` (why it did not keep it: `unknown_ccbid`, `no_cookie`, `cookie_mismatch`, `peer_ip_mismatch`, `bad_ccbid`), `Carrier`, `Authenticated`, `AuthMethod`. |
-| `app.ccb.request` | `Subject`: the ccbid asked for, as sent; for `CCB_PROXY_CONNECT` the address to dial, for a relay hop the next ccbid on its route. `Target`: the name the target registered under. `Actor`, `Peer`: as above; for a relay hop `Peer` is the broker that forwarded it. `Details`: `Op` (`CCB_REQUEST`, `CCB_PROXY_CONNECT`, `inbound_relay`), `Mode` (`standard` or `proxy`), `Name` (the name the requester gave), `ReturnAddress`, `StreamingRequired`, `Route`, `CCBID` (the target's ccbid once resolved), `CarrierHop`, `TargetCarrier`, `Transport` (`direct` or `next_hop`), `OriginalRequester` and `PriorHop` (relay hops), `Authenticated`, `AuthMethod`. |
+| `app.ccb.request` | `Subject`: the ccbid asked for, as sent; for `CCB_PROXY_CONNECT` the address to dial, for a relay hop the next ccbid on its route, for a job's flow its destination. `Target`: the name the target registered under. `Actor`, `Peer`: as above; for a relay hop `Peer` is the broker that forwarded it. `Details`: `Op` (`CCB_REQUEST`, `CCB_PROXY_CONNECT`, `inbound_relay`, `job_flow`), `Mode` (`standard` or `proxy`), `Name` (the name the requester gave), `ReturnAddress`, `StreamingRequired`, `Route`, `CCBID` (the target's ccbid once resolved), `CarrierHop`, `TargetCarrier`, `Transport` (`direct` or `next_hop`), `OriginalRequester` and `PriorHop` (relay hops), `Authenticated`, `AuthMethod`. |
 
 | `Outcome` | `Reason` |
 |---|---|
@@ -1196,6 +1224,10 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_BANDWIDTH_CLASS_RATE`, `_BURST` | class | Bytes/s relayed with an end in the class. |
 | `CCB_LIMIT_BANDWIDTH_SPLICE_RATE`, `_BURST` | class | Bytes/s for each single relay; of a relay's two ends, the lower applies. |
 | `CCB_LIMIT_BANDWIDTH_TOTAL_RATE`, `_BURST` | | Bytes/s relayed, broker-wide. |
+| `CCB_LIMIT_JOB_FLOW_TOTAL_RATE`, `_BURST` | | Flows opened for jobs. Default 500, burst 2000. |
+| `CCB_LIMIT_MAX_JOB_FLOWS_TOTAL` | | Jobs' flows at once. Default 4096. |
+| `CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE`, `_BURST` | | Bytes/s relayed for jobs. Default: no limit but the broker-wide one. |
+| `CCB_LIMIT_JOB_IDENTITY_SHARE` | | Per cent of jobs' flows, opened and at once, for those one authenticated identity sends. Default 25. 0 is no such limit. |
 | `CCB_LIMIT_TARGET_REQUEST_RATE`, `_BURST` | class | Requests forwarded to one registered daemon, by the daemon's class. |
 | `CCB_LIMIT_TARGET_MAX_PENDING_REQUESTS` | class | Requests one daemon may leave unanswered. |
 | `CCB_LIMIT_TARGET_MESSAGE_RATE`, `_BURST` | class | Control messages read from one daemon. |

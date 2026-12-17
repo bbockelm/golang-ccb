@@ -90,11 +90,14 @@ const (
 	// forwarded a request down this broker's registration, and this broker
 	// relays it to the next hop. It arrives on no command of its own.
 	OpInboundRelay = "inbound_relay"
+	// OpJobFlow is a connection a job opened through this broker's VPN
+	// (jobnet.go). It arrives on no command either.
+	OpJobFlow = "job_flow"
 )
 
 // TracedRequest describes a request as it starts.
 type TracedRequest struct {
-	// Op is OpRequest, OpProxyConnect or OpInboundRelay.
+	// Op is OpRequest, OpProxyConnect, OpInboundRelay or OpJobFlow.
 	Op string
 	// Peer is the identity the requester is authorized as, or "" for an
 	// inbound relay hop (whose requester authenticated to another broker).
@@ -229,6 +232,10 @@ type RequestResult struct {
 	// does not permit (see outboundTargetAllowed); the statistics count it
 	// as HTCondor's CCB does.
 	targetRefused bool
+
+	// jobFlow marks job traffic: a flow of this broker's VPN, or an outbound
+	// proxy request carrying one from another broker's.
+	jobFlow bool
 }
 
 // TracedRelay describes a splice as it starts.
@@ -349,8 +356,10 @@ func (s *Server) traceRequest(ctx context.Context, op string, c *cedarserver.Con
 			ctx = nctx
 		}
 	}
-	if j := s.cfg.AuditJournal; j != nil && s.auditRequests.Load() {
-		rt.audit = &requestAudit{j: j, op: op}
+	// Whether a proxy request is a job's flow shows once its ad is read.
+	all, jobs := s.auditRequests.Load(), s.auditJobFlows.Load() && (op == OpJobFlow || op == OpProxyConnect)
+	if j := s.cfg.AuditJournal; j != nil && (all || jobs) {
+		rt.audit = &requestAudit{j: j, op: op, jobsOnly: !all}
 		if c != nil {
 			rt.audit.auditPeer = peerOf(c)
 		}
@@ -369,7 +378,7 @@ func (rt *requestTrace) end(o TraceOutcome) {
 	if rt.finish != nil {
 		rt.finish(rt.res)
 	}
-	if rt.audit != nil {
+	if rt.audit != nil && (!rt.audit.jobsOnly || rt.res.jobFlow) {
 		rt.audit.record(rt.res)
 	}
 	rt.stats.requestEnded(rt.op, &rt.res)
@@ -481,15 +490,28 @@ func (rt *requestTrace) result() *RequestResult {
 // activity of its two ends, and reporting it to the Relay hook when one is
 // set.
 func (s *Server) splice(ctx context.Context, r TracedRelay, requester, target endpoint, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	return s.relay(ctx, r, requester, target, func(n *relayBytes) spliceStats {
+		return spliceConnsCounting(c1, c2, s.stats, n, lims...)
+	})
+}
+
+// spliceJob is splice for a job's flow, which ends with ctx too.
+func (s *Server) spliceJob(ctx context.Context, r TracedRelay, requester, target endpoint, c1, c2 net.Conn, lims ...*rate.Limiter) spliceStats {
+	return s.relay(ctx, r, requester, target, func(n *relayBytes) spliceStats {
+		return relayJob(ctx, c1, c2, s.stats, n, lims...)
+	})
+}
+
+func (s *Server) relay(ctx context.Context, r TracedRelay, requester, target endpoint, run func(*relayBytes) spliceStats) spliceStats {
 	var finish func(RelayResult)
 	if tr := s.cfg.Tracing; tr != nil && tr.Relay != nil {
 		finish = tr.Relay(ctx, r)
 	}
-	outbound := r.Op == OpProxyConnect
+	outbound := r.Op == OpProxyConnect || r.Op == OpJobFlow
 	s.stats.relayStarted(outbound)
 	var n relayBytes
 	ended := s.activity.relayStarted(requester, target, outbound, &n)
-	st := spliceConnsCounting(c1, c2, s.stats, &n, lims...)
+	st := run(&n)
 	ended()
 	s.stats.relayEnded(outbound, st.OK())
 	if finish != nil {

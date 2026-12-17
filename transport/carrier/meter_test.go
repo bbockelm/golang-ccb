@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hashicorp/yamux"
+	"github.com/bbockelm/golang-ccb/transport/carrier/internal/yamux"
 )
 
 // fakeBudget is a Budget with an optional limit that records what it holds.

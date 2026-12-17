@@ -143,11 +143,17 @@ const (
 	knobProxyConnTotalB   = "CCB_LIMIT_PROXY_CONNECT_TOTAL_BURST"
 	knobBandwidthTotal    = "CCB_LIMIT_BANDWIDTH_TOTAL_RATE"
 	knobBandwidthTotalB   = "CCB_LIMIT_BANDWIDTH_TOTAL_BURST"
+	knobJobFlow           = "CCB_LIMIT_JOB_FLOW_TOTAL_RATE"
+	knobJobFlowB          = "CCB_LIMIT_JOB_FLOW_TOTAL_BURST"
+	knobJobBandwidth      = "CCB_LIMIT_JOB_BANDWIDTH_TOTAL_RATE"
+	knobJobBandwidthB     = "CCB_LIMIT_JOB_BANDWIDTH_TOTAL_BURST"
+	knobMaxJobFlows       = "CCB_LIMIT_MAX_JOB_FLOWS_TOTAL"
 	knobBanMode           = "CCB_LIMIT_BAN_MODE"
 	knobBanMemory         = "CCB_LIMIT_BAN_MEMORY"
 	knobMaxBanned         = "CCB_LIMIT_MAX_BANNED_SOURCES"
 	knobASNFiles          = "CCB_LIMIT_ASN_FILES"
 	knobUnknownShare      = "CCB_LIMIT_UNKNOWN_SHARE"
+	knobJobIdentityShare  = "CCB_LIMIT_JOB_IDENTITY_SHARE"
 	knobASNShare          = "CCB_LIMIT_ASN_SHARE"
 
 	knobASNDownload            = "CCB_LIMIT_ASN_DOWNLOAD"
@@ -264,7 +270,7 @@ func LimitsFromConfig(get func(string) (string, bool)) (Limits, error) {
 	return l, nil
 }
 
-// applyShareKnobs reads the per-cent knobs of the admission priorities.
+// applyShareKnobs reads the per-cent knobs.
 func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
 	for _, k := range []struct {
 		name string
@@ -272,6 +278,7 @@ func applyShareKnobs(lookup func(string) (string, bool), l *Limits) error {
 	}{
 		{knobUnknownShare, &l.UnknownShare},
 		{knobASNShare, &l.ASNShare},
+		{knobJobIdentityShare, &l.Total.JobIdentityShare},
 	} {
 		if v, ok := lookup(k.name); ok {
 			n, err := parseCount(v, 0, 100)
@@ -422,6 +429,7 @@ func applyBrokerKnobs(lookup func(string) (string, bool), l *Limits) error {
 		{knobMaxBanned, &l.MaxBannedSources},
 		{knobMaxRegistrations, &l.Total.MaxRegistrations},
 		{knobMaxSplicesTotal, &l.Total.MaxSplices},
+		{knobMaxJobFlows, &l.Total.MaxJobFlows},
 	} {
 		if v, ok := lookup(k.name); ok {
 			n, err := parseCount(v, 0, math.MaxInt32)
@@ -448,6 +456,8 @@ func applyBrokerKnobs(lookup func(string) (string, bool), l *Limits) error {
 		{knobRequestTotal, knobRequestTotalB, false, &l.Total.Request},
 		{knobProxyConnectTotal, knobProxyConnTotalB, false, &l.Total.ProxyConnect},
 		{knobBandwidthTotal, knobBandwidthTotalB, true, &l.Total.Bandwidth},
+		{knobJobFlow, knobJobFlowB, false, &l.Total.JobFlow},
+		{knobJobBandwidth, knobJobBandwidthB, true, &l.Total.JobBandwidth},
 	} {
 		if err := applyRate(lookup, k.rate, k.burst, k.bytes, k.dst); err != nil {
 			return err
@@ -548,10 +558,11 @@ func checkClassNames(names []string) error {
 	global := []string{knobEnable, knobClasses, knobMaxWait, knobLoopback, knobMaxTracked, knobMaxRegistrations,
 		knobMaxSplicesTotal, knobMaxPendingBytesT, knobConnectTotal, knobConnectTotalB, knobRegisterTotal, knobRegisterTotalB,
 		knobRequestTotal, knobRequestTotalB, knobProxyConnectTotal, knobProxyConnTotalB,
-		knobBandwidthTotal, knobBandwidthTotalB, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
+		knobBandwidthTotal, knobBandwidthTotalB,
+		knobJobFlow, knobJobFlowB, knobJobBandwidth, knobJobBandwidthB, knobMaxJobFlows, knobBanMode, knobBanMemory, knobMaxBanned, knobASNFiles,
 		knobASNDownload, knobASNDownloadDir, knobASNDownloadURLV4, knobASNDownloadURLV6, knobASNDownloadInterval,
 		knobASNOrgDownload, knobASNOrgDownloadURL, knobASNOrgDownloadInterval,
-		knobUnknownShare, knobASNShare}
+		knobUnknownShare, knobASNShare, knobJobIdentityShare}
 	classable := classKnobNames()
 	for _, k := range append(global, classable...) {
 		_ = claim(k, "the default settings")
@@ -614,11 +625,15 @@ func validClassName(n string) bool {
 	return true
 }
 
-// parseNetworks reads a list of CIDR networks or single addresses.
+// parseNetworks reads a list of CIDR networks or single addresses. IPv4
+// written as IPv6 (::ffff:192.0.2.0/120) is IPv4.
 func parseNetworks(v string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, f := range splitList(v) {
 		if p, err := netip.ParsePrefix(f); err == nil {
+			if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+			}
 			out = append(out, p.Masked())
 			continue
 		}

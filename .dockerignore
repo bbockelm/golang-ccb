@@ -9,6 +9,7 @@ README.md
 
 # Local build artifacts / test output (also gitignored).
 /htc-ccb
+/htc-ccb-vpn
 *.test
 *.out
 test-results.xml

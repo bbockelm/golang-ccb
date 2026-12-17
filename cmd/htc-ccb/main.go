@@ -124,6 +124,7 @@ func run() error {
 	// condor user cannot bind a port below 1024, and site proxies allow
 	// CONNECT only to 443.
 	early := bindCarrierEarly(cfg, *carrierCheck, *finishLogin)
+	jobs := bindVPNEarly(cfg, *carrierCheck, *finishLogin)
 
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
@@ -138,6 +139,7 @@ func run() error {
 	slog.SetDefault(d.Slog())
 	defer early.close()
 	early.report(log)
+	defer jobs.close()
 
 	// CCB_LISTEN / CCB_PUBLIC stand in for -listen / -public when the flag was
 	// not given. A staged broker needs them: the SSH carrier starts the remote
@@ -262,12 +264,13 @@ func run() error {
 	}
 
 	// Outbound-proxy (exit) mode: enable the CCB_PROXY_CONNECT handler and its
-	// deny-by-default target allow-list from config. The exit dials targets
+	// target allow-list from config. The exit dials targets
 	// directly, so it needs no CCB client credentials.
 	outboundProxy := configBool(d.Config(), "CCB_OUTBOUND_PROXY", false)
-	var outboundAllowlist []string
-	if v, ok := d.Config().Get("CCB_OUTBOUND_TARGET_ALLOWLIST"); ok {
-		outboundAllowlist = ccb.SplitBrokerList(v)
+	outboundAllowlist := ccb.SplitBrokerList(configString(d.Config(), "CCB_OUTBOUND_TARGET_ALLOWLIST", ""))
+	jobExit, err := configureVPN(d, jobs, outboundProxy, outboundAllowlist, log)
+	if err != nil {
+		return err
 	}
 
 	// Inside-CCB roles: when CCB_OUTBOUND_NEXT_HOP is set this broker forwards
@@ -320,6 +323,12 @@ func run() error {
 		ReconnectAllowAnyIP:              configBool(d.Config(), "CCB_RECONNECT_ALLOWED_FROM_ANY_IP", false),
 		OutboundProxy:                    outboundProxy,
 		OutboundTargetAllowlist:          outboundAllowlist,
+		VPNExit:                          jobExit.on,
+		VPNAuthorizer:                    jobExit.senders.authorize,
+		VPNTargetAllowlist:               jobExit.allow,
+		VPNTargetDenylist:                jobExit.deny,
+		VPNBlockedPorts:                  jobExit.blocked,
+		VPNOwnCarrier:                    configBool(d.Config(), "CCB_VPN_OWN_TUNNEL", false),
 		OutboundNextHops:                 nextHops,
 		OutboundNextHopSecurity:          nextHopSec,
 		Upstream:                         upstream,
@@ -376,7 +385,7 @@ func run() error {
 	log.Info(logging.DestinationGeneral, "htc-ccb starting",
 		"public", pub, "listen", ln.Addr().String(), "listeners", len(lns), "under_master", d.UnderMaster())
 
-	return serveBroker(context.Background(), d, srv, az, lns...)
+	return serveBroker(context.Background(), d, srv, az, jobs, lns...)
 }
 
 // logCarrierSettings records what the carrier was configured with, before
@@ -515,12 +524,14 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 }
 
 // auditEvents reads which registrations and requests go in the audit
-// journal. Both are off by default: a busy broker answers far more of them
-// than anything else it records.
+// journal. Registrations and requests are off by default: a busy broker
+// answers far more of them than anything else it records. Jobs' flows are on:
+// they are what says which job a connection from the exit's address was.
 func auditEvents(cfg interface{ Get(string) (string, bool) }) ccbserver.AuditEvents {
 	return ccbserver.AuditEvents{
 		Registrations: configBool(cfg, "CCB_AUDIT_REGISTRATIONS", false),
 		Requests:      configBool(cfg, "CCB_AUDIT_REQUESTS", false),
+		JobFlows:      configBool(cfg, "CCB_AUDIT_JOB_FLOWS", true),
 	}
 }
 
@@ -536,7 +547,7 @@ func auditEvents(cfg interface{ Get(string) (string, bool) }) ccbserver.AuditEve
 // soon as the accept loops are up, and the master starts this node's remaining
 // daemons on that signal. Readiness should mean the broker can do its job: if
 // it cannot reach its outside CCB, an EP started behind it has nowhere to go.
-func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, az *daemon.Authz, lns ...net.Listener) error {
+func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, az *daemon.Authz, jobs *vpnSocket, lns ...net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// az.Serve installs the audit hook on the command server and registers
@@ -570,8 +581,14 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	waitTop := startTop(ctx, d.Config(), d.Slog(), srv.Activity)
 	defer func() { cancel(); waitTop() }()
 
+	waitJobs, err := jobs.start(ctx, srv, d.Slog())
+	if err != nil {
+		return err
+	}
+	defer func() { cancel(); waitJobs() }()
+
 	awaitCarrierReady(ctx, d, srv)
-	err := d.ServeListeners(ctx, serve, lns...)
+	err = d.ServeListeners(ctx, serve, lns...)
 	// Let the broker save what it learned before the process exits.
 	cancel()
 	if !srv.WaitBackground(10 * time.Second) {

@@ -26,6 +26,7 @@ someone wants to reach it the broker tells it to dial *back*.
 | Worker nodes that may open only one or two sockets, or reach only an HTTP proxy | **this** — see [§7](#7-execution-points-with-no-outbound-network) |
 | Worker nodes with no network path at all, but a shared filesystem | **this** — see [docs/TRANSPORTS.md](docs/TRANSPORTS.md) |
 | A cluster you can `ssh` **in** to, whose nodes dial nothing | **this** — the broker reaches in and serves the cluster from its login host, see [docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md) |
+| Jobs that should have the Internet through the tunnel and nothing of the network their machine is on | **this** — see [docs/JOB_VPN.md](docs/JOB_VPN.md) |
 | Nodes that may `ssh` **out** to a bastion and nothing else | **this** — the carrier can be `ssh` itself, see [docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md) |
 | Either of those, and you cannot install anything on the far host | **this** — the broker stages itself over SSH, see [docs/ADMIN_TUNNELING.md §4.6](docs/ADMIN_TUNNELING.md) |
 
@@ -54,6 +55,7 @@ It requires the `condor` package, installs
 | File | |
 |---|---|
 | `/usr/sbin/htc-ccb` | the daemon |
+| `/usr/bin/htc-ccb-vpn` | puts jobs on the tunnel's network ([docs/JOB_VPN.md](docs/JOB_VPN.md)) |
 | `/etc/condor/config.d/50-htc-ccb.conf` | a sample configuration, every line commented out |
 | `/usr/share/doc/htc-ccb/` | this file and the tunneling guide |
 
@@ -87,7 +89,8 @@ The binary is static, so it runs on anything with a compatible
 kernel regardless of the host's libc — which is the point, since the inside
 broker in [§7](#7-execution-points-with-no-outbound-network) lands on worker
 nodes you do not control. Each tarball also carries the sample configuration as
-`htc-ccb.conf.example`.
+`htc-ccb.conf.example`, and the Linux ones `htc-ccb-vpn`
+([docs/JOB_VPN.md](docs/JOB_VPN.md)).
 
 ### Container
 
@@ -373,6 +376,8 @@ carrier wss://ccb.example.org/ccb/tunnel (via http://squid.site.example:3128)
 - [docs/ADMIN_TUNNELING.md](docs/ADMIN_TUNNELING.md) — running an execution
   point behind a site HTTP proxy, or over `ssh` to a bastion, end to end. For
   administrators.
+- [docs/JOB_VPN.md](docs/JOB_VPN.md) — giving jobs a network through the
+  tunnel, in Docker containers or without. For administrators.
 - [docs/MONITORING.md](docs/MONITORING.md) — the broker's collector ad and
   its statistics. For administrators.
 - [docs/TRANSPORTS.md](docs/TRANSPORTS.md) — how the carriers work, including

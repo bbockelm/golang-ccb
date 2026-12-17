@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/htcondor/cedar/client/sharedport"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
+
+	"github.com/bbockelm/golang-ccb/transport/carrier"
 )
 
 // outboundTransport yields a connected byte pipe to a target for the proxy relay.
@@ -39,6 +42,9 @@ type tcpDirectTransport struct{ s *Server }
 func (t *tcpDirectTransport) describe() string { return "direct" }
 
 func (t *tcpDirectTransport) connect(ctx context.Context, target string, _ int) (net.Conn, error) {
+	if isJobTarget(target) {
+		return t.s.connectJobTarget(ctx, target)
+	}
 	dialAddr, sharedPortID, err := t.s.outboundTargetAllowed(target)
 	if err != nil {
 		return nil, err
@@ -86,6 +92,7 @@ type nextHopTransport struct {
 	sec     *security.SecurityConfig
 	timeout time.Duration
 	dial    ccb.BrokerDialer // non-nil ⇒ reach the next hop over a carrier, not TCP
+	jobs    *carrierClient   // if set, the carrier for jobs' traffic
 }
 
 // nextHopSecurity is the security config for the CCB_PROXY_CONNECT handshake
@@ -111,14 +118,33 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 	if ttl <= 0 {
 		return nil, fmt.Errorf("outbound proxy TTL expired")
 	}
+	dial := t.dial
+	var job net.Conn // the stream a job's flow is being opened on
+	if dial != nil && isJobTarget(target) {
+		through := t.dial
+		if t.jobs != nil {
+			through = t.jobs.dial
+		}
+		dial = func(ctx context.Context, broker string) (net.Conn, error) {
+			c, err := through(ctx, broker)
+			if err == nil {
+				carrier.Background(c)
+				job = c
+			}
+			return c, err
+		}
+	}
 	conn, err := ccb.OutboundConnect(ctx, t.broker, target, ccb.OutboundOptions{
 		Security: t.sec,
 		Name:     "ccb-inside-forwarder",
 		Timeout:  t.timeout,
-		Dial:     t.dial,
+		Dial:     dial,
 		TTL:      ttl - 1, // next hop refuses once the originator's budget is spent
 	})
 	if err != nil {
+		if job != nil {
+			reset(job) // or the next hop would go on to open the flow
+		}
 		return nil, fmt.Errorf("next-hop %s: %w", t.broker, err)
 	}
 	return conn, nil
@@ -315,6 +341,10 @@ func (t *multiHopTransport) connect(ctx context.Context, target string, ttl int)
 	}
 }
 
+// proxyAdTimeout is how long a peer that has asked for a connection may take to
+// say where to. A client sends both at once.
+const proxyAdTimeout = 10 * time.Second
+
 // handleProxyConnect services CCB_PROXY_CONNECT -- CCB tunneling's outbound mode.
 // An authenticated requester, authorized at DAEMON or an ADVERTISE_* level, asks the broker to dial a target
 // (addressed by Sinful, not a registered CCBID) and splice. The broker validates
@@ -347,7 +377,10 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, err.Error())
 	}
 	defer func() { releaseSplice() }()
-	ad, err := ccb.ReadControlAd(ctx, c.Stream)
+	// Cedar closes the connection of a peer that has not sent its ad by then.
+	actx, cancel := context.WithTimeout(ctx, proxyAdTimeout)
+	ad, err := ccb.ReadControlAd(actx, c.Stream)
+	cancel()
 	if err != nil {
 		rt.malformed(auditUnreadable)
 		return fmt.Errorf("proxy-connect: reading ad: %w", err)
@@ -366,12 +399,34 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		return s.replyFailure(ctx, c, "proxy-connect missing MyAddress or ClaimId")
 	}
 
+	job := isJobTarget(target)
+	if job {
+		rt.result().jobFlow = target != jobTargetCheck
+		if !s.mayCarryJobs(c) {
+			rt.end(TraceDenied)
+			s.jobsRefused.Warn(s.log, "jobs' traffic refused: CCB_VPN_ALLOW does not name its sender",
+				"remote", c.RemoteAddr, "user", c.AuthorizationUser())
+			return s.replyFailure(ctx, c, "not permitted to send jobs' traffic through this broker (CCB_VPN_ALLOW)")
+		}
+		carrier.Background(c.Stream.GetConnection())
+		// It is the jobs' limits this request counts against, not those it was
+		// let in under.
+		releaseSplice()
+		s.limits.putBack(kindProxyConnect, reqEp)
+		reqEp = reqEp.forJobOf(c.AuthorizationUser())
+		if err := s.limits.take(ctx, kindProxyConnect, s.maxWait(), reqEp); err != nil {
+			rt.limited(err)
+			return s.replyFailure(ctx, c, err.Error())
+		}
+		if releaseSplice, err = s.limits.acquire(kindSplices, reqEp); err != nil {
+			rt.limited(err)
+			return s.replyFailure(ctx, c, err.Error())
+		}
+	}
+
 	// Decrementing TTL (like TCP): the originator set it; intermediate brokers only
 	// decrement. Fall back to our configured default when the request carries none.
-	ttl := s.cfg.OutboundTTL
-	if ttl <= 0 {
-		ttl = 8
-	}
+	ttl := s.outboundTTL()
 	if v, ok := ccb.AdInt(ad, ccb.AttrCCBTTL); ok {
 		ttl = int(v)
 	}
@@ -391,12 +446,27 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
 	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
+	// Jobs choose where their flows go and how many there are, so each one
+	// is not worth a line in an ordinary log.
+	info, warn := slog.LevelInfo, slog.LevelWarn
+	if job {
+		info, warn = slog.LevelDebug, slog.LevelDebug
+	}
 	if err != nil {
 		rt.result().targetRefused = errors.As(err, new(targetRefused))
 		rt.end(TraceUnreachable)
-		s.log.Warn("proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
+		s.log.Log(ctx, warn, "proxy-connect target unreachable", "remote", c.RemoteAddr, "target", target,
 			"via", s.outbound.describe(), "error", err)
 		return s.replyFailure(ctx, c, err.Error())
+	}
+
+	if target == jobTargetCheck {
+		return s.passJobExitAnswer(ctx, c, targetConn, rt)
+	}
+
+	splice, hangUp := s.splice, func(c net.Conn) { _ = c.Close() }
+	if job {
+		splice, hangUp = s.spliceJob, reset
 	}
 
 	// An exit CCB knows where it actually connected, so the target's network
@@ -405,14 +475,18 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// the target; the exit that dials accounts for the target.
 	eps := []endpoint{reqEp}
 	if direct {
-		eps = append(eps, s.limits.endpointFor(targetConn.RemoteAddr()))
+		targetEp := s.limits.endpointFor(targetConn.RemoteAddr())
+		if job {
+			targetEp = targetEp.forJob()
+		}
+		eps = append(eps, targetEp)
 		// Trade the requester-only hold for one covering both ends, so a
 		// splice whose ends share a class counts once there. Released first:
 		// held across the acquire, it would count this splice against itself.
 		releaseSplice()
 		both, err := s.limits.acquire(kindSplices, eps...)
 		if err != nil {
-			_ = targetConn.Close()
+			hangUp(targetConn)
 			rt.limited(err)
 			return s.replyFailure(ctx, c, err.Error())
 		}
@@ -423,14 +497,14 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	// connector) while the requester socket still has broker-session crypto, THEN
 	// splice the raw sockets (crypto off both sides) and relay opaque bytes.
 	if err := s.replySuccess(ctx, c, false); err != nil {
-		_ = targetConn.Close()
+		hangUp(targetConn)
 		return err
 	}
 	rt.end(TraceOK)
 	c.FinishTrace() // the handler returns only when the relay closes
-	s.log.Info("proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
+	s.log.Log(ctx, info, "proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
-	st := s.splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
+	st := splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
 		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
 	// A relay that only ever logs its start cannot be used to tell a transport
 	// failure from an application one. The counterpart carries how much crossed
@@ -438,9 +512,9 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	args := append([]any{"remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name}, st.LogArgs()...)
 	if st.OK() {
-		s.log.Info("proxy-connect splice closed", args...)
+		s.log.Log(ctx, info, "proxy-connect splice closed", args...)
 	} else {
-		s.log.Warn("proxy-connect splice failed", args...)
+		s.log.Log(ctx, warn, "proxy-connect splice failed", args...)
 	}
 	return cedarserver.KeepOpen()
 }
@@ -468,7 +542,7 @@ func (s *Server) outboundTargetAllowed(target string) (string, string, error) {
 	// obvious loopback hostnames, and again on the resolved address at dial time
 	// (RefuseLocalAddresses).
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isLocalIP(ip) {
 			return "", "", targetRefused{fmt.Errorf("target %q is loopback/link-local (refused)", host)}
 		}
 	} else if strings.EqualFold(host, "localhost") {
@@ -521,6 +595,13 @@ func (s *Server) matchAllowlist(host string) bool {
 	return !hasEntry
 }
 
+// isLocalIP reports whether ip means this host or its own links: loopback,
+// link-local and unspecified addresses. The broker connects to none of them for
+// a remote party, be it a daemon or a job.
+func isLocalIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
 // RefuseLocalAddresses is a Config.DialControl that refuses loopback,
 // link-local and unspecified destinations, judged by the resolved IP, so a
 // remote party cannot point the broker at its own host's services.
@@ -533,7 +614,7 @@ func RefuseLocalAddresses(_, address string, _ syscall.RawConn) error {
 	if ip == nil {
 		return fmt.Errorf("ccbserver: dial address %q is not an IP", address)
 	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if isLocalIP(ip) {
 		return fmt.Errorf("ccbserver: refusing to dial local address %s", host)
 	}
 	return nil

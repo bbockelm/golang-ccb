@@ -669,6 +669,7 @@ func TestStatsInsideBrokerAd(t *testing.T) {
 // broker that has none.
 func TestStatsAdAttributes(t *testing.T) {
 	s, _ := serveStats(t, Config{})
+	s.JobNetwork() // without it, or VPNExit, the CCBVPN attributes are left out
 	ad := statsAd(s)
 	var want []string
 	for id, n := range statNames {

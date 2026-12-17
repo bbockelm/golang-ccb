@@ -19,11 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # First entry is the floor named in go.mod (1.26, the oldest
-        # release upstream still supports); testing there is what keeps
-        # that floor honest. Last entry is the newest release, which is
-        # what builds and ships.
-        go-version: ['1.26', '1.27']
+        # First entry is the floor named in go.mod, to the patch release:
+        # gVisor sets it, and testing there is what keeps that floor honest.
+        # Last entry is the newest release, which is what builds and ships.
+        go-version: ['1.26.3', '1.27']
+    env:
+      # A go.mod that has moved past the floor fails rather than fetching a
+      # newer Go.
+      GOTOOLCHAIN: local
 
     steps:
     - name: Checkout code
@@ -204,18 +207,20 @@ jobs:
     - name: Build
       run: go build -v ./...
 
-    - name: Build the htc-ccb binary
+    - name: Build the htc-ccb and htc-ccb-vpn binaries
       # Everything that ships is static and cgo-free -- the daemon runs on
       # worker nodes with an older libc than this runner's, and the container
       # image has no libc at all.
       env:
         CGO_ENABLED: '0'
-      run: go build -v -o htc-ccb ./cmd/htc-ccb
+      run: |
+        go build -v -o htc-ccb ./cmd/htc-ccb
+        go build -v -o htc-ccb-vpn ./cmd/htc-ccb-vpn
 
-    - name: Check the binary is static and cgo-free
-      # Reads the build settings and ELF headers of the binary just built, so
+    - name: Check the binaries are static and cgo-free
+      # Reads the build settings and ELF headers of the binaries just built, so
       # losing CGO_ENABLED=0 above fails here rather than on a worker node.
-      run: ./packaging/check-static.sh htc-ccb
+      run: ./packaging/check-static.sh htc-ccb htc-ccb-vpn
 
     - name: Build and test with embedded remote binaries
       # `-tags embedremote` compiles per-platform htc-ccb copies into the
@@ -310,6 +315,65 @@ jobs:
             exit 1
             ;;
         esac
+        # And the other binary, which runs nothing it cannot give a network.
+        out="$(docker run --rm --platform linux/amd64 --entrypoint /usr/local/bin/htc-ccb-vpn htc-ccb:ci \
+          exec -socket /none -- /usr/local/bin/htc-ccb 2>&1 || true)"
+        echo "${out}"
+        case "${out}" in
+          *"htc-ccb is not serving its VPN socket"*)
+            echo "ok: htc-ccb-vpn exec'd"
+            ;;
+          *)
+            echo "::error::htc-ccb-vpn did not run in the built image"
+            exit 1
+            ;;
+        esac
+
+  vpn-e2e:
+    name: Jobs' network end-to-end (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # What keeps a job off its host's network is tested nowhere else, and it
+    # depends on the kernel and Docker, so this runs on every push and pull
+    # request, on both architectures that ship.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { arch: amd64, runner: ubuntu-latest }
+        - { arch: arm64, runner: ubuntu-24.04-arm }
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        check-latest: true
+        go-version: '1.27'
+        cache: true
+
+    - name: Let users make user namespaces
+      # `htc-ccb-vpn exec` needs them, and Ubuntu's AppArmor withholds them.
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+    - name: Run jobs through the Docker driver and through exec
+      run: |
+        set -euo pipefail
+        test/e2e-vpn/run.sh 2>&1 | tee vpn-e2e.log
+        # A test that did not run is a failure: none skips, and both halves
+        # have to be there.
+        if grep -q -- '--- SKIP' vpn-e2e.log; then
+          echo "::error::a test was skipped"
+          exit 1
+        fi
+        for half in TestPlugin TestExec; do
+          ran="$(grep -c -- "^--- PASS: ${half}" vpn-e2e.log || true)"
+          want="$(cat test/e2e-vpn/*_test.go | grep -c "^func ${half}")"
+          echo "${half}: ${ran} of ${want} passed"
+          test "${ran}" -eq "${want}" || { echo "::error::${half} tests did not all run"; exit 1; }
+        done
 
   squid-e2e:
     name: Squid end-to-end

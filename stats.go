@@ -53,6 +53,10 @@ const (
 	statASNBudgetShrinks
 	statHTTPSAllowanceRefusals
 	statHTTPSAllowanceResets
+	statVPNSessions
+	statVPNSessionsRefused
+	statVPNFlows
+	statVPNFlowsFailed
 	numStats
 )
 
@@ -83,6 +87,10 @@ var statNames = [numStats]string{
 	statASNBudgetShrinks:        "CCBASNBudgetShrinks",
 	statHTTPSAllowanceRefusals:  "CCBHTTPSAllowanceRefusals",
 	statHTTPSAllowanceResets:    "CCBHTTPSAllowanceResets",
+	statVPNSessions:             "CCBVPNSessions",
+	statVPNSessionsRefused:      "CCBVPNSessionsRefused",
+	statVPNFlows:                "CCBVPNFlows",
+	statVPNFlowsFailed:          "CCBVPNFlowsFailed",
 }
 
 // gaugeID names a gauge.
@@ -96,6 +104,7 @@ const (
 	gaugeOutboundActive
 	gaugeCarriersConnected
 	gaugePendingBytes
+	gaugeVPNSessionsActive
 	numGauges
 )
 
@@ -107,6 +116,7 @@ var gaugeNames = [numGauges]string{
 	gaugeOutboundActive:            "CCBOutboundActive",
 	gaugeCarriersConnected:         "CCBCarriersConnected",
 	gaugePendingBytes:              "CCBPendingBytes",
+	gaugeVPNSessionsActive:         "CCBVPNSessionsActive",
 }
 
 // The recent window's defaults, HTCondor's STATISTICS_WINDOW_SECONDS and
@@ -298,6 +308,8 @@ func (b *brokerStats) setGaugeLocked(id gaugeID, v int64) {
 //     the next-hop broker is forwarded; one whose target or next hop could
 //     not be reached is an outbound failure; one that got as far as reaching
 //     for its target succeeds or fails.
+//   - A job's flow, here or in a CCB_PROXY_CONNECT from another broker's VPN:
+//     counted as a VPN flow as well, which may have failed.
 //
 // A request refused before its target is found, or for CCB_PROXY_CONNECT
 // dialed (unauthorized, malformed, refused by a connection or command
@@ -307,7 +319,7 @@ func (b *brokerStats) requestEnded(op string, r *RequestResult) {
 	if b == nil {
 		return
 	}
-	var ids [4]statID
+	var ids [6]statID
 	n := 0
 	count := func(id statID) { ids[n] = id; n++ }
 	outcome := func() {
@@ -339,6 +351,8 @@ func (b *brokerStats) requestEnded(op string, r *RequestResult) {
 			count(statStreamingRequests)
 			outcome()
 		}
+	case OpJobFlow:
+		outcome()
 	case OpProxyConnect:
 		if r.Outcome == TraceDenied {
 			break
@@ -355,6 +369,12 @@ func (b *brokerStats) requestEnded(op string, r *RequestResult) {
 		}
 		if r.Transport != "" {
 			outcome()
+		}
+	}
+	if r.jobFlow {
+		count(statVPNFlows)
+		if r.Outcome != TraceOK {
+			count(statVPNFlowsFailed)
 		}
 	}
 	if n == 0 {
@@ -511,12 +531,19 @@ func (s *Server) PublishStats(ad *classad.ClassAd) {
 		ad.InsertAttr(statNames[id], snap.total[id])
 		ad.InsertAttr("Recent"+statNames[id], snap.recent[id])
 	}
+	vpn := s.cfg.VPNExit || s.jobNet.Load() != nil
 	for id := range numStats {
-		if id != statUpstreamReconnects { // with the upstreams, below
+		switch {
+		case id == statUpstreamReconnects: // with the upstreams, below
+		case !vpn && id >= statVPNSessions && id <= statVPNFlowsFailed:
+		default:
 			counter(id)
 		}
 	}
 	for id := range numGauges {
+		if !vpn && id == gaugeVPNSessionsActive {
+			continue
+		}
 		ad.InsertAttr(gaugeNames[id], snap.gauge[id])
 		ad.InsertAttr(gaugeNames[id]+"Peak", snap.peak[id])
 	}

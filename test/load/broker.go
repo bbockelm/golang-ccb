@@ -128,13 +128,26 @@ func newBroker(bin, dir string, creds *credentials, extra map[string]string, env
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	addr, err := freePort()
 	if err != nil {
 		return nil, err
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
 	return &broker{bin: bin, dir: dir, addr: addr, env: append(append(os.Environ(), "CONDOR_CONFIG="+path), env...)}, nil
+}
+
+// freePort returns a loopback address with a port no one is listening on, for
+// the broker to listen on. A child forked while the socket that found it is
+// open would hold the socket until it runs its program, still listening, and
+// start would take that for the broker. So no process is forked meanwhile.
+func freePort() (string, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	return addr, ln.Close()
 }
 
 // start runs the broker and returns once it accepts connections.
