@@ -232,6 +232,10 @@ func TestPluginRestarted(t *testing.T) {
 // Join fails, and leaves nothing, when there is no broker or it has no room.
 func TestPluginJoinFails(t *testing.T) {
 	p := startPlugin(t)
+	p.d.after = func(time.Duration) <-chan time.Time {
+		t.Error("Join waited")
+		return time.After(0)
+	}
 	full := "256 VPN sessions are open"
 	p.b.refuse.Store(&full)
 	p.must("NetworkDriver.CreateEndpoint", createEP1, `{"Interface":{}}`)
@@ -239,6 +243,7 @@ func TestPluginJoinFails(t *testing.T) {
 		t.Errorf("Join with a broker that refuses: %q", failure)
 	}
 	p.b.stop()
+	p.d.joinWait = 0 // as if it had waited
 	if _, failure := p.call("NetworkDriver.Join", `{`+endpoint1+`}`); !strings.Contains(failure, "not serving") {
 		t.Errorf("Join with no broker: %q", failure)
 	}
@@ -248,6 +253,53 @@ func TestPluginJoinFails(t *testing.T) {
 		}
 	}
 	p.must("NetworkDriver.DeleteEndpoint", `{`+endpoint1+`}`, `{}`)
+}
+
+// Join waits for a broker that is not serving yet, as when Docker starts the
+// broker's container and a job's at once.
+func TestPluginJoinWaitsForBroker(t *testing.T) {
+	p := startPlugin(t)
+	waits := make(chan time.Duration, 1)
+	goOn := make(chan time.Time)
+	p.d.after = func(d time.Duration) <-chan time.Time {
+		waits <- d
+		return goOn
+	}
+	p.b.stop()
+	_ = os.Remove(p.b.path)
+	p.must("NetworkDriver.CreateEndpoint", createEP1, `{"Interface":{}}`)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		p.h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/NetworkDriver.Join", strings.NewReader(`{`+endpoint1+`}`)))
+		done <- w
+	}()
+	select {
+	case d := <-waits:
+		if d != reconnectMin {
+			t.Errorf("waited %v first, want %v", d, reconnectMin)
+		}
+	case w := <-done:
+		t.Fatalf("Join did not wait: %s", w.Body)
+	case <-time.After(time.Minute):
+		t.Fatal("Join neither waited nor ended")
+	}
+	p.b.listen(t)
+	goOn <- time.Time{}
+	select {
+	case w := <-done:
+		var got, want bytes.Buffer
+		_ = json.Compact(&got, w.Body.Bytes())
+		_ = json.Compact(&want, []byte(joined))
+		if got.String() != want.String() {
+			t.Errorf("Join: %s, want %s", got.String(), want.String())
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Join did not end once the broker was serving")
+	}
+	<-p.b.hellos
+	p.must("NetworkDriver.Leave", `{`+endpoint1+`}`, `{}`)
+	p.b.ended(t)
 }
 
 // When the broker goes away and another comes, the same interface is offered

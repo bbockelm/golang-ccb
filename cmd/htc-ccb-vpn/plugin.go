@@ -44,6 +44,10 @@ const (
 	// reconnectMin and reconnectMax are how long apart a lost broker is tried.
 	reconnectMin = 250 * time.Millisecond
 	reconnectMax = 5 * time.Second
+	// joinWait is how long Join waits for a broker that is not serving yet.
+	// When Docker starts, it starts the broker's container and the jobs' at
+	// once, and does not start again a job whose Join failed.
+	joinWait = 30 * time.Second
 	// sweepEvery is how often the plugin looks for interfaces whose
 	// containers are gone without Docker having said so.
 	sweepEvery = 10 * time.Second
@@ -64,6 +68,9 @@ type driver struct {
 	socket  string // the broker's
 	log     *slog.Logger
 	makeTun func(name string) (tunnel, error)
+	// joinWait is the constant's; after is time.After. Tests set them.
+	joinWait time.Duration
+	after    func(time.Duration) <-chan time.Time
 
 	mu        sync.Mutex
 	endpoints map[string]*endpoint // by Docker's ID
@@ -99,7 +106,11 @@ func (c *connection) close() {
 }
 
 func newDriver(socket string, log *slog.Logger) *driver {
-	return &driver{socket: socket, log: log, makeTun: makeTun, endpoints: map[string]*endpoint{}}
+	return &driver{
+		socket: socket, log: log, makeTun: makeTun,
+		joinWait: joinWait, after: time.After,
+		endpoints: map[string]*endpoint{},
+	}
 }
 
 // runPlugin serves Docker until SIGTERM or SIGINT.
@@ -359,7 +370,7 @@ func (d *driver) connect(ep *endpoint, name string) (*connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, plan, err := d.offer(ep, t)
+	c, plan, err := d.firstOffer(ep, t)
 	if err == nil {
 		if err = t.setMTU(plan.MTU); err != nil {
 			_ = c.Close()
@@ -376,6 +387,23 @@ func (d *driver) connect(ep *endpoint, name string) (*connection, error) {
 		d.keep(ctx, ep, t, c)
 	}()
 	return conn, nil
+}
+
+// firstOffer offers ep's interface, waiting up to joinWait for a broker that
+// is not serving yet. A broker that refuses is not asked again.
+func (d *driver) firstOffer(ep *endpoint, t tunnel) (*net.UnixConn, vpnwire.Plan, error) {
+	giveUp := time.Now().Add(d.joinWait)
+	for wait := reconnectMin; ; wait = min(2*wait, reconnectMax) {
+		c, plan, err := d.offer(ep, t)
+		left := time.Until(giveUp)
+		if err == nil || !errors.Is(err, errNotServing) || left <= 0 {
+			return c, plan, err
+		}
+		if wait == reconnectMin {
+			d.log.Info("waiting for htc-ccb", "endpoint", short(ep.id), "error", err)
+		}
+		<-d.after(min(wait, left))
+	}
 }
 
 func (d *driver) offer(ep *endpoint, t tunnel) (*net.UnixConn, vpnwire.Plan, error) {
@@ -433,10 +461,12 @@ func offerTun(socket string, fd int, h vpnwire.Hello) (*net.UnixConn, vpnwire.Pl
 	return c, plan, nil
 }
 
+var errNotServing = errors.New("htc-ccb is not serving its VPN socket")
+
 func dialBroker(socket string) (*net.UnixConn, error) {
 	c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: socket, Net: "unix"})
 	if err != nil {
-		return nil, fmt.Errorf("htc-ccb is not serving its VPN socket: %w", err)
+		return nil, fmt.Errorf("%w: %w", errNotServing, err)
 	}
 	return c, nil
 }

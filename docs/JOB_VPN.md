@@ -179,7 +179,7 @@ What happens when something restarts:
 
 | | |
 |---|---|
-| the broker | running containers get their network back when it returns; connections are lost. Until then no container starts on the network |
+| the broker | running containers get their network back when it returns; connections are lost. Until then a container starting on the network waits up to 30 seconds for it, and then does not start |
 | the plugin | containers running at the time lose their network until they are restarted. Networks remain |
 | Docker, with `live-restore` | nothing |
 | Docker, without it | containers with a restart policy come back, once the plugin has |
