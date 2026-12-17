@@ -159,7 +159,9 @@ CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.0/24
 
 The broker serves CEDAR through `condor_shared_port` at
 `ccb.example.org:9618?sock=ccb`, the `CCB_ADDRESS` of the pool's other CCB
-clients; `-sock ccb` keeps it fixed across restarts.
+clients. `-sock ccb` is optional: it fixes the broker's shared-port id, as
+`COLLECTOR_ARGS = -sock collector` does for a collector. Without it the id is
+generated and changes when the master restarts.
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` should name only your pool. When it is unset
 the broker relays to any address except loopback and link-local ones, which
@@ -262,6 +264,7 @@ broker is one of its daemons — list it first so the master starts it first:
 
 ```condor
 DAEMON_LIST = MASTER, CCB, STARTD
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
 CCB_ARGS = -p 9700 -public 127.0.0.1:9700
 CCB_LOG = $(LOG)/CcbLog

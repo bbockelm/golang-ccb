@@ -264,8 +264,9 @@ VALID_SPOOL_FILES      = $(VALID_SPOOL_FILES) htc-ccb-sessions.db*
 ```
 
 The broker takes an endpoint on the host's shared port, `ccb.example.org:9618?sock=ccb`,
-and the access points reach it there; `-sock ccb` keeps that address the same
-across restarts. On a host with `USE_SHARED_PORT = False`, have the master give
+and the access points reach it there. `-sock ccb` fixes that id, as
+`COLLECTOR_ARGS = -sock collector` does for a collector; without it the id is
+generated and changes when the master restarts. On a host with `USE_SHARED_PORT = False`, have the master give
 it a port of its own: `CCB_ARGS = -p 9619 -public ccb.example.org:9619`.
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` matches targets as the glideins' daemons write

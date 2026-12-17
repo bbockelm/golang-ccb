@@ -124,8 +124,10 @@ CCB            = /usr/sbin/htc-ccb
 DAEMON_LIST    = $(DAEMON_LIST), CCB
 DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 
-# The broker is an endpoint on condor_shared_port, with a fixed id so its
-# contacts stay valid across restarts. It opens no port of its own.
+# The broker is an endpoint on condor_shared_port. Optional: -sock fixes its
+# shared-port id, as COLLECTOR_ARGS = -sock collector does for a collector.
+# Without it condor_master names the endpoint ccb_<pid>_<random>, which
+# changes when the master restarts.
 CCB_ARGS = -sock ccb
 
 CCB_LOG     = $(LOG)/CcbLog
@@ -204,11 +206,11 @@ advertising shared-port CCB contact  address="ccb.example.org:9618?addrs=192.0.2
 htc-ccb starting  public="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" listen=... sock=ccb under_master=true
 ```
 
-`sock=` is the id from `-sock`. Without it there is a warning that the id
-was generated and changes when `condor_master` restarts. A broker on a port of
-its own logs `public=ccb.example.org:9619`; if that is a wildcard
-(`0.0.0.0:9619`) there is a warning right beside it: peers cannot dial that,
-and you want `-public`.
+`sock=` is the id from `-sock`; without it a line says the id was generated
+and changes when the master restarts. A broker on a port of its own logs
+`public=ccb.example.org:9619`. A wildcard bind is advertised with the host's
+address in its place; if none is known there is a warning, and you want
+`-public`.
 
 **Daemons are registering.** One line per target:
 
@@ -272,7 +274,7 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 | Knob | Default | Meaning |
 |---|---|---|
 | `CCB` | — | path to the binary, for `condor_master` |
-| `CCB_ARGS` | — | `-sock ccb`, and `-public` if needed (see below) |
+| `CCB_ARGS` | — | e.g. `-sock ccb` (see below) |
 | `CCB_LOG`, `CCB_DEBUG`, `MAX_CCB_LOG` | `$(LOG)/CcbLog` | the usual DaemonCore logging knobs. `CCB_DEBUG = general:debug` adds a `request finished` line with each request's result, at most 20 every 10 seconds; a `request results omitted` line counts the rest |
 | `CCB_TOP_SOCKET` | `$(LOG)/htc-ccb.top` | the Unix socket `htc-ccb top` asks; `none` for no socket |
 | `ENABLE_CCB_SERVER` | `True` | set `False` on the collector so the pool has one broker |
@@ -280,10 +282,10 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 
 | Flag | Meaning |
 |---|---|
-| `-sock <id>` | the broker's shared-port id. Under `condor_master` the master names the endpoint it creates after it; without one the master makes up an id that changes when the master restarts. Run without the master, the id it registers with the host's `condor_shared_port` (default `ccb`) |
+| `-sock <id>` | the broker's shared-port id, as for any DaemonCore daemon. `condor_master` names the endpoint it creates after it; a broker the master gives no endpoint registers this id with the host's `condor_shared_port` itself. Unset, the id is generated, `ccb_<pid>_<random>`, and changes when the process that chose it restarts |
 | `-p <port>` | with `USE_SHARED_PORT = False`: the port `condor_master` creates the broker's command socket on |
-| `-listen <addr>` | the TCP port of a broker that runs alone: no `condor_master` and no `condor_shared_port`. Ignored, with a log line, otherwise: the broker never opens a second CEDAR port |
-| `-public <addr>` | the address advertised in contacts. Defaults to the shared-port address (`host:port?sock=<id>`), else the listen address. Behind the shared port it must keep `?sock=<id>` |
+| `-listen <addr>` | the TCP port of a broker that runs alone, with no `condor_master` and no `condor_shared_port` (default `:9618`). Given explicitly, it is also bound beside the master's socket or the shared-port endpoint, and advertised. Deployments under `condor_master` use the shared port instead |
+| `-public <addr>` | the address advertised in contacts. Defaults to an explicit `-listen` address, else the shared-port address (`host:port?sock=<id>`), else the command socket's. Behind the shared port it must name the broker's `?sock=` id |
 | `top` (first, in place of the flags) | show what the broker on this host is doing ([docs/MONITORING.md](docs/MONITORING.md#htc-ccb-top)) |
 | `-carrier-check` | run the tunnel diagnostic and exit; starts no daemon ([§7](#7-execution-points-with-no-outbound-network)) |
 | `-carrier-check-webtransport` | the same for the WebTransport carrier: whether UDP gets through to the next hop |

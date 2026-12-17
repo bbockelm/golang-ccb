@@ -198,6 +198,7 @@ solved inside the broker rather than by a wrapper script.
 
 ```condor
 DAEMON_LIST = MASTER, CCB, STARTD
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
 CCB_ARGS = -p 9700 -public 127.0.0.1:9700
 USE_SHARED_PORT = FALSE
