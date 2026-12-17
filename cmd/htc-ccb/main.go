@@ -72,8 +72,8 @@ func main() {
 }
 
 func run() error {
-	listen := flag.String("listen", ":9618", "TCP address of the broker's command port when it runs alone (no condor_master, no condor_shared_port). Given explicitly, it is bound as well as the socket condor_master passes or the shared-port endpoint, and advertised")
-	public := flag.String("public", "", "address advertised in CCB contacts; defaults to the explicit -listen address, else the shared-port address (host:port?sock=ID), else the command socket's address")
+	listen := flag.String("listen", ":9618", "TCP address of the broker's command port when it runs alone (no condor_master, no condor_shared_port). Given explicitly, it is also bound and served beside the socket condor_master passes or the shared-port endpoint; contacts still name that socket")
+	public := flag.String("public", "", "address advertised in CCB contacts; defaults to the shared-port address (host:port?sock=ID), else the command socket's address")
 	// condor_master appends these standard DaemonCore flags when it launches a
 	// daemon that is not in its built-in list (see masterDaemon.cpp); accept them
 	// so flag.Parse() does not reject our launch. -local-name additionally scopes
@@ -376,7 +376,7 @@ func run() error {
 	log.Info(logging.DestinationGeneral, "htc-ccb starting",
 		"public", pub, "listen", ln.Addr().String(), "sock", cmdSock.sharedPortID, "listeners", len(cmdSock.listeners()), "under_master", d.UnderMaster())
 
-	return serveBroker(context.Background(), d, srv, az, jobs, cmdSock.listeners()...)
+	return serveBroker(context.Background(), d, srv, az, jobs, cmdSock.advertised, cmdSock.listeners()...)
 }
 
 // logCarrierSettings records what the carrier was configured with, before
@@ -538,7 +538,10 @@ func auditEvents(cfg interface{ Get(string) (string, bool) }) ccbserver.AuditEve
 // soon as the accept loops are up, and the master starts this node's remaining
 // daemons on that signal. Readiness should mean the broker can do its job: if
 // it cannot reach its outside CCB, an EP started behind it has nowhere to go.
-func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, az *daemon.Authz, jobs *vpnSocket, lns ...net.Listener) error {
+//
+// myAddress is the command socket's sinful when it is not the one d knows
+// (an endpoint registered here under -sock or -local-name); "" otherwise.
+func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, az *daemon.Authz, jobs *vpnSocket, myAddress string, lns ...net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// az.Serve installs the audit hook on the command server and registers
@@ -565,7 +568,7 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	// The collector ad (CCB_ADVERTISE), which reports a carrier still
 	// coming up as well as one that is up. On the way out its loop
 	// invalidates the ad, which stop waits for.
-	adv := newAdvertiser(ctx, d, srv)
+	adv := newAdvertiser(ctx, d, srv, myAddress)
 	defer adv.stop()
 
 	// Until this returns, so that a restarted broker finds the socket gone.
@@ -1376,25 +1379,37 @@ func promptOnTerminal(c ccbserver.OperatorChallenge) ([]string, error) {
 // advertisedAddress decides what goes inside the CCB contacts this broker
 // hands out -- the "<public>#<id>" an external peer dials.
 //
-// The flag wins. Then an explicit -listen bind; then, behind the shared port,
-// the shared-port sinful (host:port?sock=ID); then the command socket's
-// address. A TCP address has a wildcard host replaced as a DaemonCore daemon
-// does (daemon.ListenerAddress).
+// The flag wins. Then the command socket: behind the shared port, its
+// shared-port sinful (host:port?sock=ID); otherwise its TCP address, with a
+// wildcard host replaced as a DaemonCore daemon does
+// (daemon.ListenerAddress). An explicit -listen bound beside the command
+// socket is served but not advertised.
 func advertisedAddress(d *daemon.Daemon, cs commandSocket, flagValue string, log *logging.Logger) (string, error) {
+	pub, err := commandAddress(d, cs, flagValue, log)
+	if err != nil {
+		return "", err
+	}
+	if cs.extra != nil {
+		log.Info(logging.DestinationGeneral, "serving on the -listen port as well; CCB contacts name the advertised address",
+			"advertised", pub, "listen", cs.extra.Addr().String())
+	}
+	return pub, nil
+}
+
+// commandAddress is advertisedAddress's choice of address.
+func commandAddress(d *daemon.Daemon, cs commandSocket, flagValue string, log *logging.Logger) (string, error) {
 	if flagValue != "" {
 		// Behind the shared port, an address naming no id, or another one,
-		// reaches some other daemon.
-		if cs.extra == nil && cs.sharedPortID != "" {
-			if info, err := addresses.ParseSinful(flagValue); err == nil && info.SharedPortID != cs.sharedPortID {
+		// reaches some other daemon -- unless it is a plain address of the
+		// -listen port served beside the endpoint.
+		if cs.sharedPortID != "" {
+			if info, err := addresses.ParseSinful(flagValue); err == nil && info.SharedPortID != cs.sharedPortID && !namesListenPort(info, cs.extra) {
 				log.Warn(logging.DestinationGeneral,
 					"-public does not name this broker's shared-port id; peers dialing it reach another daemon behind condor_shared_port",
 					"public", flagValue, "public_sock", info.SharedPortID, "sock", cs.sharedPortID)
 			}
 		}
 		return flagValue, nil
-	}
-	if cs.extra != nil {
-		return tcpAddress(d, cs.extra, log), nil
 	}
 	if cs.sharedPortID != "" {
 		sinful := cs.advertised
@@ -1410,6 +1425,16 @@ func advertisedAddress(d *daemon.Daemon, cs commandSocket, flagValue string, log
 		return sinful, nil
 	}
 	return tcpAddress(d, cs.ln, log), nil
+}
+
+// namesListenPort reports whether info is a plain address (no shared-port
+// id) whose port is extra's, the -listen bind.
+func namesListenPort(info addresses.SinfulInfo, extra net.Listener) bool {
+	if extra == nil || info.SharedPortID != "" {
+		return false
+	}
+	tcp, ok := extra.Addr().(*net.TCPAddr)
+	return ok && info.Port == strconv.Itoa(tcp.Port)
 }
 
 // tcpAddress is the address peers dial to reach ln, a TCP socket; a wildcard

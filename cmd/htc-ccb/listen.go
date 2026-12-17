@@ -103,6 +103,14 @@ func openCommandSocket(d *daemon.Daemon, listen string, listenExplicit bool, soc
 		}
 	}
 
+	// -sock names a shared-port endpoint; with none (shared port off, or the
+	// socket directory not writable) it has nothing to name.
+	if sock != "" && cs.sharedPortID == "" {
+		log.Warn(logging.DestinationGeneral,
+			"-sock is not used: the command socket is not behind condor_shared_port",
+			"sock", sock, "command_socket", cs.ln.Addr().String())
+	}
+
 	if cs.sharedPortID != "" && generatedSharedPortID.MatchString(cs.sharedPortID) {
 		log.Info(logging.DestinationGeneral,
 			"the shared-port id was generated and changes when the process that named it restarts; -sock <id> in CCB_ARGS gives a fixed one",
@@ -116,8 +124,6 @@ func openCommandSocket(d *daemon.Daemon, listen string, listenExplicit bool, soc
 			return commandSocket{}, fmt.Errorf("binding -listen %q: %w", listen, err)
 		}
 		cs.extra = extra
-		log.Info(logging.DestinationGeneral, "serving on the -listen port as well as the command socket",
-			"command_socket", cs.ln.Addr().String(), "listen", extra.Addr().String())
 	}
 	return cs, nil
 }

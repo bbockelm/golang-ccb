@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,9 +30,8 @@ import (
 // an endpoint on it with the id CCB_ARGS = -sock ccb gives it: the startd's
 // CCB_ADDRESS is the shared port's address with ?sock=ccb. The restart case
 // restarts the broker and runs a second job through the same CCB_ADDRESS and
-// ccbid. The listen case also gives the broker -listen, which it binds as
-// well: the startd registers through the shared port, and the contact it gets
-// names the -listen port, which the shadow's request goes to.
+// ccbid. The listen case also gives the broker -listen, which it binds and
+// serves as well; the contacts still name the shared port.
 //
 // It runs under two policies the startd registers (CCB_REGISTER, at DAEMON)
 // under: integrity required with encryption optional, and encryption required
@@ -228,15 +228,14 @@ NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 	// registering (the startd) and/or a request being brokered.
 	assertGoCCBActive(t, logDir)
 	ccbLog := filepath.Join(logDir, "CcbLog")
-	switch {
-	case o.listen:
-		// Registered through the shared port; the contact names -listen.
-		want := fmt.Sprintf("127.0.0.1:%d", listenPort)
-		if c, err := net.DialTimeout("tcp", want, 2*time.Second); err != nil {
-			t.Fatalf("the -listen port %s is not bound: %v", want, err)
-		} else {
-			_ = c.Close()
+	if o.listen {
+		// The -listen port is bound and answers CEDAR.
+		addr := fmt.Sprintf("<127.0.0.1:%d>", listenPort)
+		if got := pingTableOf(t, configFile, "-addr", addr)["DAEMON"].decision; got != "ALLOW" {
+			dumpLog(t, ccbLog)
+			t.Fatalf("condor_ping DAEMON on the -listen port %s: decision %q, want ALLOW", addr, got)
 		}
+		// The contact the startd got names the shared port, not -listen.
 		re := regexp.MustCompile(`registered with CCB server ` + regexp.QuoteMeta(ccbAddr) + ` as ccbid (\S+)`)
 		data, _ := os.ReadFile(filepath.Join(logDir, "StartLog"))
 		m := re.FindSubmatch(data)
@@ -244,10 +243,12 @@ NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 			dumpLog(t, filepath.Join(logDir, "StartLog"))
 			t.Fatalf("the startd did not register through %s", ccbAddr)
 		}
-		if !strings.HasPrefix(string(m[1]), want) {
-			t.Fatalf("the startd's ccbid is %s, want the -listen address %s", m[1], want)
+		contact, _, _ := strings.Cut(string(m[1]), "#")
+		if info, err := addresses.ParseSinful(contact); err != nil || info.Port != strconv.Itoa(collectorPort) || info.SharedPortID != "ccb" {
+			t.Fatalf("the startd's ccbid is %s, want the shared port 127.0.0.1:%d with sock=ccb", m[1], collectorPort)
 		}
-	case o.sharedPort:
+	}
+	if o.sharedPort {
 		// The contact the broker hands out is the address the startd was
 		// given: the shared port's, with sock=ccb.
 		got := waitForCCBContact(t, ccbLog)
@@ -654,6 +655,7 @@ SEC_CLIENT_ENCRYPTION = OPTIONAL
 // port's address with that id. condor_ping reaches it there with FS, which an
 // HTCondor 25.14+ client binds to the id it dialed: the broker must check the
 // binding against -sock, not against the id golang-htcondor first registered.
+// Its collector ad's MyAddress names -sock too.
 func TestGoCCBSelfRegisteredSock(t *testing.T) {
 	for _, tool := range []string{"condor_master", "condor_ping"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -675,7 +677,7 @@ func TestGoCCBSelfRegisteredSock(t *testing.T) {
 	h := htcondor.SetupCondorHarnessWithConfig(t, `
 DAEMON_LIST = MASTER, COLLECTOR
 DAEMON_SOCKET_DIR = `+sockDir+`
-CCB_ADVERTISE = false
+CCB_ADVERTISE = true
 CCB_LOG = $(LOG)/CcbLog
 CCB_DEBUG = D_FULLDEBUG D_SECURITY
 CCB_LIMIT_ASN_DOWNLOAD = false
@@ -696,7 +698,9 @@ SEC_DAEMON_AUTHENTICATION = REQUIRED
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	cmd.Env = append(cmd.Env, "CONDOR_CONFIG="+configFile)
+	// The harness's COLLECTOR_HOST names port 0, which its C++ daemons
+	// resolve through the collector's address file.
+	cmd.Env = append(cmd.Env, "CONDOR_CONFIG="+configFile, "_CONDOR_COLLECTOR_HOST="+h.GetCollectorAddr())
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -714,6 +718,19 @@ SEC_DAEMON_AUTHENTICATION = REQUIRED
 	if row.decision != "ALLOW" || row.auth != "FS" {
 		dumpLog(t, ccbLog)
 		t.Fatalf("condor_ping DAEMON through the shared port: %+v, want ALLOW with FS", row)
+	}
+
+	var myAddress string
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+		myAddress = strings.TrimSpace(runCondor(t, configFile, 30*time.Second,
+			"condor_status", "-any", "-constraint", `MyType == "CCB"`, "-af", "MyAddress"))
+		if myAddress != "" {
+			break
+		}
+	}
+	if info, err := addresses.ParseSinful(myAddress); err != nil || info.SharedPortID != "ccbsolo" {
+		dumpLog(t, ccbLog)
+		t.Fatalf("the CCB ad's MyAddress is %q, want sock=ccbsolo", myAddress)
 	}
 }
 

@@ -10,12 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/security"
 	cedarserver "github.com/htcondor/cedar/server"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/golang-htcondor/daemon"
 	"github.com/htcondor/golang-htcondor/logging"
+
+	ccbserver "github.com/bbockelm/golang-ccb"
 )
 
 // sharedPortHost is a host with a condor_shared_port: its socket directory and
@@ -205,7 +208,8 @@ func TestCommandSocketBadSock(t *testing.T) {
 }
 
 // TestCommandSocketExplicitListen: an explicit -listen is bound beside the
-// shared-port endpoint, and its address is advertised.
+// shared-port endpoint and served, but the contacts name the shared port;
+// one line names both.
 func TestCommandSocketExplicitListen(t *testing.T) {
 	h := newSharedPortHost(t)
 	d, log := h.daemon(t, nil)
@@ -217,8 +221,12 @@ func TestCommandSocketExplicitListen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := cs.extra.Addr().String(); !strings.HasPrefix(pub, want) {
-		t.Errorf("advertised %q, want the -listen address %s", pub, want)
+	if !strings.HasPrefix(pub, "192.0.2.7:9618?") || sockOf(t, pub) != "ccb" {
+		t.Errorf("advertised %q, want the shared port's address with sock=ccb", pub)
+	}
+	line := regexp.MustCompile(`serving on the -listen port as well.*`).FindString(h.logText(t))
+	if !strings.Contains(line, cs.extra.Addr().String()) || !strings.Contains(line, "sock=ccb") {
+		t.Errorf("no line naming the advertised contact and the -listen port; got %q", line)
 	}
 }
 
@@ -249,6 +257,9 @@ func TestCommandSocketAlone(t *testing.T) {
 			if _, tcp := cs.ln.Addr().(*net.TCPAddr); !tcp || cs.sharedPortID != "" || cs.extra != nil {
 				t.Fatalf("listeners %v (id %q), want the -listen TCP port alone", cs.listeners(), cs.sharedPortID)
 			}
+			if !strings.Contains(h.logText(t), "-sock is not used") {
+				t.Error("the unused -sock was not reported")
+			}
 		})
 	}
 }
@@ -271,26 +282,37 @@ func TestAdvertisedTCPAddress(t *testing.T) {
 }
 
 // TestPublicNamesAnotherSock: behind the shared port, a -public naming no id
-// or another one is warned about; it is still what is advertised.
+// or another one is warned about, unless it is a plain address of the -listen
+// port served beside the endpoint; it is still what is advertised.
 func TestPublicNamesAnotherSock(t *testing.T) {
 	h := newSharedPortHost(t)
-	d, log := h.daemon(t, nil)
-	cs := open(t, d, log, "", false, "ccb", "")
 	const warning = "-public does not name this broker's shared-port id"
+	d, log := h.daemon(t, nil)
+	alone := open(t, d, log, "", false, "ccb", "")
+	d2, log2 := h.daemon(t, nil)
+	listen := open(t, d2, log2, "127.0.0.1:0", true, "ccb2", "")
+	listenPort := listen.extra.Addr().(*net.TCPAddr).Port
 	for _, tc := range []struct {
+		cs     commandSocket
+		d      *daemon.Daemon
+		log    *logging.Logger
 		public string
 		warn   bool
 	}{
-		{"ccb.example.org:9618?sock=ccb", false},
-		{"ccb.example.org:9618?sock=ccb_123_abcd", true},
-		{"ccb.example.org:9618", true},
+		{alone, d, log, "ccb.example.org:9618?sock=ccb", false},
+		{alone, d, log, "ccb.example.org:9618?sock=ccb_123_abcd", true},
+		{alone, d, log, "ccb.example.org:9618", true},
+		{listen, d2, log2, "ccb.example.org:9618?sock=ccb2", false},
+		{listen, d2, log2, fmt.Sprintf("ccb.example.org:%d", listenPort), false},
+		{listen, d2, log2, "ccb.example.org:9618?sock=ccb", true},
+		{listen, d2, log2, fmt.Sprintf("ccb.example.org:%d", listenPort+1), true},
 	} {
 		before := strings.Count(h.logText(t), warning)
-		if pub, _ := advertisedAddress(d, cs, tc.public, log); pub != tc.public {
+		if pub, _ := advertisedAddress(tc.d, tc.cs, tc.public, tc.log); pub != tc.public {
 			t.Errorf("advertised %q, want -public %q", pub, tc.public)
 		}
 		if warned := strings.Count(h.logText(t), warning) > before; warned != tc.warn {
-			t.Errorf("-public %s: warned %v, want %v", tc.public, warned, tc.warn)
+			t.Errorf("-public %s (id %s): warned %v, want %v", tc.public, tc.cs.sharedPortID, warned, tc.warn)
 		}
 	}
 }
@@ -325,6 +347,33 @@ func TestGeneratedSharedPortID(t *testing.T) {
 	} {
 		if got := generatedSharedPortID.MatchString(id); got != want {
 			t.Errorf("generatedSharedPortID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
+// TestAdMyAddressNamesSock: after the endpoint is registered under -sock, the
+// collector ad's MyAddress names that id, not the one golang-htcondor
+// registered and the broker closed -- also when -public is a wildcard and so
+// does not replace it.
+func TestAdMyAddressNamesSock(t *testing.T) {
+	h := newSharedPortHost(t)
+	d, log := h.daemon(t, nil)
+	cs := open(t, d, log, "", false, "ccb", "")
+	for _, public := range []string{"0.0.0.0:9618", ""} {
+		pub, err := advertisedAddress(d, cs, public, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := ccbserver.New(ccbserver.Config{PublicAddress: pub, Security: &security.SecurityConfig{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ad := classad.New()
+		d.PublishAd(ad)
+		(&advertiser{d: d, srv: srv, myAddress: cs.advertised}).augment(ad)
+		got, _ := ad.EvaluateAttrString("MyAddress")
+		if sockOf(t, strings.Trim(got, "<>")) != "ccb" || !strings.HasPrefix(got, "<192.0.2.7:9618?") {
+			t.Errorf("-public %q: MyAddress %q, want the shared port's address with sock=ccb", public, got)
 		}
 	}
 }

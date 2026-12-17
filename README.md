@@ -203,11 +203,12 @@ configuration at all. They learn each machine's contact from its ad.
 
 ```
 advertising shared-port CCB contact  address="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" sock=ccb
-htc-ccb starting  public="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" listen=... sock=ccb under_master=true
+htc-ccb starting  public="ccb.example.org:9618?addrs=192.0.2.10-9618&alias=ccb.example.org&sock=ccb" listen=... sock=ccb listeners=1 under_master=true
 ```
 
 `sock=` is the id from `-sock`; without it a line says the id was generated
-and changes when the master restarts. A broker on a port of its own logs
+and changes when the master restarts. `listeners=2` means an explicit
+`-listen` is served as well. A broker on a port of its own logs
 `public=ccb.example.org:9619`. A wildcard bind is advertised with the host's
 address in its place; if none is known there is a warning, and you want
 `-public`.
@@ -284,8 +285,8 @@ and `<local-name>.CCB_SESSION_CACHE_FILE` beat the bare name.
 |---|---|
 | `-sock <id>` | the broker's shared-port id, as for any DaemonCore daemon. `condor_master` names the endpoint it creates after it; a broker the master gives no endpoint registers this id with the host's `condor_shared_port` itself. Unset, the id is generated, `ccb_<pid>_<random>`, and changes when the process that chose it restarts |
 | `-p <port>` | with `USE_SHARED_PORT = False`: the port `condor_master` creates the broker's command socket on |
-| `-listen <addr>` | the TCP port of a broker that runs alone, with no `condor_master` and no `condor_shared_port` (default `:9618`). Given explicitly, it is also bound beside the master's socket or the shared-port endpoint, and advertised. Deployments under `condor_master` use the shared port instead |
-| `-public <addr>` | the address advertised in contacts. Defaults to an explicit `-listen` address, else the shared-port address (`host:port?sock=<id>`), else the command socket's. Behind the shared port it must name the broker's `?sock=` id |
+| `-listen <addr>` | the TCP port of a broker that runs alone, with no `condor_master` and no `condor_shared_port` (default `:9618`). Given explicitly, it is also bound and served beside the master's socket or the shared-port endpoint; contacts still name that socket, and a line in the log names both. Deployments under `condor_master` use the shared port instead |
+| `-public <addr>` | the address advertised in contacts. Defaults to the shared-port address (`host:port?sock=<id>`), else the command socket's. Behind the shared port it must name the broker's `?sock=` id, or the `-listen` port |
 | `top` (first, in place of the flags) | show what the broker on this host is doing ([docs/MONITORING.md](docs/MONITORING.md#htc-ccb-top)) |
 | `-carrier-check` | run the tunnel diagnostic and exit; starts no daemon ([§7](#7-execution-points-with-no-outbound-network)) |
 | `-carrier-check-webtransport` | the same for the WebTransport carrier: whether UDP gets through to the next hop |
