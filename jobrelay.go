@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -98,8 +100,13 @@ func relayJob(ctx context.Context, requester, target net.Conn, stats *brokerStat
 
 	ends := make(chan jobHalfEnd, 2)
 	var copying sync.WaitGroup
-	copying.Go(func() { ends <- copyJobHalf(pace, requester, target, &n.toRequester, sideToRequester, lims) })
-	copying.Go(func() { ends <- copyJobHalf(pace, target, requester, &n.toTarget, sideToTarget, lims) })
+	var requesterShut, targetShut atomic.Bool
+	copying.Go(func() {
+		ends <- copyJobHalf(pace, requester, target, &requesterShut, &targetShut, &n.toRequester, sideToRequester, lims)
+	})
+	copying.Go(func() {
+		ends <- copyJobHalf(pace, target, requester, &targetShut, &requesterShut, &n.toTarget, sideToTarget, lims)
+	})
 	copied := make(chan struct{})
 	go func() { copying.Wait(); close(copied) }()
 	counted := stats.countBytes(copied, &n.toRequester, &n.toTarget)
@@ -256,7 +263,9 @@ type jobHalfEnd struct {
 	noHalf    bool // dst cannot half-close
 }
 
-func copyJobHalf(pace context.Context, dst, src net.Conn, n *atomic.Int64, side string, lims []*rate.Limiter) jobHalfEnd {
+// copyJobHalf copies src to dst. dstShut is set once it has ended what is
+// sent to dst; srcShut is that for src, by the other half.
+func copyJobHalf(pace context.Context, dst, src net.Conn, dstShut, srcShut *atomic.Bool, n *atomic.Int64, side string, lims []*rate.Limiter) jobHalfEnd {
 	e := jobHalfEnd{side: side, src: src, dst: dst}
 	r := newThrottledReader(pace, src, lims)
 	if len(lims) == 0 && tcpBoth(dst, src) {
@@ -267,8 +276,16 @@ func copyJobHalf(pace context.Context, dst, src net.Conn, n *atomic.Int64, side 
 		e.err = copyCounting(w, src, n, r, true)
 		e.dstFailed = w.failed
 	}
+	// The kernel tells of a reset once, and a write to src by the other half
+	// may be what it told; this read then found only the end. A connection
+	// that this side has not ended is closed only if it was reset.
+	if e.err == nil && !srcShut.Load() && tcpAborted(src) {
+		e.err = &net.OpError{Op: "read", Net: "tcp", Source: src.LocalAddr(), Addr: src.RemoteAddr(),
+			Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	}
 	if e.err == nil {
 		if cw, ok := dst.(closeWriter); ok {
+			dstShut.Store(true)
 			_ = cw.CloseWrite()
 		} else {
 			e.noHalf = true

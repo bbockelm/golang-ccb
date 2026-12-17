@@ -48,3 +48,18 @@ func tcpReadEnded(c net.Conn) bool {
 	})
 	return ended
 }
+
+// tcpState is what is of c's socket, if c is a TCP connection.
+func tcpState(c net.Conn, is func(fd int) bool) bool {
+	t, ok := c.(*net.TCPConn)
+	if !ok {
+		return false
+	}
+	raw, err := t.SyscallConn()
+	if err != nil {
+		return false
+	}
+	yes := false
+	_ = raw.Control(func(fd uintptr) { yes = is(int(fd)) })
+	return yes
+}

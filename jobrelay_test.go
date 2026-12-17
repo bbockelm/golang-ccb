@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -394,6 +396,31 @@ func TestJobFlowOverTCP(t *testing.T) {
 		_ = job.Close()
 		ended()
 	})
+}
+
+// A half whose source was reset passes the reset on, though a write to the
+// source took the error from the kernel first.
+func TestJobHalfFindsAResetAWriteTook(t *testing.T) {
+	src, peer := tcpPair(t)
+	dst, far := tcpPair(t)
+	reset(peer)
+	for deadline := time.Now().Add(5 * time.Second); !tcpAborted(src); {
+		if time.Now().After(deadline) {
+			t.Fatal("the reset never arrived")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := src.Write([]byte("x")); err == nil {
+		t.Fatal("a write to a reset connection went")
+	}
+	e := copyJobHalf(t.Context(), dst, src, new(atomic.Bool), new(atomic.Bool), new(atomic.Int64), sideToRequester, nil)
+	if !errors.Is(e.err, syscall.ECONNRESET) || e.dstFailed {
+		t.Errorf("the half ended with %v, the destination failed %v; want a reset of the source", e.err, e.dstFailed)
+	}
+	_ = far.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := far.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
+		t.Error("the destination was told that all had arrived")
+	}
 }
 
 // A job whose flow is given up on leaves none behind at the exit.
