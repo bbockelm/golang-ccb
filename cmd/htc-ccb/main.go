@@ -2,7 +2,8 @@
 // a Go daemon. It is intended to behave like the CCB embedded in the
 // condor_collector: it loads its policy from the HTCondor configuration, runs
 // under condor_master (DC_SET_READY / DC_CHILDALIVE), and accepts connections
-// either on a shared-port endpoint inherited from the master or on a TCP socket.
+// on one command socket: through condor_shared_port whenever the host runs one,
+// otherwise on a TCP port of its own.
 package main
 
 import (
@@ -70,14 +71,14 @@ func main() {
 }
 
 func run() error {
-	listen := flag.String("listen", ":9618", "public TCP listen address for CCB contacts; when running under condor_master it is bound IN ADDITION to the inherited command socket, otherwise it is the sole command port")
-	public := flag.String("public", "", "public address advertised in CCB contacts (host:port); defaults to the TCP listen address")
+	listen := flag.String("listen", ":9618", "TCP address of the broker's command port when it runs alone: no condor_master and no condor_shared_port on the host. Ignored otherwise; the broker then serves through the shared port, or on the master's command socket, and opens no CEDAR port of its own")
+	public := flag.String("public", "", "address advertised in CCB contacts; defaults to the shared-port address (host:port?sock=ID), or the TCP listen address. Behind the shared port it must carry ?sock=ID")
 	// condor_master appends these standard DaemonCore flags when it launches a
 	// daemon that is not in its built-in list (see masterDaemon.cpp); accept them
 	// so flag.Parse() does not reject our launch. -local-name additionally scopes
 	// config lookups (CCB.<key> / <local-name>.<key> beat the bare key).
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master. Used as a config-lookup prefix.")
-	_ = flag.String("sock", "", "HTCondor shared-port endpoint name; passed by condor_master. Accepted for compatibility; the endpoint fd is inherited via CONDOR_INHERIT.")
+	sock := flag.String("sock", "", "shared-port id (default "+defaultSharedPortID+"). Under condor_master set it in CCB_ARGS (-sock "+defaultSharedPortID+"): the master names the endpoint it passes down after it, and a fixed id keeps CCB contacts valid across restarts. Without the master, the id the broker registers with the host's condor_shared_port")
 	// In CCB_ARGS, -p makes condor_master create the command socket on that
 	// port before it starts the broker, so daemons started alongside it can
 	// connect at once. The master leaves -p in the arguments.
@@ -90,10 +91,8 @@ func run() error {
 	flag.Parse()
 	checkOnly(carrierCheck, *webTransportCheck)
 
-	// Did the operator explicitly set -listen? Only then do we bind it as an extra public
-	// port alongside an inherited command socket; left at its default we preserve the
-	// pre-existing behavior (advertise the shared-port sinful, bind no extra TCP port) so a
-	// pure shared-port deployment does not collide with the shared-port server's own port.
+	// Whether the operator set -listen, so that ignoring it behind the shared
+	// port is worth a log line.
 	listenExplicit := flagWasSet("listen")
 
 	// Claim stdin and stdout for the carrier before anything else runs. The
@@ -183,40 +182,18 @@ func run() error {
 		}
 	}
 
-	// Command-socket listener: the shared-port endpoint (or pre-created command socket,
-	// issue #119) inherited from condor_master if present, otherwise a plain TCP bind of
-	// -listen.
-	ln, err := d.Listener(func() (net.Listener, error) {
-		return net.Listen("tcp", *listen)
-	})
+	// The command socket: condor_master's (shared-port endpoint or command
+	// socket), an endpoint on the host's condor_shared_port, or -listen when
+	// the broker runs alone. Only one; see openCommandSocket.
+	cmdSock, err := openCommandSocket(d, *listen, listenExplicit, *sock, *carrierCheck || *finishLogin != "", log)
 	if err != nil {
 		return err
 	}
+	ln := cmdSock.ln
 	defer ln.Close()
-	lns := []net.Listener{ln}
-
-	// A CCB advertises a directly-dialable public address that external EPs and clients
-	// connect to (the "<public>#<id>" in CCB contacts). Under condor_master the inherited
-	// socket is the pool-managed command port -- typically a shared-port Unix socket with no
-	// routable address of its own -- so we ALSO bind the -listen TCP port and serve the
-	// broker on both: the inherited socket carries managed DC traffic, the public TCP port
-	// carries CCB contacts. Standalone, ln already IS the -listen bind, so we do not bind it
-	// twice (that would EADDRINUSE).
-	directLn := ln
-	if d.AdoptedInheritedListener() && listenExplicit {
-		pubLn, err := net.Listen("tcp", *listen)
-		if err != nil {
-			return fmt.Errorf("binding public CCB port %q: %w", *listen, err)
-		}
-		defer pubLn.Close()
-		lns = append(lns, pubLn)
-		directLn = pubLn
-		log.Info(logging.DestinationGeneral, "listening on both the inherited command socket and the public CCB port",
-			"inherited", ln.Addr().String(), "public", pubLn.Addr().String())
-	}
 
 	// Address advertised inside CCB contact strings ("<public>#<id>").
-	pub, err := advertisedAddress(d, directLn, *public, log)
+	pub, err := advertisedAddress(d, cmdSock, *public, log)
 	if err != nil {
 		return err
 	}
@@ -238,6 +215,9 @@ func run() error {
 		return fmt.Errorf("building security config: %w", err)
 	}
 	sec.RemoteVersion = streamingVersionString
+	if cmdSock.advertised != "" {
+		sec.SharedPortID = cmdSock.sharedPortID
+	}
 
 	// Reload the server's credentials (signing keys, SSL key/cert) on SIGHUP, the
 	// HTCondor reconfigure convention, so a rotated key or renewed certificate is
@@ -380,6 +360,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cmdSock.advertised != "" {
+		bindSharedPortID(srv.CommandServer(), cmdSock.sharedPortID)
+	}
 
 	if *finishLogin != "" {
 		return runFinishLogin(d, *finishLogin)
@@ -389,9 +372,9 @@ func run() error {
 	}
 
 	log.Info(logging.DestinationGeneral, "htc-ccb starting",
-		"public", pub, "listen", ln.Addr().String(), "listeners", len(lns), "under_master", d.UnderMaster())
+		"public", pub, "listen", ln.Addr().String(), "sock", cmdSock.sharedPortID, "under_master", d.UnderMaster())
 
-	return serveBroker(context.Background(), d, srv, az, jobs, lns...)
+	return serveBroker(context.Background(), d, srv, az, jobs, ln)
 }
 
 // logCarrierSettings records what the carrier was configured with, before
@@ -1391,15 +1374,26 @@ func promptOnTerminal(c ccbserver.OperatorChallenge) ([]string, error) {
 // advertisedAddress decides what goes inside the CCB contacts this broker
 // hands out -- the "<public>#<id>" an external peer dials.
 //
-// The flag wins. Without it, a TCP listener's own address is the answer,
-// except that a wildcard bind is not an address anyone can dial; behind
-// shared port there is no address of our own, so the daemon's shared-port
-// sinful is used instead.
-func advertisedAddress(d *daemon.Daemon, directLn net.Listener, flagValue string, log *logging.Logger) (string, error) {
+// The flag wins. Without it, behind the shared port the answer is the
+// shared-port sinful (host:port?sock=ID); otherwise the TCP listener's own
+// address, except that a wildcard bind is not an address anyone can dial.
+func advertisedAddress(d *daemon.Daemon, cs commandSocket, flagValue string, log *logging.Logger) (string, error) {
 	if flagValue != "" {
+		// Behind the shared port, an address without ?sock= reaches
+		// condor_shared_port's default daemon (the collector), not this one.
+		if cs.sharedPortID != "" && !strings.Contains(flagValue, "sock=") {
+			log.Warn(logging.DestinationGeneral,
+				"-public has no ?sock=; behind condor_shared_port peers dialing it reach the shared port's default daemon, not this broker",
+				"public", flagValue, "want", "host:port?sock="+cs.sharedPortID)
+		}
 		return flagValue, nil
 	}
-	if tcp, ok := directLn.Addr().(*net.TCPAddr); ok {
+	if cs.advertised != "" {
+		log.Info(logging.DestinationGeneral, "advertising shared-port CCB contact",
+			"address", cs.advertised, "sock", cs.sharedPortID)
+		return cs.advertised, nil
+	}
+	if tcp, ok := cs.ln.Addr().(*net.TCPAddr); ok {
 		pub := tcp.String()
 		// A wildcard bind (0.0.0.0 / ::) is not a routable contact address; EPs
 		// cannot dial it. Warn so the operator supplies -public (or

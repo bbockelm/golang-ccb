@@ -23,6 +23,12 @@ import (
 // the Go CCB, so the shadow->startd connection is brokered by the Go CCB. Job
 // completion proves the Go CCB serves C++ daemons seamlessly.
 //
+// The pool runs condor_shared_port, as pools do by default, and the broker is
+// an endpoint on it with the fixed id CCB_ARGS = -sock ccb gives it: the
+// startd's CCB_ADDRESS is the shared port's address with ?sock=ccb. The
+// broker is given -listen too, and must not bind it. The restart case then
+// restarts the broker and runs a second job through the same CCB_ADDRESS.
+//
 // It runs under two policies the startd registers (CCB_REGISTER, at DAEMON)
 // under: integrity required with encryption optional, and encryption required
 // as `use security:recommended` sets it.
@@ -35,25 +41,41 @@ import (
 // too; the broker refuses such a resumption (it holds only the AES key), and
 // the negotiator negotiates a new session, which uses AES.
 func TestGoCCBUnderCondorMaster(t *testing.T) {
+	const (
+		integrity  = "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = OPTIONAL"
+		encryption = "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED"
+	)
 	for _, tc := range []struct {
-		name, policy  string
-		privateSchedd bool
-		sock          string
+		name string
+		masterPoolOpts
 	}{
-		{"integrity", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = OPTIONAL", false, ""},
-		{"encryption", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED", false, ""},
-		{"schedccb", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED\nSEC_DEFAULT_CRYPTO_METHODS = AES, BLOWFISH, 3DES", true, ""},
-		{"sock", "SEC_DEFAULT_INTEGRITY = REQUIRED\nSEC_DEFAULT_ENCRYPTION = REQUIRED", false, "collector3"},
+		{"integrity", masterPoolOpts{policy: integrity, sharedPort: true}},
+		{"encryption", masterPoolOpts{policy: encryption, sharedPort: true}},
+		{"schedccb", masterPoolOpts{policy: encryption + "\nSEC_DEFAULT_CRYPTO_METHODS = AES, BLOWFISH, 3DES", sharedPort: true, privateSchedd: true}},
+		{"restart", masterPoolOpts{policy: encryption, sharedPort: true, restart: true}},
+		// Shared port off: the broker serves on the command socket the master
+		// creates for it (-p), and still binds nothing more.
+		{"noSharedPort", masterPoolOpts{policy: encryption}},
+		// The startd is given the broker's own port with ?sock=collector3, as
+		// glideins are given a CCB hosted in a collector behind
+		// condor_shared_port: it sends SHARED_PORT_CONNECT to the broker first.
+		{"sock", masterPoolOpts{policy: encryption, sock: "collector3"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { testGoCCBUnderCondorMaster(t, tc.policy, tc.privateSchedd, tc.sock) })
+		t.Run(tc.name, func(t *testing.T) { testGoCCBUnderCondorMaster(t, tc.masterPoolOpts) })
 	}
 }
 
-// testGoCCBUnderCondorMaster runs the pool. A non-empty sock gives the
-// startd the broker's address with ?sock=<sock>, as glideins are given a
-// CCB behind condor_shared_port: the startd sends SHARED_PORT_CONNECT to
-// the broker's own port before registering.
-func testGoCCBUnderCondorMaster(t *testing.T, policy string, privateSchedd bool, sock string) {
+// masterPoolOpts selects how testGoCCBUnderCondorMaster's pool runs.
+type masterPoolOpts struct {
+	policy        string // SEC_* lines
+	sharedPort    bool   // USE_SHARED_PORT, with the broker at ?sock=ccb on it
+	privateSchedd bool   // the schedd is CCB-routed too
+	restart       bool   // restart the broker and run a second job
+	sock          string // without shared port: a ?sock= to add to the startd's CCB_ADDRESS
+}
+
+// testGoCCBUnderCondorMaster runs the pool.
+func testGoCCBUnderCondorMaster(t *testing.T, o masterPoolOpts) {
 	if _, err := exec.LookPath("condor_master"); err != nil {
 		t.Skip("condor_master not found in PATH, skipping integration test")
 	}
@@ -81,33 +103,45 @@ func testGoCCBUnderCondorMaster(t *testing.T, policy string, privateSchedd bool,
 		t.Fatalf("generating pool signing key: %v", err)
 	}
 
-	// Fixed TCP ports so daemons can name the collector and CCB statically. This
-	// pool runs WITHOUT shared_port: the private-network partitioning that forces
-	// CCB routing only works when each daemon has its own port (shared_port would
-	// place every daemon behind one directly-reachable address).
+	// Fixed ports, so the daemons can name the collector and the broker
+	// statically. With shared port the collector's port is the shared port, and
+	// the broker is ?sock=ccb on it, as an EP's CCB_ADDRESS names it. Without,
+	// the broker has a port of its own, which -p has the master create.
 	collectorPort := freePort(t)
 	ccbPort := freePort(t)
-	ccbAddr := fmt.Sprintf("127.0.0.1:%d", ccbPort)
+	// -listen is given in both modes and must be bound in neither.
+	unusedPort := freePort(t)
+	var ccbAddr, ccbArgs, sharedPort string
+	if o.sharedPort {
+		ccbAddr = fmt.Sprintf("127.0.0.1:%d?sock=ccb", collectorPort)
+		ccbArgs = fmt.Sprintf("-sock ccb -listen 127.0.0.1:%d", unusedPort)
+		sharedPort = "True"
+	} else {
+		ccbAddr = fmt.Sprintf("127.0.0.1:%d", ccbPort)
+		ccbArgs = fmt.Sprintf("-p %d -public %s -listen 127.0.0.1:%d", ccbPort, ccbAddr, unusedPort)
+		sharedPort = "False"
+	}
 	startdCCBAddr := ccbAddr
-	if sock != "" {
-		startdCCBAddr += "?sock=" + sock
+	if o.sock != "" {
+		startdCCBAddr += "?sock=" + o.sock
 	}
 
 	extra := fmt.Sprintf(`
-# --- No shared port: give the collector a fixed, statically-nameable port ---
-USE_SHARED_PORT = False
+USE_SHARED_PORT = %s
 COLLECTOR_HOST = 127.0.0.1:%d
 
 # --- Run the Go CCB as the pool's CCB daemon, and disable the collector's ---
 ENABLE_CCB_SERVER = False
 DAEMON_LIST = MASTER, CCB, COLLECTOR, NEGOTIATOR, SCHEDD, STARTD
+DC_DAEMON_LIST = + CCB
 CCB = %s
-CCB_ARGS = -listen %s -public %s
-# The Go CCB runs on a fixed TCP port (not shared_port), because forcing CCB
-# routing on a single loopback host requires each daemon to have its own port
-# (see USE_SHARED_PORT = False above). It is therefore a master-managed daemon
-# on a static address rather than a shared-port DaemonCore daemon.
+CCB_ARGS = %s
 CCB_LOG = $(LOG)/CcbLog
+# Registrations keep their ccbid across a restart of the broker.
+CCB_SESSION_CACHE_FILE = $(SPOOL)/htc-ccb-sessions.db
+# The master restarts a daemon that exits after MASTER_BACKOFF_CONSTANT
+# seconds, 9 by default.
+MASTER_BACKOFF_CONSTANT = 1
 CCB_DEBUG = D_FULLDEBUG D_SECURITY
 MAX_CCB_LOG = 10000000
 
@@ -115,8 +149,12 @@ MAX_CCB_LOG = 10000000
 # The collector/negotiator/schedd/shadow stay on the default network and are
 # directly reachable; the startd is on a private network and CCB-routed, so the
 # shadow must reach it through the Go CCB (standard connection reversal).
+# The startd keeps a port of its own: behind the shared port, condor_shared_port
+# would register with the CCB for it, and that is the same shared port the
+# broker is behind.
 PRIVATE_NETWORK_NAME = NET_DEFAULT
 STARTD.PRIVATE_NETWORK_NAME = NET_EXEC
+STARTD.USE_SHARED_PORT = False
 STARTD.CCB_ADDRESS = %s
 ENABLE_IPV6 = FALSE
 # The daemons and the Go CCB start together; retry CCB registration quickly
@@ -149,12 +187,13 @@ CONTINUE = TRUE
 PREEMPT = FALSE
 KILL = FALSE
 RUNBENCHMARKS = FALSE
-`, collectorPort, ccbBin, ccbAddr, ccbAddr, startdCCBAddr, policy, passwordDir, filepath.Join(passwordDir, "POOL"))
-	if privateSchedd {
+`, sharedPort, collectorPort, ccbBin, ccbArgs, startdCCBAddr, o.policy, passwordDir, filepath.Join(passwordDir, "POOL"))
+	if o.privateSchedd {
 		// The negotiator, on the default network, reaches the schedd only
 		// through the Go CCB.
 		extra += fmt.Sprintf(`
 SCHEDD.PRIVATE_NETWORK_NAME = NET_SCHEDD
+SCHEDD.USE_SHARED_PORT = False
 SCHEDD.CCB_ADDRESS = %s
 NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 `, ccbAddr)
@@ -177,21 +216,18 @@ NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 		t.Fatalf("startd did not become available via the Go CCB: %v", err)
 	}
 
-	// Probe the Go CCB's advertised port and see which process/address owns it.
-	if c, derr := net.DialTimeout("tcp", ccbAddr, 2*time.Second); derr != nil {
-		t.Logf("PROBE: cannot reach Go CCB at %s: %v", ccbAddr, derr)
-	} else {
-		_ = c.Close()
-		t.Logf("PROBE: reached Go CCB at %s", ccbAddr)
-	}
-	if lsof, lerr := exec.LookPath("lsof"); lerr == nil {
-		out, _ := exec.Command(lsof, "-nP", fmt.Sprintf("-iTCP:%d", ccbPort)).CombinedOutput()
-		t.Logf("lsof -iTCP:%d:\n%s", ccbPort, out)
-	}
-
 	// Confirm the Go CCB actually served the pool: its log should show a daemon
 	// registering (the startd) and/or a request being brokered.
 	assertGoCCBActive(t, logDir)
+	ccbLog := filepath.Join(logDir, "CcbLog")
+	assertListenIgnored(t, ccbLog, unusedPort)
+	if o.sharedPort {
+		// The contact the broker hands out is the address the startd was
+		// given: the shared port's, with sock=ccb.
+		if got := waitForCCBContact(t, ccbLog); !strings.HasPrefix(got, fmt.Sprintf("127.0.0.1:%d?", collectorPort)) || !strings.Contains(got, "sock=ccb") {
+			t.Fatalf("Go CCB advertises %s, want the shared port 127.0.0.1:%d with sock=ccb", got, collectorPort)
+		}
+	}
 
 	// Submit a trivial vanilla job and wait for it to complete. The shadow runs
 	// on the (public) submit side and must reach the CCB-routed startd through
@@ -208,40 +244,121 @@ NEGOTIATOR_DEBUG = D_FULLDEBUG D_SECURITY
 		t.Fatal(err)
 	}
 	submitFile := filepath.Join(tmp, "job.sub")
-	logFile := filepath.Join(tmp, "job.log")
 	subContents := fmt.Sprintf(`
 universe = vanilla
 executable = %s
 arguments = 1
-log = %s
 output = %s
 error = %s
 should_transfer_files = YES
 transfer_executable = true
 when_to_transfer_output = ON_EXIT
 queue 1
-`, jobScript, logFile, filepath.Join(tmp, "job.out"), filepath.Join(tmp, "job.err"))
+`, jobScript, filepath.Join(tmp, "job.out"), filepath.Join(tmp, "job.err"))
 	if err := os.WriteFile(submitFile, []byte(subContents), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	runCondor(t, configFile, 60*time.Second, "condor_submit", submitFile)
+	runJob := func(logFile string) {
+		t.Helper()
+		runCondor(t, configFile, 60*time.Second, "condor_submit", "-append", "log = "+logFile, submitFile)
 
-	// condor_wait blocks until the job completes (or times out).
-	runCondor(t, configFile, 180*time.Second, "condor_wait", "-wait", "150", logFile)
+		// condor_wait blocks until the job completes (or times out).
+		runCondor(t, configFile, 180*time.Second, "condor_wait", "-wait", "150", logFile)
 
-	// Sanity: the job log should record a termination event.
-	if data, err := os.ReadFile(logFile); err != nil {
-		t.Fatalf("reading job log: %v", err)
-	} else if !strings.Contains(string(data), "Job terminated") {
-		dumpLog(t, filepath.Join(logDir, "CcbLog"))
-		dumpLog(t, filepath.Join(logDir, "ShadowLog"))
-		t.Fatalf("job did not terminate normally; log:\n%s", data)
+		// Sanity: the job log should record a termination event.
+		if data, err := os.ReadFile(logFile); err != nil {
+			t.Fatalf("reading job log: %v", err)
+		} else if !strings.Contains(string(data), "Job terminated") {
+			dumpLog(t, ccbLog)
+			dumpLog(t, filepath.Join(logDir, "ShadowLog"))
+			t.Fatalf("job did not terminate normally; log:\n%s", data)
+		}
 	}
+	runJob(filepath.Join(tmp, "job.log"))
+	assertBrokered(t, ccbLog, 1)
 	t.Log("job completed: shadow reached the CCB-routed startd through the Go CCB")
-	if privateSchedd {
+	if o.privateSchedd {
 		assertFamilySessionRenegotiated(t, logDir)
 	}
+	if !o.restart {
+		return
+	}
+
+	// Restart the broker. condor_master starts it again on the same
+	// shared-port id, so the startd's CCB_ADDRESS and its ccbid still name it.
+	before := waitForCCBContact(t, ccbLog)
+	restartCCB(t, ccbLog)
+	if after := waitForNthCCBContact(t, ccbLog, 2); after != before {
+		t.Fatalf("Go CCB advertised %s before its restart and %s after", before, after)
+	}
+	assertListenIgnored(t, ccbLog, unusedPort)
+	// The startd registers again (keeping its ccbid, from the session cache);
+	// then a job runs through the restarted broker.
+	waitForLogCount(t, ccbLog, "target registered", 2)
+	runJob(filepath.Join(tmp, "job2.log"))
+	assertBrokered(t, ccbLog, 2)
+	t.Log("second job completed through the restarted Go CCB")
+}
+
+// assertListenIgnored checks that the broker did not bind its -listen port
+// and logged that it ignored it.
+func assertListenIgnored(t *testing.T, ccbLog string, port int) {
+	t.Helper()
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
+		_ = c.Close()
+		dumpLog(t, ccbLog)
+		t.Fatalf("something listens on the -listen port %d; under condor_master the broker must bind no port of its own", port)
+	}
+	if data, _ := os.ReadFile(ccbLog); !strings.Contains(string(data), "-listen (CCB_LISTEN) is ignored") {
+		dumpLog(t, ccbLog)
+		t.Fatal("the Go CCB did not log that it ignored -listen")
+	}
+}
+
+// assertBrokered checks the broker forwarded at least n requests.
+func assertBrokered(t *testing.T, ccbLog string, n int) {
+	t.Helper()
+	data, _ := os.ReadFile(ccbLog)
+	if got := strings.Count(string(data), "forwarded standard request"); got < n {
+		dumpLog(t, ccbLog)
+		t.Fatalf("Go CCB forwarded %d requests, want at least %d", got, n)
+	}
+}
+
+// restartCCB stops the broker with SIGTERM and waits for condor_master to
+// start it again.
+func restartCCB(t *testing.T, ccbLog string) {
+	t.Helper()
+	data, err := os.ReadFile(ccbLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`msg="htc-ccb starting" pid=([0-9]+)`).FindAllSubmatch(data, -1)
+	if len(m) != 1 {
+		dumpLog(t, ccbLog)
+		t.Fatalf("CcbLog shows %d starts, want 1", len(m))
+	}
+	pid := string(m[0][1])
+	if out, err := exec.Command("kill", "-TERM", pid).CombinedOutput(); err != nil {
+		t.Fatalf("kill %s: %v\n%s", pid, err, out)
+	}
+	t.Logf("sent SIGTERM to the Go CCB (pid %s)", pid)
+	waitForLogCount(t, ccbLog, "htc-ccb starting", 2)
+}
+
+// waitForLogCount waits until substr appears n times in the log.
+func waitForLogCount(t *testing.T, path, substr string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil && strings.Count(string(data), substr) >= n {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	dumpLog(t, path)
+	t.Fatalf("%s does not show %q %d times", filepath.Base(path), substr, n)
 }
 
 // assertFamilySessionRenegotiated checks, once the job has run (so the
@@ -407,6 +524,12 @@ SEC_CLIENT_ENCRYPTION = OPTIONAL
 	if !strings.Contains(addr, "sock=") {
 		t.Fatalf("Go CCB contact %s is not a shared-port address", addr)
 	}
+	// Without -sock in CCB_ARGS the master makes the id up, and it changes
+	// when the master restarts; the broker says so.
+	if data, _ := os.ReadFile(ccbLog); !strings.Contains(string(data), "set CCB_ARGS = -sock ccb") {
+		dumpLog(t, ccbLog)
+		t.Error("the Go CCB did not warn that its shared-port id was generated")
+	}
 
 	reconfigCCB := func() (string, error) {
 		cmd := exec.Command("condor_reconfig", "-addr", addr)
@@ -543,12 +666,19 @@ func pingOut(t *testing.T, configFile string, args ...string) string {
 // advertises and returns it (host:port?sock=...).
 func waitForCCBContact(t *testing.T, ccbLog string) string {
 	t.Helper()
-	re := regexp.MustCompile(`advertising shared-port CCB contact.*address=([^ ]+)`)
+	return waitForNthCCBContact(t, ccbLog, 1)
+}
+
+// waitForNthCCBContact returns the shared-port address the Go CCB logged the
+// nth time it started.
+func waitForNthCCBContact(t *testing.T, ccbLog string, n int) string {
+	t.Helper()
+	re := regexp.MustCompile(`advertising shared-port CCB contact.*address=([^ \n]+)`)
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(ccbLog); err == nil {
-			if m := re.FindSubmatch(data); m != nil {
-				return strings.Trim(string(m[1]), `"<>`)
+			if m := re.FindAllSubmatch(data, -1); len(m) >= n {
+				return strings.Trim(string(m[n-1][1]), `"<>`)
 			}
 		}
 		time.Sleep(200 * time.Millisecond)
