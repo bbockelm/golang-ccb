@@ -140,10 +140,11 @@ Runs with your pool, on a host the proxy may reach. Give it a normal HTCondor
 configuration plus:
 
 ```condor
-# Serve CCB to the pool as usual.
+# Serve CCB to the pool as usual, on the host's shared port.
 DAEMON_LIST = $(DAEMON_LIST), CCB
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
-CCB_ARGS = -listen 0.0.0.0:9618 -public ccb.example.org:9618
+CCB_ARGS = -sock ccb
 CCB_LOG = $(LOG)/CcbLog
 
 # Accept tunnels from worker nodes. Port 443 is not optional (§3.2).
@@ -155,6 +156,12 @@ CCB_CARRIER_TLS_KEY  = /etc/condor/certs/ccb.example.org.key
 CCB_OUTBOUND_PROXY = TRUE
 CCB_OUTBOUND_TARGET_ALLOWLIST = 192.0.2.0/24
 ```
+
+The broker serves CEDAR through `condor_shared_port` at
+`ccb.example.org:9618?sock=ccb`, the `CCB_ADDRESS` of the pool's other CCB
+clients. `-sock ccb` is optional: it fixes the broker's shared-port id, as
+`COLLECTOR_ARGS = -sock collector` does for a collector. Without it the id is
+generated and changes when the master restarts.
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` should name only your pool. When it is unset
 the broker relays to any address except loopback and link-local ones, which
@@ -257,6 +264,7 @@ broker is one of its daemons — list it first so the master starts it first:
 
 ```condor
 DAEMON_LIST = MASTER, CCB, STARTD
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
 CCB_ARGS = -p 9700 -public 127.0.0.1:9700
 CCB_LOG = $(LOG)/CcbLog
@@ -385,8 +393,9 @@ On the **outside** broker, which is also the exit for the cluster's traffic:
 
 ```condor
 DAEMON_LIST = $(DAEMON_LIST), CCB
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
-CCB_ARGS = -listen 0.0.0.0:9618 -public ccb.example.org:9618
+CCB_ARGS = -sock ccb
 
 # Reach into the cluster and start the broker that serves it.
 CCB_CARRIER_LISTEN = cmd:ssh login.cluster.edu /usr/sbin/htc-ccb -carrier-stdio -listen 0.0.0.0:9618 -public login.cluster.edu:9618
@@ -448,11 +457,12 @@ On the **outside** broker, beside the pool:
 
 ```condor
 DAEMON_LIST = $(DAEMON_LIST), CCB
+DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
 CCB = /usr/sbin/htc-ccb
-CCB_ARGS = -listen 0.0.0.0:9618 -public ccb.example.org:9618
+CCB_ARGS = -sock ccb
 
-# Where tunnels arrive. This is NOT the CEDAR port above: it is a raw carrier
-# pipe, and the two are not interchangeable.
+# Where tunnels arrive. This is NOT the broker's CEDAR address (the shared
+# port): it is a raw carrier pipe, and the two are not interchangeable.
 CCB_CARRIER_LISTEN = tcp://0.0.0.0:9700
 
 CCB_OUTBOUND_PROXY = TRUE

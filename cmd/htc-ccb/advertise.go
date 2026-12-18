@@ -44,6 +44,10 @@ type advertiser struct {
 	d      *daemon.Daemon
 	srv    *ccbserver.Server
 	parent context.Context
+	// myAddress replaces the MyAddress d publishes, which names the
+	// shared-port endpoint d registered, when the broker serves on another
+	// one; "" otherwise.
+	myAddress string
 
 	mu      sync.Mutex
 	stopped bool               // stop was called: nothing starts again
@@ -52,8 +56,8 @@ type advertiser struct {
 	last    chan struct{}      // closed when the latest loop and its invalidation have finished
 }
 
-func newAdvertiser(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server) *advertiser {
-	a := &advertiser{d: d, srv: srv, parent: ctx}
+func newAdvertiser(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, myAddress string) *advertiser {
+	a := &advertiser{d: d, srv: srv, parent: ctx, myAddress: myAddress}
 	a.apply(d.Config())
 	d.OnReconfig(a.apply)
 	return a
@@ -153,9 +157,12 @@ func (a *advertiser) invalidate(key adKey) {
 
 // augment adds the broker's statistics to the daemon's base ad. MyAddress is
 // the broker's public address, the one in its contacts, unless that is a
-// wildcard bind.
+// wildcard bind; then it is the command socket's address.
 func (a *advertiser) augment(ad *classad.ClassAd) {
 	a.srv.PublishStats(ad)
+	if a.myAddress != "" {
+		ad.InsertAttrString("MyAddress", "<"+strings.Trim(a.myAddress, "<>")+">")
+	}
 	if pub := strings.Trim(a.srv.PublicAddress(), "<>"); routable(pub) {
 		ad.InsertAttrString("MyAddress", "<"+pub+">")
 	}

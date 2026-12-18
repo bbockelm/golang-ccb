@@ -243,6 +243,7 @@ In `/etc/condor/config.d/50-htc-ccb.conf`:
 CCB = /usr/sbin/htc-ccb
 DAEMON_LIST    = $(DAEMON_LIST), CCB
 DC_DAEMON_LIST = $(DC_DAEMON_LIST) +CCB
+CCB_ARGS = -sock ccb
 CCB_LOG = $(LOG)/CcbLog
 
 # Tunnels from the glideins.
@@ -262,9 +263,11 @@ CCB_SESSION_CACHE_FILE = $(SPOOL)/htc-ccb-sessions.db
 VALID_SPOOL_FILES      = $(VALID_SPOOL_FILES) htc-ccb-sessions.db*
 ```
 
-The broker takes an endpoint on the host's shared port, and the access points
-reach it there. On a host with `USE_SHARED_PORT = False`, give it a port of its
-own: `CCB_ARGS = -listen 0.0.0.0:9619 -public ccb.example.org:9619`.
+The broker takes an endpoint on the host's shared port, `ccb.example.org:9618?sock=ccb`,
+and the access points reach it there. `-sock ccb` fixes that id, as
+`COLLECTOR_ARGS = -sock collector` does for a collector; without it the id is
+generated and changes when the master restarts. On a host with `USE_SHARED_PORT = False`, have the master give
+it a port of its own: `CCB_ARGS = -p 9619 -public ccb.example.org:9619`.
 
 `CCB_OUTBOUND_TARGET_ALLOWLIST` matches targets as the glideins' daemons write
 them, without name resolution. List both the pool's network (CIDR) and its host
