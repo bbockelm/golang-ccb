@@ -510,7 +510,8 @@ type UpstreamConfig struct {
 	HeartbeatInterval time.Duration
 
 	// ReconnectInterval bounds the jittered wait before re-registering with an
-	// upstream after its registration drops (default 60s).
+	// upstream after its registration drops. 0 means 10s for an upstream
+	// reached over a carrier and cedar's default, 60s, for one over TCP.
 	ReconnectInterval time.Duration
 
 	// ReadyFile, if set, is written with this inside CCB's derived tunnel
