@@ -1096,8 +1096,10 @@ grep -c 'CONNECT .* TCP_TUNNEL' /var/log/squid/access.log
 One per glidein broker over its whole lifetime is right. Many per node means the
 keepalive is losing the race with the proxy.
 
-**Restarts.** The inside broker reconnects on its own. An execution point whose
-broker is briefly away keeps its address — contacts survive a broker restart.
+**Restarts.** The inside broker reconnects on its own, over a carrier within
+10 s of the outside broker answering again (`CCB_UPSTREAM_RECONNECT_INTERVAL`).
+An execution point whose broker is briefly away keeps its address — contacts
+survive a broker restart.
 
 **Logs worth watching** in `CcbLog`:
 
@@ -1359,6 +1361,7 @@ Set it to your pool and nothing more.
 | `CCB_CARRIER_AUTH` | `token` (default) or `none` — whether the upgrade carries a bearer token. Must match on both ends |
 | `CCB_CARRIER_KEEPALIVE` | seconds between keepalives on an idle carrier (20; 15 over WebTransport). At most a third of the shortest idle timeout on the path |
 | `CCB_CARRIER_READY_TIMEOUT` | seconds to wait for the tunnel before reporting ready (120) |
+| `CCB_UPSTREAM_RECONNECT_INTERVAL` | seconds that bound the jittered wait before registering again with an outside broker after the registration drops (10 over a carrier, 60 over TCP). The first retry waits up to a quarter of it, the second up to half |
 | `CCB_TUNNEL_READY_FILE` | written once registered; a barrier for wrappers outside the master. Holds the tunnel contacts, space-separated, and is rewritten when one changes |
 | `CCB_OUTBOUND_PROXY` | enable relaying the local daemons' outbound connections |
 | `CCB_VPN_SOCKET` / `CCB_VPN_USERS` / `CCB_VPN_DNS` / `CCB_VPN_MAX_SESSIONS` / `CCB_VPN_MAX_SESSIONS_PER_USER` / `CCB_VPN_MAX_FLOWS` | give jobs on the node a network through the tunnel (off); see [JOB_VPN.md](JOB_VPN.md) |

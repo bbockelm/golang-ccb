@@ -17,6 +17,15 @@ import (
 // registered, for the others (UpstreamConfig.SettleTime).
 const defaultSettleTime = 10 * time.Second
 
+// carrierReconnectInterval is the ReconnectInterval of an upstream
+// registration over a carrier when none is configured. With cedar's 60 s, the
+// retries after an outside broker restarts wait up to a minute each once two
+// have failed, and a restart (a new pod that must pass its readiness check)
+// outlasts two. A broker over its limits answers a carrier with a Retry-After,
+// which the carrier waits out: the broker, not this interval, spreads out a
+// pool that reconnects at once.
+const carrierReconnectInterval = 10 * time.Second
+
 // hopPollInterval is how often an upstream registration's state is sampled.
 // The cedar listener offers no notification, and a contact is assigned once
 // and kept across reconnects, so this governs only how promptly the status
@@ -210,8 +219,12 @@ func (s *Server) newUpstreamListener(ctx context.Context, addr string) *ccb.List
 	// When the upstream link is a carrier (e.g. fs:<dir>), register and service
 	// reverse-connects over that carrier's pipe instead of TCP.
 	var upDial ccb.BrokerDialer
+	reconnect := up.ReconnectInterval
 	if cc := s.carrierFor(addr); cc != nil {
 		upDial = cc.dial
+		if reconnect == 0 {
+			reconnect = carrierReconnectInterval
+		}
 	}
 	var traceRC func(context.Context, ccb.TracedReverseConnect) func(ccb.ReverseConnectResult)
 	if s.cfg.Tracing != nil {
@@ -223,7 +236,7 @@ func (s *Server) newUpstreamListener(ctx context.Context, addr string) *ccb.List
 		Security:            up.Security,
 		Name:                "ccb-inside " + s.cfg.PublicAddress,
 		HeartbeatInterval:   up.HeartbeatInterval,
-		ReconnectInterval:   up.ReconnectInterval,
+		ReconnectInterval:   reconnect,
 		Dial:                upDial,
 		DialControl:         s.cfg.DialControl,
 		Handler: func(conn net.Conn, meta ccb.InboundMeta) {

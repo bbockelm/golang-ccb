@@ -1221,6 +1221,8 @@ func insideRole(d *daemon.Daemon, carrierStdio bool, log *logging.Logger) ([]str
 		BrokerAddrs: hops,
 		Security:    sec,
 		ReadyFile:   readyFile,
+		// Unset: 10 s over a carrier, 60 s over TCP.
+		ReconnectInterval: configSeconds(d.Config(), "CCB_UPSTREAM_RECONNECT_INTERVAL"),
 	}, nil
 }
 
