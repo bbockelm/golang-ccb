@@ -187,11 +187,15 @@ kubectl exec -it deploy/<name> -- /usr/local/bin/htc-ccb top
 htc-ccb ccb.example.org:9618  up 1d2h  465 MiB  03:00:00 UTC
 5700 daemons  12 relays  up 12 MiB/s  down 2.0 KiB/s
 last minute: 40 registrations  3 drops  2400 requests (40.0/s)  7 refusals  |  1 locked out
+upstream: outside.example.org:9618 connected 2h0m (3 reconnects)
 
 ADDRESS       DAEMONS*  RELAYS    UP/S   DOWN/S  REG/M  DROP/M  REQ/M  REFUSED/M  LOCKED  WHY
 192.0.2.1         5699      12  12 MiB  2.0 KiB     40       3   2400          0       -  drops: connection reset
 198.51.100.7         1       0     0 B      0 B      0       0      0          7  12m30s  refusals: locked-out
 ```
+
+The `upstream:` line, for an inside broker, is each upstream's state, as in
+`CCBUpstreams`, how long the registration has been up, and its reconnects.
 
 | Column | Meaning |
 |---|---|
@@ -220,6 +224,48 @@ It asks the broker over a Unix socket, `CCB_TOP_SOCKET` (default
 `$(LOG)/htc-ccb.top`; `none` for no socket), which only the broker's user and
 root can open. It can read and change nothing else. The path is read at
 startup, and must be short enough for a socket: about 85 characters.
+
+### The socket, for other programs
+
+Other programs on the host may ask the socket too; its JSON is an interface,
+and changes only by adding fields. Connect, send one JSON object, and read one
+JSON object back; the broker then closes the connection. Unknown fields in
+the query are ignored.
+
+To learn whether an inside broker is registered with its upstreams now, without
+reading its log (the ready file and `CCB_GET_TUNNEL_ADDRESS` keep the last
+contact while a registration is down), send
+
+```json
+{"upstreams_only": true}
+```
+
+The broker answers without building an activity report, so it is cheap to
+ask every few seconds:
+
+```json
+{"upstreams": [
+  {"next_hop": "outside.example.org:9618", "state": "Connected",
+   "contact": "outside.example.org:9618#17",
+   "connected_since": "2026-12-27T15:04:05Z", "reconnects": 3}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `next_hop` | The upstream's address, as `CCBUpstreams` publishes it. |
+| `state` | `Connecting` (never registered yet), `Connected` or `Disconnected` (registered before, not now). |
+| `contact` | This broker's contact through the upstream, the last one assigned. It is kept while the registration is down: it does not say the state. Absent before the first registration. |
+| `connected_since` | When the current registration came up, RFC 3339 in UTC. Absent unless `Connected`. |
+| `reconnects` | Registrations after the first. |
+
+There is an entry per upstream, in configured order. `upstreams` is absent
+for a broker with no upstream, and from a broker too old to have the field.
+
+Any other query is `htc-ccb top`'s: `by`, `sort`, `limit` and `ccbid`, as the
+options above. Its answer is `{"report": {...}, "upstreams": [...]}`, the
+report being what `htc-ccb top -json` prints (which also carries
+`upstreams`). A query that fails is answered `{"error": "..."}`.
 
 The broker remembers 16384 addresses, and an address with nothing open for an
 hour. Past that, the ones it has no room for are counted together as
