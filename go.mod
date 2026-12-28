@@ -3,18 +3,18 @@ module github.com/bbockelm/golang-ccb
 go 1.26.3
 
 require (
-	github.com/PelicanPlatform/classad v0.55.0
-	github.com/bbockelm/golang-ccb/asn v0.8.2
-	github.com/coder/websocket v1.8.16
+	github.com/PelicanPlatform/classad v0.56.1
+	github.com/bbockelm/golang-ccb/asn v0.9.1
+	github.com/coder/websocket v1.8.17
 	github.com/hashicorp/yamux v0.1.2
-	github.com/htcondor/cedar v0.7.28
-	github.com/quic-go/quic-go v0.66.0
+	github.com/htcondor/cedar v0.7.30
+	github.com/quic-go/quic-go v0.67.0
 	github.com/quic-go/webtransport-go v0.14.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
-	golang.org/x/net v0.64.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 	golang.org/x/time v0.16.0
@@ -69,7 +69,7 @@ require (
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/htcondor/golang-htcondor v0.38.0
+	github.com/htcondor/golang-htcondor v0.40.0
 	github.com/pkg/errors v0.9.1 // indirect
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 )
