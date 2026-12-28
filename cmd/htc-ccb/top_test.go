@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -59,14 +61,24 @@ func TestTopSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var asked ccbserver.ActivityQuery
-	wait := startTop(ctx, topConfig(t, "LOG = "+dir+"\n"), slog.New(slog.DiscardHandler),
-		func(q ccbserver.ActivityQuery) (ccbserver.ActivityReport, error) {
+	reports := 0
+	since := time.Date(2026, 12, 27, 9, 0, 0, 0, time.FixedZone("CST", -6*3600))
+	wait := startTop(ctx, topConfig(t, "LOG = "+dir+"\n"), slog.New(slog.DiscardHandler), topSource{
+		report: func(q ccbserver.ActivityQuery) (ccbserver.ActivityReport, error) {
+			reports++
 			if q.By == "planet" {
 				return ccbserver.ActivityReport{}, errors.New("cannot group by planet")
 			}
 			asked = q
 			return ccbserver.ActivityReport{PublicAddress: "b:1"}, nil
-		})
+		},
+		upstreams: func() []ccbserver.UpstreamStatus {
+			return []ccbserver.UpstreamStatus{
+				{NextHop: "a:9618", State: ccbserver.UpstreamConnected, Contact: "a:9618#3", ConnectedSince: since, Reconnects: 2},
+				{NextHop: "https://user:secret@b.example/ccb?token=x", State: ccbserver.UpstreamConnecting},
+			}
+		},
+	})
 	st, err := os.Lstat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -77,13 +89,33 @@ func TestTopSocket(t *testing.T) {
 	if left, _ := os.ReadDir(dir); len(left) != 1 {
 		t.Errorf("%d names in the directory, want the socket alone", len(left))
 	}
-	q := ccbserver.ActivityQuery{By: ccbserver.ByASN, Sort: "up", Limit: 3}
-	rep, err := askTop(ctx, path, q)
-	if err != nil || rep.PublicAddress != "b:1" || asked != q {
-		t.Errorf("report %+v, %v; asked %+v", rep, err, asked)
+	q := topQuery{ActivityQuery: ccbserver.ActivityQuery{By: ccbserver.ByASN, Sort: "up", Limit: 3}}
+	answer, err := askTop(ctx, path, q)
+	if err != nil || answer.Report.PublicAddress != "b:1" || asked != q.ActivityQuery || len(answer.Upstreams) != 2 {
+		t.Errorf("reply %+v, %v; asked %+v", answer, err, asked)
 	}
-	if _, err := askTop(ctx, path, ccbserver.ActivityQuery{By: "planet"}); err == nil || !strings.Contains(err.Error(), "planet") {
+	if _, err := askTop(ctx, path, topQuery{ActivityQuery: ccbserver.ActivityQuery{By: "planet"}}); err == nil || !strings.Contains(err.Error(), "planet") {
 		t.Errorf("a refused query: %v", err)
+	}
+
+	// The exchange as another program sees it: the upstreams alone, without
+	// a report being built; and a query of before the upstreams, answered
+	// as it was, with them beside the report.
+	before := reports
+	want := `{"upstreams":[{"next_hop":"a:9618","state":"Connected","contact":"a:9618#3","connected_since":"2026-12-27T15:00:00Z","reconnects":2},` +
+		`{"next_hop":"https://b.example","state":"Connecting","reconnects":0}]}`
+	if got := rawTop(t, path, `{"upstreams_only": true}`); got != want {
+		t.Errorf("upstreams only:\n%s\nwant\n%s", got, want)
+	}
+	if reports != before {
+		t.Error("an upstreams-only query built a report")
+	}
+	var full map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawTop(t, path, `{"by":"asn","sort":"up","limit":3}`)), &full); err != nil {
+		t.Fatal(err)
+	}
+	if asked != q.ActivityQuery || full["report"] == nil || full["upstreams"] == nil || full["error"] != nil {
+		t.Errorf("a query without upstreams_only: %v; asked %+v", full, asked)
 	}
 	c, err := net.Dial("unix", path)
 	if err != nil {
@@ -103,6 +135,154 @@ func TestTopSocket(t *testing.T) {
 	}
 	if _, err := askTop(context.Background(), path, q); err == nil || !strings.Contains(err.Error(), "no broker is running here") {
 		t.Errorf("asking a stopped broker: %v", err)
+	}
+}
+
+// rawTop sends query on the socket at path and returns the reply's line.
+func rawTop(t *testing.T, path, query string) string {
+	t.Helper()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte(query)); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSuffix(string(b), "\n")
+}
+
+// TestTopSocketUpstreams: an inside CCB's socket says, for the upstreams-only
+// query, which upstream is Connecting, Connected and Disconnected as each
+// becomes so.
+func TestTopSocketUpstreams(t *testing.T) {
+	outLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := ccbserver.New(ccbserver.Config{PublicAddress: outLn.Addr().String(), Security: plaintextTestSec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracked := &closingListener{Listener: outLn}
+	outCtx, kill := context.WithCancel(context.Background())
+	outDone := make(chan struct{})
+	go func() { defer close(outDone); _ = outside.Serve(outCtx, tracked) }()
+	stopOutside := func() { kill(); tracked.closeAll(); <-outDone }
+	t.Cleanup(func() { kill(); tracked.closeAll() })
+
+	// Nothing answers here, so it never registers.
+	nobody, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	never := nobody.Addr().String()
+	_ = nobody.Close()
+
+	inLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside, err := ccbserver.New(ccbserver.Config{
+		PublicAddress: inLn.Addr().String(),
+		Security:      plaintextTestSec(),
+		Upstream: &ccbserver.UpstreamConfig{
+			BrokerAddrs:       []string{outLn.Addr().String(), never},
+			Security:          plaintextTestSec(),
+			HeartbeatInterval: 30 * time.Second,
+			ReconnectInterval: 200 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveTestBroker(t, inLn, inside)
+
+	dir := shortDir(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wait := startTop(ctx, topConfig(t, "LOG = "+dir+"\n"), slog.New(slog.DiscardHandler),
+		topSource{report: inside.Activity, upstreams: inside.UpstreamStatus})
+	defer func() { cancel(); wait() }()
+	path := filepath.Join(dir, topSocketName)
+
+	until := func(state string) []topUpstream {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			reply, err := askTop(ctx, path, topQuery{UpstreamsOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reply.Report != nil || len(reply.Upstreams) != 2 {
+				t.Fatalf("upstreams only: %+v", reply)
+			}
+			if reply.Upstreams[0].State == state {
+				return reply.Upstreams
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the upstream is %q, want %q", reply.Upstreams[0].State, state)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	ups := until(ccbserver.UpstreamConnected)
+	if ups[0].NextHop != outLn.Addr().String() || ups[0].Contact == "" || ups[0].ConnectedSince.IsZero() {
+		t.Errorf("the connected upstream: %+v", ups[0])
+	}
+	if ups[1].NextHop != never || ups[1].State != ccbserver.UpstreamConnecting || ups[1].Contact != "" {
+		t.Errorf("the upstream nothing answers at: %+v", ups[1])
+	}
+	contact := ups[0].Contact
+
+	// The full query, as before, and the upstreams with it.
+	reply, err := askTop(ctx, path, topQuery{})
+	if err != nil || reply.Report == nil || len(reply.Upstreams) != 2 {
+		t.Fatalf("the full query: %+v, %v", reply, err)
+	}
+	var b bytes.Buffer
+	if err := printTop(&b, reply, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "upstream: "+outLn.Addr().String()+" connected") {
+		t.Errorf("htc-ccb top does not show the upstream:\n%s", b.String())
+	}
+
+	stopOutside()
+	ups = until(ccbserver.UpstreamDisconnected)
+	if ups[0].Contact != contact || !ups[0].ConnectedSince.IsZero() {
+		t.Errorf("the dropped upstream: %+v", ups[0])
+	}
+}
+
+// closingListener can close every connection it accepted, as a broker that
+// dies does.
+type closingListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *closingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.mu.Lock()
+		l.conns = append(l.conns, c)
+		l.mu.Unlock()
+	}
+	return c, err
+}
+
+func (l *closingListener) closeAll() {
+	_ = l.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		_ = c.Close()
 	}
 }
 
@@ -167,22 +347,36 @@ ADDRESS       DAEMONS*  RELAYS    UP/S   DOWN/S  REG/M  DROP/M  REQ/M  REFUSED/M
 ... and 3 more
 `
 	var b bytes.Buffer
-	if err := printTop(&b, topReport(), false); err != nil {
+	if err := printTop(&b, &topReply{Report: topReport()}, false); err != nil {
 		t.Fatal(err)
 	}
 	if b.String() != want {
 		t.Errorf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
-	if n := len(summaryLines(topReport())) + len(tableLines(topReport())) - 2 + 1; n > topHeaderLines {
-		t.Errorf("%d lines around the rows, with a note; topHeaderLines is %d", n, topHeaderLines)
+
+	now := topReport().Time
+	ups := []topUpstream{
+		{NextHop: "a.example:9618", State: ccbserver.UpstreamConnected, ConnectedSince: now.Add(-2 * time.Hour), Reconnects: 3},
+		{NextHop: "b.example:9618", State: ccbserver.UpstreamDisconnected, Contact: "b.example:9618#4"},
+	}
+	const upLine = "upstream: a.example:9618 connected 2h0m (3 reconnects)  |  b.example:9618 disconnected"
+	if got := summaryLines(topReport(), ups)[3]; got != upLine {
+		t.Errorf("upstream line %q, want %q", got, upLine)
+	}
+	if n := len(summaryLines(topReport(), ups)) + len(tableLines(topReport())) - 2 + 1; n > topHeaderLines {
+		t.Errorf("%d lines around the rows, with upstreams and a note; topHeaderLines is %d", n, topHeaderLines)
 	}
 
 	b.Reset()
-	if err := printTop(&b, topReport(), true); err != nil {
+	if err := printTop(&b, &topReply{Report: topReport(), Upstreams: ups}, true); err != nil {
 		t.Fatal(err)
 	}
-	var back ccbserver.ActivityReport
-	if err := json.Unmarshal(b.Bytes(), &back); err != nil || back.Rows[0].Up != 12.5*(1<<20) || back.Total.Daemons != 5700 {
+	var back struct {
+		ccbserver.ActivityReport
+		Upstreams []topUpstream `json:"upstreams"`
+	}
+	if err := json.Unmarshal(b.Bytes(), &back); err != nil || back.Rows[0].Up != 12.5*(1<<20) || back.Total.Daemons != 5700 ||
+		len(back.Upstreams) != 2 || back.Upstreams[1].State != ccbserver.UpstreamDisconnected {
 		t.Errorf("JSON did not round-trip: %v\n%s", err, b.String())
 	}
 }
@@ -201,7 +395,7 @@ func TestPrintTopPeerText(t *testing.T) {
 	} {
 		rep.Registration = r
 		var b bytes.Buffer
-		if err := printTop(&b, rep, false); err != nil {
+		if err := printTop(&b, &topReply{Report: rep, Upstreams: []topUpstream{{NextHop: evil, State: evil}}}, false); err != nil {
 			t.Fatal(err)
 		}
 		if strings.ContainsAny(b.String(), "\x1b\r\u009b\u202e") || !utf8.Valid(b.Bytes()) {

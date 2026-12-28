@@ -74,13 +74,13 @@ func runTop(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	q := ccbserver.ActivityQuery{By: ccbserver.ActivityGroup(*by), Sort: *sortBy, Limit: *rows, CCBID: *ccbid}
+	q := topQuery{ActivityQuery: ccbserver.ActivityQuery{By: ccbserver.ActivityGroup(*by), Sort: *sortBy, Limit: *rows, CCBID: *ccbid}}
 	if *once || *asJSON || *ccbid != "" || !term.IsTerminal(int(os.Stdout.Fd())) {
-		rep, err := askTop(ctx, path, q)
+		reply, err := askTop(ctx, path, q)
 		if err != nil {
 			return fmt.Errorf("top: %w", err)
 		}
-		return printTop(os.Stdout, rep, *asJSON)
+		return printTop(os.Stdout, reply, *asJSON)
 	}
 	// A bad -by or -sort is better said before the screen is taken over.
 	if _, err := askTop(ctx, path, q); err != nil {
@@ -89,25 +89,33 @@ func runTop(args []string) error {
 	return watchTop(ctx, path, q, *interval)
 }
 
+// topJSON is what -json prints: the report, with "upstreams" among its
+// fields.
+type topJSON struct {
+	*ccbserver.ActivityReport
+	Upstreams []topUpstream `json:"upstreams,omitempty"`
+}
+
 // printTop writes one report.
-func printTop(w io.Writer, rep *ccbserver.ActivityReport, asJSON bool) error {
+func printTop(w io.Writer, reply *topReply, asJSON bool) error {
+	rep := reply.Report
 	if asJSON {
 		e := json.NewEncoder(w)
 		e.SetIndent("", "  ")
-		return e.Encode(rep)
+		return e.Encode(topJSON{rep, reply.Upstreams})
 	}
 	var lines []string
 	if rep.Registration != nil {
 		lines = registrationLines(rep.Registration, rep.Time)
 	} else {
-		lines = append(summaryLines(rep), tableLines(rep)...)
+		lines = append(summaryLines(rep, reply.Upstreams), tableLines(rep)...)
 	}
 	_, err := io.WriteString(w, strings.Join(lines, "\n")+"\n")
 	return err
 }
 
 // watchTop refreshes the screen until the user quits or ctx ends.
-func watchTop(ctx context.Context, path string, q ccbserver.ActivityQuery, interval time.Duration) error {
+func watchTop(ctx context.Context, path string, q topQuery, interval time.Duration) error {
 	keys := make(chan byte)
 	if in := int(os.Stdin.Fd()); term.IsTerminal(in) {
 		old, err := term.MakeRaw(in)
@@ -134,7 +142,7 @@ func watchTop(ctx context.Context, path string, q ccbserver.ActivityQuery, inter
 			q.Limit = min(q.Limit, limit)
 		}
 		var lines []string
-		rep, err := askTop(ctx, path, q)
+		reply, err := askTop(ctx, path, q)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -142,7 +150,7 @@ func watchTop(ctx context.Context, path string, q ccbserver.ActivityQuery, inter
 			// The broker may be restarting: keep asking.
 			lines = []string{"htc-ccb top: " + clean(err.Error()), "", "trying again; q quits"}
 		} else {
-			lines = append(summaryLines(rep), tableLines(rep)...)
+			lines = append(summaryLines(reply.Report, reply.Upstreams), tableLines(reply.Report)...)
 		}
 		fmt.Print(screen(lines, width, height))
 
@@ -151,7 +159,7 @@ func watchTop(ctx context.Context, path string, q ccbserver.ActivityQuery, inter
 			return nil
 		case <-tick.C:
 		case k := <-keys:
-			if quit := topKey(k, &q); quit {
+			if quit := topKey(k, &q.ActivityQuery); quit {
 				return nil
 			}
 		}
@@ -218,7 +226,7 @@ func screen(lines []string, width, height int) string {
 // rows, at most.
 const topHeaderLines = 8
 
-func summaryLines(rep *ccbserver.ActivityReport) []string {
+func summaryLines(rep *ccbserver.ActivityReport, ups []topUpstream) []string {
 	t := rep.Total
 	locked := fmt.Sprintf("%d locked out", t.LockedOut)
 	switch rep.LockoutMode {
@@ -234,10 +242,29 @@ func summaryLines(rep *ccbserver.ActivityReport) []string {
 		fmt.Sprintf("last minute: %d registrations  %d drops  %d requests (%.1f/s)  %d refusals  |  %s",
 			t.Registrations, t.Drops, t.Requests, float64(t.Requests)/60, t.Refusals, locked),
 	}
+	if len(ups) > 0 {
+		lines = append(lines, upstreamLine(ups, rep.Time))
+	}
 	if rep.Note != "" {
 		lines = append(lines, "note: "+clean(rep.Note))
 	}
 	return append(lines, "")
+}
+
+// upstreamLine is each upstream registration's state, on one line.
+func upstreamLine(ups []topUpstream, now time.Time) string {
+	parts := make([]string, len(ups))
+	for i, u := range ups {
+		p := clean(u.NextHop) + " " + strings.ToLower(clean(u.State))
+		if !u.ConnectedSince.IsZero() {
+			p += " " + span(now.Sub(u.ConnectedSince))
+		}
+		if u.Reconnects > 0 {
+			p += fmt.Sprintf(" (%d reconnects)", u.Reconnects)
+		}
+		parts[i] = p
+	}
+	return "upstream: " + strings.Join(parts, "  |  ")
 }
 
 // tableLines is the rows under their headings, the sorted column's marked.

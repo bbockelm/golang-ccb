@@ -18,8 +18,27 @@ import (
 )
 
 // The broker answers `htc-ccb top` on a Unix socket that only its own user
-// (and root) can connect to. It is read-only: one JSON ActivityQuery in, one
+// (and root) can connect to. It is read-only: one JSON topQuery in, one JSON
 // topReply out, then it closes.
+//
+// Other programs on the host may rely on this exchange, not only `htc-ccb
+// top`; its field names and the upstream states below are kept stable, and a
+// field is only ever added. Unknown fields in a query are ignored. A program
+// that wants only whether this inside CCB is registered with its upstreams
+// sends
+//
+//	{"upstreams_only": true}
+//
+// and gets, without the broker building an activity report,
+//
+//	{"upstreams": [{"next_hop": "ccb.example.org:9618", "state": "Connected",
+//	  "contact": "ccb.example.org:9618#17", "connected_since": "2026-12-27T15:04:05Z",
+//	  "reconnects": 2}]}
+//
+// Any other query gets {"report": {...}, "upstreams": [...]}, the report being
+// a ccbserver.ActivityReport, or {"error": "..."}. See topUpstream for the
+// upstream fields. "upstreams" is absent for a broker with no upstream (and
+// from a broker too old to know the field).
 
 const (
 	// topSocketName is the socket's name in $(LOG).
@@ -32,10 +51,64 @@ const (
 	maxTopClients = 4
 )
 
-// topReply is the answer to a query: a report, or why there is none.
+// topQuery is a query: an ActivityQuery, or with UpstreamsOnly the upstream
+// registrations alone.
+type topQuery struct {
+	ccbserver.ActivityQuery
+	// UpstreamsOnly asks for the upstreams and no report, which is cheap
+	// enough to ask every few seconds.
+	UpstreamsOnly bool `json:"upstreams_only,omitempty"`
+}
+
+// topReply is the answer to a query: a report and the upstreams, or why there
+// is none.
 type topReply struct {
-	Report *ccbserver.ActivityReport `json:"report,omitempty"`
-	Error  string                    `json:"error,omitempty"`
+	Report    *ccbserver.ActivityReport `json:"report,omitempty"`
+	Upstreams []topUpstream             `json:"upstreams,omitempty"`
+	Error     string                    `json:"error,omitempty"`
+}
+
+// topUpstream is one upstream registration of an inside CCB, as
+// ccbserver.UpstreamStatus has it.
+type topUpstream struct {
+	// NextHop is the upstream's address as the collector ad publishes it
+	// (ccbserver.PublishableAddress).
+	NextHop string `json:"next_hop"`
+	// State is "Connecting" (never registered yet), "Connected" or
+	// "Disconnected" (registered before, not now), as CCBUpstreams in the
+	// collector ad.
+	State string `json:"state"`
+	// Contact is the tunnel contact the upstream last assigned; it is kept
+	// while the registration is down, so it says nothing of the state.
+	Contact string `json:"contact,omitempty"`
+	// ConnectedSince is when the current registration came up, RFC 3339 in
+	// UTC; absent unless State is "Connected".
+	ConnectedSince time.Time `json:"connected_since,omitzero"`
+	// Reconnects counts registrations after the first.
+	Reconnects int `json:"reconnects"`
+}
+
+func topUpstreams(ups []ccbserver.UpstreamStatus) []topUpstream {
+	if len(ups) == 0 {
+		return nil
+	}
+	out := make([]topUpstream, len(ups))
+	for i, u := range ups {
+		out[i] = topUpstream{
+			NextHop: ccbserver.PublishableAddress(u.NextHop), State: u.State, Contact: u.Contact,
+			Reconnects: u.Reconnects,
+		}
+		if !u.ConnectedSince.IsZero() {
+			out[i].ConnectedSince = u.ConnectedSince.UTC()
+		}
+	}
+	return out
+}
+
+// topSource is what the socket asks the broker.
+type topSource struct {
+	report    func(ccbserver.ActivityQuery) (ccbserver.ActivityReport, error)
+	upstreams func() []ccbserver.UpstreamStatus
 }
 
 // topSocketPath is where the socket is: CCB_TOP_SOCKET, else in $(LOG). It is
@@ -96,8 +169,7 @@ func listenSocket(path string, mode os.FileMode) (*net.UnixListener, error) {
 
 // startTop serves `htc-ccb top` until ctx ends, and returns a function that
 // waits for the socket to be gone. Without a socket the broker runs as usual.
-func startTop(ctx context.Context, cfg *config.Config, log *slog.Logger,
-	report func(ccbserver.ActivityQuery) (ccbserver.ActivityReport, error)) (wait func()) {
+func startTop(ctx context.Context, cfg *config.Config, log *slog.Logger, src topSource) (wait func()) {
 	path := topSocketPath(cfg)
 	if path == "" {
 		return func() {}
@@ -111,7 +183,7 @@ func startTop(ctx context.Context, cfg *config.Config, log *slog.Logger,
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveTop(ctx, l, report)
+		serveTop(ctx, l, src)
 		// Unless another broker has put its own there since.
 		if st, err := os.Lstat(path); err == nil && os.SameFile(st, mine) {
 			_ = os.Remove(path)
@@ -121,7 +193,7 @@ func startTop(ctx context.Context, cfg *config.Config, log *slog.Logger,
 }
 
 // serveTop answers queries on l until ctx ends, and closes it.
-func serveTop(ctx context.Context, l net.Listener, report func(ccbserver.ActivityQuery) (ccbserver.ActivityReport, error)) {
+func serveTop(ctx context.Context, l net.Listener, src topSource) {
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 	defer stop()
 	defer l.Close()
@@ -150,26 +222,30 @@ func serveTop(ctx context.Context, l net.Listener, report func(ccbserver.Activit
 			defer func() { <-slots }()
 			defer c.Close()
 			_ = c.SetDeadline(time.Now().Add(topTimeout))
-			answerTop(c, report)
+			answerTop(c, src)
 		}()
 	}
 }
 
-func answerTop(c io.ReadWriter, report func(ccbserver.ActivityQuery) (ccbserver.ActivityReport, error)) {
-	var q ccbserver.ActivityQuery
+func answerTop(c io.ReadWriter, src topSource) {
+	var q topQuery
 	var reply topReply
 	if err := json.NewDecoder(io.LimitReader(c, maxTopQuery)).Decode(&q); err != nil {
 		reply.Error = "unreadable query: " + err.Error()
-	} else if r, err := report(q); err != nil {
+	} else if q.UpstreamsOnly {
+		reply.Upstreams = topUpstreams(src.upstreams())
+	} else if r, err := src.report(q.ActivityQuery); err != nil {
 		reply.Error = err.Error()
 	} else {
 		reply.Report = &r
+		reply.Upstreams = topUpstreams(src.upstreams())
 	}
 	_ = json.NewEncoder(c).Encode(reply)
 }
 
-// askTop asks the broker answering on path.
-func askTop(ctx context.Context, path string, q ccbserver.ActivityQuery) (*ccbserver.ActivityReport, error) {
+// askTop asks the broker answering on path. The reply has a report unless q
+// asks for the upstreams only.
+func askTop(ctx context.Context, path string, q topQuery) (*topReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, topTimeout)
 	defer cancel()
 	c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
@@ -195,8 +271,8 @@ func askTop(ctx context.Context, path string, q ccbserver.ActivityQuery) (*ccbse
 	if reply.Error != "" {
 		return nil, errors.New(reply.Error)
 	}
-	if reply.Report == nil {
+	if reply.Report == nil && !q.UpstreamsOnly {
 		return nil, errors.New("the broker sent no report")
 	}
-	return reply.Report, nil
+	return &reply, nil
 }

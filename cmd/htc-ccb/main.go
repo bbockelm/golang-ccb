@@ -584,7 +584,7 @@ func serveBroker(ctx context.Context, d *daemon.Daemon, srv *ccbserver.Server, a
 	defer adv.stop()
 
 	// Until this returns, so that a restarted broker finds the socket gone.
-	waitTop := startTop(ctx, d.Config(), d.Slog(), srv.Activity)
+	waitTop := startTop(ctx, d.Config(), d.Slog(), topSource{report: srv.Activity, upstreams: srv.UpstreamStatus})
 	defer func() { cancel(); waitTop() }()
 
 	waitJobs, err := jobs.start(ctx, srv, d.Slog())
