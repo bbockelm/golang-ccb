@@ -77,7 +77,7 @@ func run() error {
 	// so flag.Parse() does not reject our launch. -local-name additionally scopes
 	// config lookups (CCB.<key> / <local-name>.<key> beat the bare key).
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master. Used as a config-lookup prefix.")
-	_ = flag.String("sock", "", "HTCondor shared-port endpoint name; passed by condor_master. Accepted for compatibility; the endpoint fd is inherited via CONDOR_INHERIT.")
+	sock := flag.String("sock", "", "HTCondor shared-port endpoint name, as in CCB_ARGS. condor_master normally hands over that endpoint; when it does not, as for a daemon it starts as another user (CCB_USERID), the broker binds the endpoint itself under this name.")
 	// In CCB_ARGS, -p makes condor_master create the command socket on that
 	// port before it starts the broker, so daemons started alongside it can
 	// connect at once. The master leaves -p in the arguments.
@@ -131,7 +131,7 @@ func run() error {
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
 	// its files as condor.
-	d, err := daemon.New(daemon.Options{Subsys: "CCB", Config: cfg})
+	d, err := daemon.New(daemon.Options{Subsys: "CCB", Sock: *sock, Config: cfg})
 	if err != nil {
 		return err
 	}
