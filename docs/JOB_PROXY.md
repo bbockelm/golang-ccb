@@ -48,7 +48,10 @@ privileges, no tun device and no Docker, and carries TCP only.
    passed on unresolved. `BIND` and `UDP ASSOCIATE` are refused. HTTP: `CONNECT`
    with `Proxy-Authorization: Basic`; a request for an `http://` URL is refused
    with status 405 and a message saying to use `https://` or `ALL_PROXY`. The
-   password is the secret; the username is not checked.
+   password is the secret; the username is not checked. A connection has 2
+   seconds to send its first byte and `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` for its
+   request. The child parses up to 1024 connections at once; when full, it
+   closes the oldest that has not yet presented a secret.
 6. For each request the child sends the broker the secret, host and port over
    the socket pair (§4). The broker checks the secret and the limits, and opens
    a stream for `vpn+name://HOST:PORT` on the jobs' carrier. On success the
@@ -160,8 +163,11 @@ or for a connect that succeeded, to its handoff or abandon. A host is an IP
 address or a name of letters, digits, `-`, `_` and `.`. The broker ends the
 child on any frame that breaks these rules, on a handoff without a socket, or on
 a socket that is not a TCP connection to the proxy's port from a loopback
-address. A connect that succeeded and is not handed over within
-`CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` is reset.
+address. A socket handed over whose client has already closed it is closed,
+and the child kept. A connect that succeeded and is not handed over within
+`CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` is reset. The broker ends a child that has
+not read its results for `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT`; past 4096 requests
+in progress it answers "limited".
 
 ## 5. Configuration
 

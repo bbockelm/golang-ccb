@@ -44,3 +44,12 @@ func waitReadable(ctx context.Context, f *os.File) error {
 	}
 	return err
 }
+
+// descriptorLimit is the soft RLIMIT_NOFILE, or 0 when it is not known.
+func descriptorLimit() int {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil || rl.Cur > 1<<30 {
+		return 0
+	}
+	return int(rl.Cur)
+}

@@ -25,3 +25,5 @@ func waitReadable(context.Context, *os.File) error    { return errUnsupported }
 
 // DropIdentity cannot change ids here.
 func DropIdentity(int, int) error { return errUnsupported }
+
+func descriptorLimit() int { return 0 }

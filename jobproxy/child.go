@@ -2,6 +2,7 @@ package jobproxy
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -17,8 +18,11 @@ import (
 const (
 	DefaultIdleTimeout      = time.Minute
 	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultPreAuthTimeout is how long a new connection has to send its
+	// first byte.
+	DefaultPreAuthTimeout = 2 * time.Second
 	// DefaultMaxHandshakes is how many connections a child parses at once.
-	DefaultMaxHandshakes = 128
+	DefaultMaxHandshakes = 1024
 )
 
 // ChildConfig is what RunChild needs.
@@ -32,7 +36,11 @@ type ChildConfig struct {
 	IdleTimeout time.Duration
 	// HandshakeTimeout bounds a client's greeting and request.
 	HandshakeTimeout time.Duration
-	// MaxHandshakes bounds the connections being parsed at once.
+	// PreAuthTimeout bounds the wait for a connection's first byte.
+	PreAuthTimeout time.Duration
+	// MaxHandshakes bounds the connections being parsed at once. When it is
+	// reached, the oldest connection that has not yet presented a
+	// credential is closed to make room.
 	MaxHandshakes int
 	Logger        *slog.Logger
 }
@@ -44,8 +52,16 @@ func (c *ChildConfig) defaults() {
 	if c.HandshakeTimeout <= 0 {
 		c.HandshakeTimeout = DefaultHandshakeTimeout
 	}
+	if c.PreAuthTimeout <= 0 || c.PreAuthTimeout > c.HandshakeTimeout {
+		c.PreAuthTimeout = min(DefaultPreAuthTimeout, c.HandshakeTimeout)
+	}
 	if c.MaxHandshakes <= 0 {
 		c.MaxHandshakes = DefaultMaxHandshakes
+		// Leave descriptors for the listener, the socket pair and the
+		// runtime.
+		if n := descriptorLimit() - 64; n > 0 && n < c.MaxHandshakes {
+			c.MaxHandshakes = max(n, 16)
+		}
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
@@ -63,7 +79,7 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 	cfg.defaults()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &child{cfg: cfg, pending: map[uint32]chan Code{}}
+	c := &child{cfg: cfg, pending: map[uint32]chan Code{}, fresh: list.New()}
 	defer func() { _ = cfg.Listener.Close() }()
 
 	readErr := make(chan error, 1)
@@ -75,15 +91,23 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 	acceptErr := make(chan error, 1)
 	go func() {
 		for {
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
 			conn, err := cfg.Listener.Accept()
 			if err != nil {
 				acceptErr <- err
 				return
+			}
+			select {
+			case slots <- struct{}{}:
+			default:
+				// Full: make room by closing the oldest connection that has
+				// not presented a credential, then wait for its slot.
+				c.evictOldest()
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					_ = conn.Close()
+					return
+				}
 			}
 			select {
 			case accepted <- conn:
@@ -169,6 +193,32 @@ type child struct {
 	nextID  uint32
 	pending map[uint32]chan Code
 	closed  bool
+
+	// fresh holds the cancel funcs of connections that have not yet asked
+	// the broker anything, oldest first.
+	freshMu sync.Mutex
+	fresh   *list.List
+}
+
+// evictOldest ends the oldest connection that has not presented a
+// credential, if there is one.
+func (c *child) evictOldest() {
+	c.freshMu.Lock()
+	e := c.fresh.Front()
+	if e != nil {
+		c.fresh.Remove(e)
+	}
+	c.freshMu.Unlock()
+	if e != nil {
+		e.Value.(context.CancelFunc)()
+	}
+}
+
+// authenticating takes e off the list of connections that may be evicted.
+func (c *child) authenticating(e *list.Element) {
+	c.freshMu.Lock()
+	c.fresh.Remove(e) // a no-op once it is off the list
+	c.freshMu.Unlock()
 }
 
 // readResults delivers the broker's results until the socket pair closes.
@@ -268,9 +318,14 @@ func (c *child) send(f Frame, fd int) error {
 // connected it.
 func (c *child) handle(ctx context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
+	start := time.Now()
 	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
 	defer cancel()
-	_ = conn.SetDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
+	c.freshMu.Lock()
+	e := c.fresh.PushBack(context.CancelFunc(cancel))
+	c.freshMu.Unlock()
+	defer c.authenticating(e)
+	_ = conn.SetDeadline(start.Add(c.cfg.PreAuthTimeout))
 	stop := context.AfterFunc(hctx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stop()
 
@@ -279,7 +334,11 @@ func (c *child) handle(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		return
 	}
-	a := &connAsker{c: c, ctx: hctx}
+	if hctx.Err() != nil {
+		return
+	}
+	_ = conn.SetDeadline(start.Add(c.cfg.HandshakeTimeout))
+	a := &connAsker{c: c, ctx: hctx, fresh: e}
 	var ok bool
 	if first[0] == socksVersion {
 		ok, err = serveSOCKS5(br, conn, a)
@@ -326,15 +385,18 @@ func (c *child) handoff(conn net.Conn, id uint32, early []byte) error {
 type connAsker struct {
 	c         *child
 	ctx       context.Context
+	fresh     *list.Element
 	connectID uint32
 }
 
 func (a *connAsker) check(secret []byte) Code {
+	a.c.authenticating(a.fresh)
 	_, code := a.c.ask(a.ctx, Frame{Type: FrameCheck, Secret: secret})
 	return code
 }
 
 func (a *connAsker) connect(r Request) Code {
+	a.c.authenticating(a.fresh)
 	id, code := a.c.ask(a.ctx, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port})
 	a.connectID = id
 	return code
