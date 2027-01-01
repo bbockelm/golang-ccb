@@ -353,14 +353,21 @@ func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 			w.p.Abandon()
 			return fmt.Errorf("%w: it handed over the client %v for a request from %v", errFrame, from, w.client)
 		}
-		if !ss.s.ownedBy(w.uid, from) {
-			// The client's port may have changed hands since its request.
-			ss.s.countFailure()
-			_ = client.Close()
-			w.p.Abandon()
-			return nil
-		}
-		go w.p.Relay(client, f.Early)
+		// The owner lookup can take milliseconds (a table of every socket
+		// on macOS), so it runs off this loop. There are at most as many
+		// as requests the Handler let reach a destination.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !ss.s.ownedBy(w.uid, from) {
+				// The client's port may have changed hands since its request.
+				ss.s.countFailure()
+				_ = client.Close()
+				w.p.Abandon()
+				return
+			}
+			go w.p.Relay(client, f.Early)
+		}()
 	case FrameAbandon:
 		// Under one lock: answer moves a request from working to pending
 		// under the same lock, so one of the two is found.

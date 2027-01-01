@@ -381,3 +381,90 @@ func TestDestinationReachedAfterAbandonIsReleased(t *testing.T) {
 		t.Errorf("serving the child: %v", err)
 	}
 }
+
+// relayedSignal is a Pending that closes relayed when it relays.
+type relayedSignal struct{ relayed chan struct{} }
+
+func (p relayedSignal) Relay(c net.Conn, _ []byte) { _ = c.Close(); close(p.relayed) }
+func (p relayedSignal) Abandon()                   {}
+
+// The owner lookup for a handoff does not hold up the child's other
+// requests.
+func TestHandoffOwnerLookupDoesNotBlockRequests(t *testing.T) {
+	p := relayedSignal{relayed: make(chan struct{})}
+	h := funcHandler{
+		check:   func([]byte) Code { return CodeOK },
+		connect: func(context.Context, Request) (Pending, Code) { return p, CodeOK },
+	}
+	var lookups atomic.Int32
+	inLookup, release := make(chan struct{}), make(chan struct{})
+	owner := func(netip.AddrPort, netip.AddrPort) (int, error) {
+		if lookups.Add(1) == 2 { // the handoff's, after the connect's
+			close(inLookup)
+			<-release
+		}
+		return os.Getuid(), nil
+	}
+	answered := make(chan struct{})
+	spawn, _ := scriptedChild(func(ctrl *net.UnixConn, ln net.Listener) {
+		a, err := ln.Accept()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = a.Close() }()
+		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: 1, Proto: ProtoSOCKS5, Secret: testSecret, Host: "x.test", Port: 1,
+			Client: clientAddr(a)}, -1)
+		if got := readResults(t, ctrl, 1); got[1] != CodeOK {
+			t.Errorf("connect: %v", got)
+		}
+		raw, _ := a.(*net.TCPConn).SyscallConn()
+		_ = raw.Control(func(fd uintptr) { sendFrame(t, ctrl, Frame{Type: FrameHandoff, ID: 1}, int(fd)) })
+		select {
+		case <-inLookup:
+		case <-time.After(20 * time.Second):
+			t.Error("the handoff's owner was not looked up")
+			return
+		}
+		sendFrame(t, ctrl, Frame{Type: FrameCheck, ID: 2, Secret: testSecret, Client: clientAddr(a)}, -1)
+		_ = ctrl.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if got := readResults(t, ctrl, 1); got[2] != CodeOK {
+			t.Errorf("a check during the lookup: %v", got)
+		} else {
+			close(answered)
+		}
+	})
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	sup, err := NewSupervisor(SupervisorConfig{Listener: ln, Handler: h, Spawn: spawn, HandshakeTimeout: time.Minute, Owner: owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.wait.Close() }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	done := make(chan error, 1)
+	go func() { done <- sup.runChild(t.Context()) }()
+	select {
+	case <-answered:
+	case err := <-done:
+		t.Fatalf("the child ended first: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Error("the check was not answered while the lookup ran")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Errorf("serving the child: %v", err)
+	}
+	select {
+	case <-p.relayed:
+	case <-time.After(20 * time.Second):
+		t.Error("the client was not relayed once its owner was found")
+	}
+}
