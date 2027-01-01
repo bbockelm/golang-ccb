@@ -5,6 +5,7 @@ package jobproxy
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -63,6 +64,10 @@ var errNoSeccomp = errors.New("no seccomp filter")
 // nothing (landlockAttr), then, on amd64 and arm64, under a seccomp filter
 // (seccompFilter). Neither can be lifted.
 func Confine() (string, error) {
+	// Where a step applies to the calling thread only (no_new_privs under
+	// cgo, which the TSYNC steps after it need), every step must run on it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	abi, err := landlockABI()
 	if err != nil {
 		return "", err

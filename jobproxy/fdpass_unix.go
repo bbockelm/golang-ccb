@@ -3,11 +3,13 @@
 package jobproxy
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -122,6 +124,8 @@ func (r *frameReader) fill() error {
 func (r *frameReader) takeRights(oob []byte) error {
 	msgs, err := unix.ParseSocketControlMessage(oob)
 	if err != nil {
+		// The kernel installed whatever descriptors the buffer names.
+		closeRights(oob)
 		return err
 	}
 	for _, m := range msgs {
@@ -138,6 +142,31 @@ func (r *frameReader) takeRights(oob []byte) error {
 		return fmt.Errorf("%w: %d sockets ahead of their frames", errFrame, len(r.fds))
 	}
 	return nil
+}
+
+// closeRights closes the descriptors in every SCM_RIGHTS message in oob it
+// can read, for a buffer ParseSocketControlMessage refuses: it stops at the
+// first header that does not fit, and takes the descriptors from a message
+// cut short.
+func closeRights(oob []byte) {
+	for len(oob) >= unix.SizeofCmsghdr {
+		h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+		n := int(h.Len) //nolint:gosec // bounded below
+		if n < unix.SizeofCmsghdr {
+			return
+		}
+		data := oob[unix.CmsgLen(0):min(n, len(oob))]
+		if h.Level == unix.SOL_SOCKET && h.Type == unix.SCM_RIGHTS {
+			for len(data) >= 4 {
+				_ = unix.Close(int(int32(binary.NativeEndian.Uint32(data)))) //nolint:gosec // a descriptor
+				data = data[4:]
+			}
+		}
+		if n > len(oob) {
+			return
+		}
+		oob = oob[min(unix.CmsgSpace(n-unix.CmsgLen(0)), len(oob)):]
+	}
 }
 
 // close closes the descriptors no frame claimed.
