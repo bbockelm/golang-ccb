@@ -1,0 +1,339 @@
+package jobproxy
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Defaults for a child.
+const (
+	DefaultIdleTimeout      = time.Minute
+	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultMaxHandshakes is how many connections a child parses at once.
+	DefaultMaxHandshakes = 128
+)
+
+// ChildConfig is what RunChild needs.
+type ChildConfig struct {
+	// Listener is the proxy's listening socket, shared with the broker.
+	Listener net.Listener
+	// Control is the child's end of the socket pair to the broker.
+	Control *net.UnixConn
+	// IdleTimeout is how long the child waits with no connection in progress
+	// before it exits.
+	IdleTimeout time.Duration
+	// HandshakeTimeout bounds a client's greeting and request.
+	HandshakeTimeout time.Duration
+	// MaxHandshakes bounds the connections being parsed at once.
+	MaxHandshakes int
+	Logger        *slog.Logger
+}
+
+func (c *ChildConfig) defaults() {
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = DefaultIdleTimeout
+	}
+	if c.HandshakeTimeout <= 0 {
+		c.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if c.MaxHandshakes <= 0 {
+		c.MaxHandshakes = DefaultMaxHandshakes
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+}
+
+// RunChild accepts and parses connections on cfg.Listener until it has been
+// idle for cfg.IdleTimeout, the broker closes the socket pair, or ctx ends. It
+// closes its copy of the listener, not the socket, so connections that arrive
+// as it exits wait for the broker to start another child.
+//
+// The process running it is to have given up its credentials and file access
+// already: it reads what anyone on the host may send to the proxy's port.
+func RunChild(ctx context.Context, cfg ChildConfig) error {
+	cfg.defaults()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c := &child{cfg: cfg, pending: map[uint32]chan Code{}}
+	defer func() { _ = cfg.Listener.Close() }()
+
+	readErr := make(chan error, 1)
+	go func() { readErr <- c.readResults(); cancel() }()
+	go func() { <-ctx.Done(); _ = cfg.Control.Close(); _ = cfg.Listener.Close() }()
+
+	slots := make(chan struct{}, cfg.MaxHandshakes)
+	accepted := make(chan net.Conn)
+	acceptErr := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			conn, err := cfg.Listener.Accept()
+			if err != nil {
+				acceptErr <- err
+				return
+			}
+			select {
+			case accepted <- conn:
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	done := make(chan struct{})
+	active := 0
+	// closing is set once the child has stopped accepting because it was
+	// idle; it exits when the connections accepted until then are done.
+	closing, acceptDone := false, false
+	idle := time.NewTimer(cfg.IdleTimeout)
+	defer idle.Stop()
+	for {
+		select {
+		case conn := <-accepted:
+			active++
+			idle.Stop()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c.handle(ctx, conn)
+				<-slots
+				select {
+				case done <- struct{}{}:
+				case <-ctx.Done():
+				}
+			}()
+		case <-done:
+			if active--; active > 0 {
+				continue
+			}
+			if !closing {
+				idle.Reset(cfg.IdleTimeout)
+			} else if acceptDone {
+				return nil
+			}
+		case <-idle.C:
+			if active == 0 && !closing {
+				cfg.Logger.Debug("job proxy child idle; exiting")
+				closing = true
+				_ = cfg.Listener.Close()
+			}
+		case err := <-acceptErr:
+			acceptDone = true
+			if closing {
+				if active == 0 {
+					return nil
+				}
+				continue
+			}
+			cancel()
+			if ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("accepting: %w", err)
+		case <-ctx.Done():
+			select {
+			case err := <-readErr:
+				if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+					return err
+				}
+			default:
+			}
+			return nil
+		}
+	}
+}
+
+// child is RunChild's state.
+type child struct {
+	cfg ChildConfig
+
+	writeMu sync.Mutex
+
+	mu      sync.Mutex
+	nextID  uint32
+	pending map[uint32]chan Code
+	closed  bool
+}
+
+// readResults delivers the broker's results until the socket pair closes.
+func (c *child) readResults() error {
+	defer func() {
+		c.mu.Lock()
+		c.closed = true
+		for id, ch := range c.pending {
+			close(ch)
+			delete(c.pending, id)
+		}
+		c.mu.Unlock()
+	}()
+	buf := make([]byte, 0, 512)
+	tmp := make([]byte, 512)
+	for {
+		n, err := c.cfg.Control.Read(tmp)
+		buf = append(buf, tmp[:n]...)
+		for {
+			f, used, derr := DecodeFrame(buf)
+			if derr != nil {
+				return derr
+			}
+			if used == 0 {
+				break
+			}
+			buf = buf[:copy(buf, buf[used:])]
+			if f.Type != FrameResult {
+				return fmt.Errorf("%w: type %#x from the broker", errFrame, f.Type)
+			}
+			c.mu.Lock()
+			if ch, ok := c.pending[f.ID]; ok {
+				ch <- f.Code
+				delete(c.pending, f.ID)
+			}
+			c.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// ask sends f, whose ID it sets, and waits for the broker's result.
+func (c *child) ask(ctx context.Context, f Frame) (uint32, Code) {
+	ch := make(chan Code, 1)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, CodeFailed
+	}
+	for {
+		c.nextID++
+		if _, taken := c.pending[c.nextID]; !taken {
+			break
+		}
+	}
+	f.ID = c.nextID
+	c.pending[f.ID] = ch
+	c.mu.Unlock()
+	if err := c.send(f, -1); err != nil {
+		c.forget(f.ID)
+		return f.ID, CodeFailed
+	}
+	select {
+	case code, ok := <-ch:
+		if !ok {
+			return f.ID, CodeFailed
+		}
+		return f.ID, code
+	case <-ctx.Done():
+		c.forget(f.ID)
+		return f.ID, CodeFailed
+	}
+}
+
+func (c *child) forget(id uint32) {
+	c.mu.Lock()
+	delete(c.pending, id)
+	c.mu.Unlock()
+}
+
+// send writes one frame, with fd as SCM_RIGHTS when it is not -1.
+func (c *child) send(f Frame, fd int) error {
+	b, err := AppendFrame(nil, f)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return writeFrame(c.cfg.Control, b, fd)
+}
+
+// handle parses one connection and hands it to the broker if the broker
+// connected it.
+func (c *child) handle(ctx context.Context, conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
+	defer cancel()
+	_ = conn.SetDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
+	stop := context.AfterFunc(hctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+
+	br := bufio.NewReaderSize(conn, maxHTTPHead)
+	first, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+	a := &connAsker{c: c, ctx: hctx}
+	var ok bool
+	if first[0] == socksVersion {
+		ok, err = serveSOCKS5(br, conn, a)
+	} else {
+		ok, err = serveHTTP(br, conn, a)
+	}
+	switch {
+	case ok && err == nil:
+		early, _ := br.Peek(br.Buffered())
+		if herr := c.handoff(conn, a.connectID, early); herr != nil {
+			c.cfg.Logger.Debug("job proxy handoff failed", "error", herr)
+			_ = c.send(Frame{Type: FrameAbandon, ID: a.connectID}, -1)
+		}
+	case ok:
+		_ = c.send(Frame{Type: FrameAbandon, ID: a.connectID}, -1)
+	}
+	if err != nil && !errors.Is(err, errRefused) {
+		c.cfg.Logger.Debug("job proxy connection ended in its handshake", "error", err)
+	}
+}
+
+// handoff passes conn, and what was read of it past the request, to the
+// broker.
+func (c *child) handoff(conn net.Conn, id uint32, early []byte) error {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return fmt.Errorf("a %T cannot be handed over", conn)
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sendErr error
+	if err := raw.Control(func(fd uintptr) {
+		sendErr = c.send(Frame{Type: FrameHandoff, ID: id, Early: early}, int(fd)) //nolint:gosec // a descriptor
+	}); err != nil {
+		return err
+	}
+	return sendErr
+}
+
+// connAsker is one connection's asker: it remembers the id of its connect,
+// which its handoff names.
+type connAsker struct {
+	c         *child
+	ctx       context.Context
+	connectID uint32
+}
+
+func (a *connAsker) check(secret []byte) Code {
+	_, code := a.c.ask(a.ctx, Frame{Type: FrameCheck, Secret: secret})
+	return code
+}
+
+func (a *connAsker) connect(r Request) Code {
+	id, code := a.c.ask(a.ctx, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port})
+	a.connectID = id
+	return code
+}

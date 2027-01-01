@@ -1,0 +1,133 @@
+package jobproxy
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+// The descriptors a child process finds its listener and socket pair on.
+const (
+	childListenerFD = 3
+	childControlFD  = 4
+)
+
+// ChildOptions is how a child process runs.
+type ChildOptions struct {
+	// UID and GID are the ids the child takes; -1 keeps the process's own.
+	UID, GID int
+	// RequireConfinement refuses to serve without Landlock or Seatbelt.
+	RequireConfinement bool
+	IdleTimeout        time.Duration
+	HandshakeTimeout   time.Duration
+	Logger             *slog.Logger
+}
+
+// RunChildProcess is the body of a child process started by ExecSpawner: it
+// takes its listener and socket pair from descriptors 3 and 4, gives up root
+// and its file access, and runs RunChild. Nothing is read from a client
+// before the process is confined.
+func RunChildProcess(ctx context.Context, opts ChildOptions) error {
+	log := opts.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	lnFile := os.NewFile(childListenerFD, "job-proxy-listener")
+	ctrlFile := os.NewFile(childControlFD, "job-proxy-control")
+	if lnFile == nil || ctrlFile == nil {
+		return fmt.Errorf("jobproxy: descriptors %d and %d are not open", childListenerFD, childControlFD)
+	}
+	ln, err := net.FileListener(lnFile)
+	_ = lnFile.Close()
+	if err != nil {
+		return fmt.Errorf("jobproxy: the listener: %w", err)
+	}
+	c, err := net.FileConn(ctrlFile)
+	_ = ctrlFile.Close()
+	if err != nil {
+		return fmt.Errorf("jobproxy: the socket pair: %w", err)
+	}
+	ctrl, ok := c.(*net.UnixConn)
+	if !ok {
+		return fmt.Errorf("jobproxy: the socket pair is a %T", c)
+	}
+	if opts.UID >= 0 && opts.GID >= 0 {
+		if err := DropIdentity(opts.UID, opts.GID); err != nil {
+			return fmt.Errorf("jobproxy: giving up the broker's identity: %w", err)
+		}
+	}
+	how, err := Confine()
+	switch {
+	case err == nil:
+		log.Debug("job proxy child confined", "by", how)
+	case opts.RequireConfinement:
+		return fmt.Errorf("jobproxy: confining the child: %w", err)
+	default:
+		log.Warn("job proxy child runs unconfined", "error", err)
+	}
+	return RunChild(ctx, ChildConfig{Listener: ln, Control: ctrl, IdleTimeout: opts.IdleTimeout,
+		HandshakeTimeout: opts.HandshakeTimeout, Logger: log})
+}
+
+// ExecSpawner starts children by running path with args, with no environment
+// but env, and the listener and socket pair on descriptors 3 and 4. Each line
+// the child writes to its standard error is logged to log.
+func ExecSpawner(path string, args, env []string, log *slog.Logger) SpawnFunc {
+	return func(listener, control *os.File) (Child, error) {
+		cmd := exec.Command(path, args...) //nolint:gosec // this binary, with arguments the broker built
+		cmd.Env = env
+		if cmd.Env == nil {
+			cmd.Env = []string{}
+		}
+		cmd.Dir = "/"
+		cmd.ExtraFiles = []*os.File{listener, control}
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			return nil, err
+		}
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		p := &execChild{cmd: cmd, logged: make(chan struct{})}
+		go p.log(stderr, log)
+		return p, nil
+	}
+}
+
+type execChild struct {
+	cmd    *exec.Cmd
+	logged chan struct{}
+	once   sync.Once
+}
+
+func (p *execChild) log(r io.Reader, log *slog.Logger) {
+	defer close(p.logged)
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 4096), 64<<10)
+	for sc.Scan() {
+		if log != nil {
+			log.Info("job proxy child: " + sc.Text())
+		}
+	}
+	_, _ = io.Copy(io.Discard, r)
+}
+
+func (p *execChild) Wait() error {
+	<-p.logged
+	return p.cmd.Wait()
+}
+
+func (p *execChild) Kill() {
+	p.once.Do(func() {
+		if p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+	})
+}
