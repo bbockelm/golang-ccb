@@ -64,6 +64,10 @@ func RunChildProcess(ctx context.Context, opts ChildOptions) error {
 		if err := DropIdentity(opts.UID, opts.GID); err != nil {
 			return fmt.Errorf("jobproxy: giving up the broker's identity: %w", err)
 		}
+	} else if err := dropGroups(); err != nil {
+		// Run without root, the child keeps the broker's groups; Landlock or
+		// Seatbelt still refuses it every file.
+		log.Warn("job proxy child runs with the broker's supplementary groups", "error", err)
 	}
 	how, err := Confine()
 	switch {

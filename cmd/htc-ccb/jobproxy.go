@@ -168,14 +168,15 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 	return jc, nil
 }
 
-// jobProxyChildIdentity is who the child runs as: CCB_JOB_PROXY_USER, or the
-// broker's own effective user, or nobody when that is root. -1 keeps the
+// jobProxyChildIdentity is who the child runs as: CCB_JOB_PROXY_USER, or
+// nobody when the broker's real or effective user is root, or the broker's
+// effective user. -1 keeps the
 // process's ids, when they are all one unprivileged user already.
 func jobProxyChildIdentity(cfg *config.Config) (int, int, error) {
 	if name := configString(cfg, "CCB_JOB_PROXY_USER", ""); name != "" {
 		return lookUpIDs(name)
 	}
-	if os.Geteuid() == 0 {
+	if os.Getuid() == 0 || os.Geteuid() == 0 {
 		return lookUpIDs("nobody")
 	}
 	if os.Getuid() == os.Geteuid() && os.Getgid() == os.Getegid() {

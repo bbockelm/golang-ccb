@@ -86,7 +86,13 @@ cannot:
   runs with real, effective and saved ids of an unprivileged account
   (`CCB_JOB_PROXY_USER`), and before it reads any input gives up all file access
   and outgoing connections: Landlock on Linux, `sandbox_init` with a deny-all
-  profile on macOS. Landlock also keeps it from tracing the broker. The broker
+  profile on macOS. Landlock also keeps it from tracing the broker. On Linux
+  amd64 and arm64 a seccomp filter also refuses `socket`, `socketpair`,
+  `connect`, `bind`, `sendto` with an address, `sendmmsg`, `ptrace`,
+  `process_vm_readv`/`writev`, `pidfd_getfd`, `pidfd_send_signal`, `tkill`,
+  signal queueing, `io_uring`, and `kill` and `tgkill` to other processes. A
+  broker not run as root cannot clear its supplementary groups; the child keeps
+  them and logs a warning. The broker
   checks each frame the child sends (§4), and that a socket handed over is a TCP
   connection to the proxy's port from a loopback address.
 - **reach a destination the exit does not allow.** The exit refuses what the
@@ -178,7 +184,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_PORT` | the loopback port of the proxy. Unset, the default, turns all of this off |
 | `CCB_JOB_PROXY_USERS` | the accounts that may register: names, or `*` for every account but root. Unset, the accounts `DEDICATED_EXECUTE_ACCOUNT_REGEXP` matches and those named by `SLOT<N>_USER` |
 | `CCB_JOB_PROXY_NEXT_HOP` | one next hop for job streams: a sinful, or a `wss://`, `ws://`, `wts://`, `https://`, `http://` or `tcp://` carrier. Unset, the broker's own next hops |
-| `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, the broker's own, or `nobody` when that is root |
+| `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, `nobody` when the broker's real or effective user is root, otherwise the broker's own |
 | `CCB_JOB_PROXY_REQUIRE_CONFINEMENT` | refuse to run the child without Landlock or Seatbelt (`true`) |
 | `CCB_JOB_PROXY_IDLE_TIMEOUT` | seconds the child stays with nothing to do (60) |
 | `CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT` | seconds the jobs' carrier stays without streams (120) |
@@ -250,7 +256,8 @@ other way. `Config.ProxyHost` changes the host the environment names
 The proxy runs where the child can be handed a socket: Linux and macOS, and
 other Unix systems without confinement. Landlock needs Linux 5.13; it blocks the
 child's outgoing TCP connections from Linux 6.7 (ABI 4), and its signals to the
-broker and connections to abstract Unix sockets from 6.12 (ABI 6). Before ABI 4
-the child can still open TCP connections, and it can connect to Unix sockets by
-path on every ABI that lacks a right for it; it holds no credentials to use on
-them. On Windows the proxy is not available.
+broker and connections to abstract Unix sockets from 6.12 (ABI 6). On amd64 and
+arm64 the seccomp filter refuses new sockets and `connect` on every kernel. On
+other architectures there is no filter: before ABI 4 the child can still open
+TCP connections, and it can connect to Unix sockets by path; it holds no
+credentials to use on them. On Windows the proxy is not available.

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,6 +23,8 @@ type probeResult struct {
 	Read     string // the error reading a file, or ""
 	Dial     string // the error connecting, or ""
 	Create   string // the error creating a file, or ""
+	// Syscalls is what calls the seccomp filter decides on returned.
+	Syscalls map[string]string
 }
 
 // runProbe confines this process, then tries to read the file named by
@@ -46,6 +49,7 @@ func runProbe() int {
 	if err := os.WriteFile(os.Getenv(envProbe)+".new", []byte("x"), 0o600); err != nil {
 		r.Create = err.Error()
 	}
+	r.Syscalls = syscallProbe()
 	_ = json.NewEncoder(os.Stdout).Encode(r)
 	return 0
 }
@@ -87,8 +91,13 @@ func TestConfine(t *testing.T) {
 	if r.Create == "" {
 		t.Error("the confined process created a file")
 	}
-	if r.Dial == "" && (runtime.GOOS == "darwin" || landlockNet()) {
+	if r.Dial == "" && (runtime.GOOS == "darwin" || landlockNet() || strings.Contains(r.Confined, "seccomp")) {
 		t.Error("the confined process connected out")
+	}
+	if strings.Contains(r.Confined, "seccomp") {
+		checkSyscallProbe(t, r.Syscalls)
+	} else if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+		t.Errorf("confined by %s, without the seccomp filter", r.Confined)
 	}
 }
 

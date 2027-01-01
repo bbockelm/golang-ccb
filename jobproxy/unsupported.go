@@ -27,3 +27,5 @@ func waitReadable(context.Context, *os.File) error    { return errUnsupported }
 func DropIdentity(int, int) error { return errUnsupported }
 
 func descriptorLimit() int { return 0 }
+
+func dropGroups() error { return nil }

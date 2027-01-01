@@ -55,8 +55,13 @@ func landlockAttr(abi int) unix.LandlockRulesetAttr {
 	return a
 }
 
+// errNoSeccomp reports that there is no seccomp filter for this
+// architecture.
+var errNoSeccomp = errors.New("no seccomp filter")
+
 // Confine puts every thread of the process in a Landlock domain that allows
-// nothing (landlockAttr). It cannot be lifted.
+// nothing (landlockAttr), then, on amd64 and arm64, under a seccomp filter
+// (seccompFilter). Neither can be lifted.
 func Confine() (string, error) {
 	abi, err := landlockABI()
 	if err != nil {
@@ -85,7 +90,16 @@ func Confine() (string, error) {
 	} else if err := allThreads(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0); err != nil {
 		return "", fmt.Errorf("landlock_restrict_self: %w", err)
 	}
-	return fmt.Sprintf("landlock (ABI %d)", abi), nil
+	how := fmt.Sprintf("landlock (ABI %d)", abi)
+	switch filter, err := restrictSyscalls(); {
+	case err == nil:
+		how += " and " + filter
+	case errors.Is(err, errNoSeccomp):
+		how += "; " + err.Error()
+	default:
+		return "", err
+	}
+	return how, nil
 }
 
 func allThreads(trap, a1, a2, a3 uintptr) error {
