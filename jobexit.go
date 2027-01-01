@@ -55,6 +55,9 @@ type JobExit struct {
 
 // connectJobTarget reaches the target of a job's flow.
 func (s *Server) connectJobTarget(ctx context.Context, target string) (net.Conn, error) {
+	if isJobProxyTarget(target) {
+		return s.connectJobProxyTarget(ctx, target)
+	}
 	if !s.cfg.VPNExit {
 		return nil, targetRefused{fmt.Errorf("this broker does not carry job traffic (CCB_VPN_EXIT)")}
 	}
@@ -233,29 +236,49 @@ func covers(ps []netip.Prefix, a netip.Addr) bool {
 }
 
 func (p *jobExitPolicy) check(ctx context.Context, dst netip.AddrPort) error {
+	a, own, err := p.screen(ctx, dst)
+	if err != nil {
+		return err
+	}
+	return allowedBy(a, own, p.allow, len(p.allow) == 0, "CCB_VPN_TARGET_ALLOWLIST")
+}
+
+// screen refuses what no list can allow: the blocked ports, the addresses
+// no job may reach and those of the deny-list. It returns the address as it
+// is judged (asIPv4), and whether it is one of the broker's own.
+func (p *jobExitPolicy) screen(ctx context.Context, dst netip.AddrPort) (netip.Addr, bool, error) {
 	named := dst.Addr().Unmap()
 	a := asIPv4(named)
 	if slices.Contains(p.blocked, dst.Port()) {
-		return fmt.Errorf("job traffic to port %d refused by CCB_VPN_BLOCKED_PORTS", dst.Port())
+		return a, false, fmt.Errorf("job traffic to port %d refused by CCB_VPN_BLOCKED_PORTS", dst.Port())
 	}
 	// A zone names one of this host's links, and no prefix contains an
 	// address with one.
 	if a.Zone() != "" || isLocalIP(a.AsSlice()) || a.IsMulticast() || covers(neverForJobs, a) ||
 		a.Is6() && !globalIPv6.Contains(a) && !covers(notPublic, a) {
-		return fmt.Errorf("job traffic to %s refused: not an address jobs may reach", named)
+		return a, false, fmt.Errorf("job traffic to %s refused: not an address jobs may reach", named)
 	}
 	if covers(p.deny, a) || covers(p.deny, named) {
-		return fmt.Errorf("job traffic to %s refused by CCB_VPN_TARGET_DENYLIST", named)
+		return a, false, fmt.Errorf("job traffic to %s refused by CCB_VPN_TARGET_DENYLIST", named)
 	}
 	own, err := p.isOwn(ctx, a)
 	if err != nil {
-		return fmt.Errorf("job traffic to %s refused: this broker's own addresses are not known: %w", a, err)
+		return a, false, fmt.Errorf("job traffic to %s refused: this broker's own addresses are not known: %w", a, err)
 	}
+	return a, own, nil
+}
+
+// allowedBy reports whether allow lets a job reach a, which screen passed:
+// an address that is not public only by an entry that itself lies in
+// notPublic, and one of the broker's own addresses only by an entry that is
+// exactly it. With open, an empty allow lets every public address through.
+// knob names allow in the refusal.
+func allowedBy(a netip.Addr, own bool, allow []netip.Prefix, open bool, knob string) error {
 	special := covers(notPublic, a)
-	if len(p.allow) == 0 && !special && !own {
+	if open && !special && !own {
 		return nil
 	}
-	for _, e := range p.allow {
+	for _, e := range allow {
 		switch {
 		case !e.Contains(a):
 		case own && !e.IsSingleIP():
@@ -270,7 +293,7 @@ func (p *jobExitPolicy) check(ctx context.Context, dst netip.AddrPort) error {
 	case special:
 		return fmt.Errorf("job traffic to %s refused: not a public address", a)
 	}
-	return fmt.Errorf("job traffic to %s refused by CCB_VPN_TARGET_ALLOWLIST", a)
+	return fmt.Errorf("job traffic to %s refused by %s", a, knob)
 }
 
 // dialControl is check for a net.Dialer, on the address a socket is about to

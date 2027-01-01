@@ -139,6 +139,22 @@ type Config struct {
 	// connections. Mirrors config CCB_VPN_OWN_TUNNEL.
 	VPNOwnCarrier bool
 
+	// JobProxy, if set, serves the jobs on this host a SOCKS5 and HTTP CONNECT
+	// proxy whose connections leave through the exit (docs/JOB_PROXY.md).
+	JobProxy *JobProxyConfig
+
+	// JobProxyTargetAllowlist is where job proxies' connections may go when
+	// this broker is their exit. Empty carries none. Their addresses are also
+	// subject to VPNTargetDenylist and VPNBlockedPorts. It needs
+	// OutboundProxy, and the senders VPNAuthorizer lets in. Mirrors config
+	// CCB_JOB_PROXY_TARGET_ALLOWLIST.
+	JobProxyTargetAllowlist []JobProxyTarget
+
+	// JobProxyMaxStreamsPerPipe caps the job proxy connections one carrier
+	// pipe, or one peer not on a carrier, has open at this exit. Zero is
+	// no cap. Mirrors config CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE.
+	JobProxyMaxStreamsPerPipe int
+
 	// OutboundNextHop, if set, makes this an "inside" CCB: instead of dialing an
 	// outbound target directly, it forwards the CCB_PROXY_CONNECT to this next-hop
 	// CCB broker (a Sinful) and splices the resulting pipe -- the recursive
@@ -535,6 +551,10 @@ type Server struct {
 	jobsRefused seldom.Log                 // requests that mayCarryJobs refused
 	jobExit     jobExitPolicy              // where the jobs this broker dials for may connect
 
+	jobProxy      *jobProxy       // the job proxy, if this broker serves one
+	jobProxyExit  *jobProxyPolicy // where job proxies' connections may go, if this broker carries them
+	jobProxyPipes jobProxyPipes   // job proxy connections open per pipe at this exit
+
 	mu         sync.Mutex
 	nextID     uint64
 	nextReq    uint64
@@ -695,6 +715,8 @@ func (c *Config) check() error {
 		return fmt.Errorf("ccbserver: Security is required")
 	case c.VPNExit && !c.OutboundProxy:
 		return fmt.Errorf("ccbserver: VPNExit needs OutboundProxy")
+	case len(c.JobProxyTargetAllowlist) > 0 && !c.OutboundProxy:
+		return fmt.Errorf("ccbserver: JobProxyTargetAllowlist needs OutboundProxy")
 	}
 	return nil
 }
@@ -815,6 +837,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s.outbound = out
+	if err := s.setUpJobProxy(); err != nil {
+		return nil, err
+	}
 	if err := s.upstreamHops(); err != nil {
 		return nil, err
 	}
@@ -893,6 +918,12 @@ func (s *Server) RegisterOn(cs *cedarserver.Server) {
 	if s.canAskAnOperator() {
 		cs.Handle(CommandFinishLogin, s.handleFinishLogin, "ADMINISTRATOR")
 	}
+	// A job wrapper's registration. No authorization level: the handler
+	// takes only FS, and only the accounts JobProxy.MayRegister names.
+	if s.jobProxy != nil {
+		cs.Handle(CommandJobProxyRegister, s.handleJobProxyRegister)
+		s.InstallJobProxySecurity(cs)
+	}
 }
 
 // CommandServer returns the cedar command server New registered the CCB
@@ -952,13 +983,19 @@ func (s *Server) startBackground(ctx context.Context) {
 	if s.cfg.CarrierListen != "" {
 		s.startCarrierListener(ctx)
 	}
-	if len(s.hopCarriers) > 0 {
+	if len(s.hopCarriers) > 0 || len(s.jobCarriers) > 0 {
 		go func() {
 			<-ctx.Done()
 			for _, cc := range append(s.hopCarriers, s.jobCarriers...) {
 				cc.close()
 			}
 		}()
+	}
+	if jp := s.jobProxy; jp != nil {
+		for _, cc := range s.jobCarriers {
+			go cc.closeWhenIdle(ctx, jp.cfg.TunnelIdleTimeout)
+		}
+		jp.start(ctx)
 	}
 	if s.cfg.Upstream != nil {
 		s.startUpstream(ctx)
@@ -1895,6 +1932,7 @@ func (s *Server) outboundTransport() (outboundTransport, error) {
 		}
 		if cc := s.carrierFor(hop); cc != nil {
 			nt.dial = cc.dial // forward the proxy-connect over the carrier pipe
+			nt.vpnOwn = cfg.VPNOwnCarrier
 			if nt.jobs, err = s.jobCarrier(cc.ref); err != nil {
 				return nil, err
 			}
