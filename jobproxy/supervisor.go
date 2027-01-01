@@ -53,8 +53,10 @@ type SupervisorConfig struct {
 	Listener *net.TCPListener
 	Handler  Handler
 	Spawn    SpawnFunc
-	// HandshakeTimeout bounds how long a destination reached for a client
-	// waits for the child to hand the client over.
+	// HandshakeTimeout bounds how long the broker works on a request, how
+	// long a destination reached for a client waits for the child to hand the
+	// client over, and how long a write to the child may block: a child that
+	// does not read its answers for that long is ended.
 	HandshakeTimeout time.Duration
 	// AuthFailures paces answers to bad credentials: past its rate, each
 	// waits its turn, up to HandshakeTimeout. Nil does not pace them.
@@ -76,8 +78,11 @@ type Supervisor struct {
 }
 
 // maxInFlight bounds a child's requests the broker has not answered or whose
-// clients it has not yet been handed.
-const maxInFlight = 1024
+// clients it has not yet been handed. A child has at most DefaultMaxHandshakes
+// connections in their handshakes, each with one request at a time, so this is
+// well above what a working child reaches; past it, requests are answered
+// CodeLimited.
+const maxInFlight = 4096
 
 // Bounds on the pause after a child that did not last.
 const (
@@ -191,11 +196,17 @@ type session struct {
 	s    *Supervisor
 	ctx  context.Context
 	conn *net.UnixConn
+	fail func(error) // ends the session for a fault of the child's
 
 	writeMu sync.Mutex
 
-	mu      sync.Mutex
-	inUse   map[uint32]bool
+	mu sync.Mutex
+	// inUse holds an id from its check or connect until its result is
+	// written, and for a connect that succeeded, until its handoff or
+	// abandon.
+	inUse map[uint32]bool
+	// working cancels the requests being answered.
+	working map[uint32]context.CancelFunc
 	pending map[uint32]*waiting
 }
 
@@ -207,16 +218,20 @@ type waiting struct {
 
 // serve answers the child's frames until the socket pair closes, the child
 // breaks the rules, or ctx ends. It returns an error for a broken rule.
-func (s *Supervisor) serve(ctx context.Context, conn *net.UnixConn) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func (s *Supervisor) serve(ctx context.Context, conn *net.UnixConn) (rerr error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	ss := &session{s: s, ctx: ctx, conn: conn, inUse: map[uint32]bool{}, pending: map[uint32]*waiting{}}
+	ss := &session{s: s, ctx: ctx, conn: conn, fail: cancel, inUse: map[uint32]bool{},
+		working: map[uint32]context.CancelFunc{}, pending: map[uint32]*waiting{}}
 	r := newFrameReader(conn)
 	var wg sync.WaitGroup
 	defer func() {
-		cancel()
+		if err := context.Cause(ctx); errors.Is(err, errChild) {
+			rerr = err
+		}
+		cancel(nil)
 		_ = conn.Close()
 		wg.Wait()
 		r.close()
@@ -236,30 +251,71 @@ func (s *Supervisor) serve(ctx context.Context, conn *net.UnixConn) error {
 	}
 }
 
+// errChild is a fault of the child's that is not in a frame it sent.
+var errChild = errors.New("job proxy child")
+
+// write writes one frame to the child. A child that leaves it unread for
+// HandshakeTimeout is at fault.
+func (ss *session) write(f Frame) error {
+	b, err := AppendFrame(nil, f)
+	if err != nil {
+		return err
+	}
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+	if err := ss.ctx.Err(); err != nil {
+		return err
+	}
+	_ = ss.conn.SetWriteDeadline(time.Now().Add(ss.s.cfg.HandshakeTimeout))
+	if err := writeFrame(ss.conn, b, -1); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			err = fmt.Errorf("%w: it has not read its answers for %v", errChild, ss.s.cfg.HandshakeTimeout)
+			ss.fail(err)
+		}
+		return err
+	}
+	return nil
+}
+
 func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 	switch f.Type {
 	case FrameCheck, FrameConnect:
 		ss.mu.Lock()
 		taken, full := ss.inUse[f.ID], len(ss.inUse) >= maxInFlight
+		var ctx context.Context
 		if !taken && !full {
 			ss.inUse[f.ID] = true
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ss.ctx, ss.s.cfg.HandshakeTimeout)
+			ss.working[f.ID] = cancel
 		}
 		ss.mu.Unlock()
 		if taken {
 			return fmt.Errorf("%w: id %d is in use", errFrame, f.ID)
 		}
 		if full {
-			return fmt.Errorf("%w: more than %d requests in flight", errFrame, maxInFlight)
+			// Answered here, so the requests waiting cost no more than
+			// maxInFlight of them; a child that does not read is ended.
+			return ss.write(Frame{Type: FrameResult, ID: f.ID, Code: CodeLimited})
 		}
 		wg.Add(1)
-		go func() { defer wg.Done(); ss.answer(f) }()
+		go func() { defer wg.Done(); ss.answer(ctx, f) }()
 	case FrameHandoff:
 		client, err := ss.s.adopt(fd)
-		if err != nil {
-			return err
-		}
 		w := ss.take(f.ID)
-		if w == nil {
+		switch {
+		case errors.Is(err, errDeparted):
+			// The client left after its answer: nothing the child did.
+			if w != nil {
+				w.p.Abandon()
+			}
+			return nil
+		case err != nil:
+			if w != nil {
+				w.p.Abandon()
+			}
+			return err
+		case w == nil:
 			// Its wait ran out, or it was never connected.
 			_ = client.Close()
 			return nil
@@ -268,6 +324,14 @@ func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 	case FrameAbandon:
 		if w := ss.take(f.ID); w != nil {
 			w.p.Abandon()
+			return nil
+		}
+		// The child gave up on a request still being answered.
+		ss.mu.Lock()
+		cancel := ss.working[f.ID]
+		ss.mu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
 	default:
 		return fmt.Errorf("%w: type %#x from the child", errFrame, f.Type)
@@ -275,40 +339,46 @@ func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 	return nil
 }
 
-// answer serves a check or a connect and writes its result.
-func (ss *session) answer(f Frame) {
+// answer serves a check or a connect under ctx, which ends when the child
+// gives up on it or HandshakeTimeout passes, and writes its result.
+func (ss *session) answer(ctx context.Context, f Frame) {
 	h := ss.s.cfg.Handler
 	var code Code
 	var p Pending
 	if f.Type == FrameCheck {
 		code = h.Check(f.Secret)
 	} else {
-		p, code = h.Connect(ss.ctx, Request{Proto: f.Proto, Secret: f.Secret, Host: f.Host, Port: f.Port})
-		if code != CodeOK && p != nil {
+		p, code = h.Connect(ctx, Request{Proto: f.Proto, Secret: f.Secret, Host: f.Host, Port: f.Port})
+		if p != nil && (code != CodeOK || ctx.Err() != nil) {
 			p.Abandon()
 			p = nil
 		}
+		if code == CodeOK && p == nil {
+			code = CodeFailed
+		}
 	}
 	if code == CodeBadCredential {
-		ss.s.pace(ss.ctx)
+		ss.s.pace(ctx)
 	}
 	ss.mu.Lock()
-	if code == CodeOK && p != nil {
+	if cancel := ss.working[f.ID]; cancel != nil {
+		cancel()
+		delete(ss.working, f.ID)
+	}
+	if p != nil {
 		id := f.ID
 		ss.pending[id] = &waiting{p: p, timer: time.AfterFunc(ss.s.cfg.HandshakeTimeout, func() {
 			if w := ss.take(id); w != nil {
 				w.p.Abandon()
 			}
 		})}
-	} else {
-		delete(ss.inUse, f.ID)
 	}
 	ss.mu.Unlock()
-	b, err := AppendFrame(nil, Frame{Type: FrameResult, ID: f.ID, Code: code})
-	if err == nil {
-		ss.writeMu.Lock()
-		err = writeFrame(ss.conn, b, -1)
-		ss.writeMu.Unlock()
+	err := ss.write(Frame{Type: FrameResult, ID: f.ID, Code: code})
+	if p == nil {
+		ss.mu.Lock()
+		delete(ss.inUse, f.ID)
+		ss.mu.Unlock()
 	}
 	if err != nil {
 		if w := ss.take(f.ID); w != nil {
@@ -367,8 +437,14 @@ func (s *Supervisor) pace(ctx context.Context) {
 	}
 }
 
+// errDeparted is a handed-over client that has already gone: its connection
+// was reset after the child answered it, which any client can do.
+var errDeparted = errors.New("the client left before its handoff")
+
 // adopt takes the descriptor of a handoff as a connection, if it is a TCP
-// connection to the proxy's port from a loopback address.
+// connection to the proxy's port from a loopback address. A connection whose
+// peer has already reset it is errDeparted; anything else not as it should be
+// is the child's fault.
 func (s *Supervisor) adopt(fd int) (net.Conn, error) {
 	f := os.NewFile(uintptr(fd), "job-proxy-client") //nolint:gosec // a descriptor
 	c, err := net.FileConn(f)
@@ -382,8 +458,17 @@ func (s *Supervisor) adopt(fd int) (net.Conn, error) {
 		return nil, fmt.Errorf("%w: the handed-over connection is a %T", errFrame, c)
 	}
 	local, lok := tc.LocalAddr().(*net.TCPAddr)
+	if !lok || local == nil || !local.IP.Equal(s.want.IP) || local.Port != s.want.Port {
+		_ = c.Close()
+		return nil, fmt.Errorf("%w: the handed-over connection, to %v, is not one to the proxy", errFrame, tc.LocalAddr())
+	}
+	// A reset connection has no peer address any more.
 	remote, rok := tc.RemoteAddr().(*net.TCPAddr)
-	if !lok || !rok || !local.IP.Equal(s.want.IP) || local.Port != s.want.Port || !remote.IP.IsLoopback() {
+	if tc.RemoteAddr() == nil || rok && remote == nil {
+		_ = c.Close()
+		return nil, errDeparted
+	}
+	if !rok || !remote.IP.IsLoopback() {
 		_ = c.Close()
 		return nil, fmt.Errorf("%w: the handed-over connection, %v to %v, is not one to the proxy", errFrame, tc.RemoteAddr(), tc.LocalAddr())
 	}

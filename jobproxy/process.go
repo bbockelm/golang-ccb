@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // The descriptors a child process finds its listener and socket pair on.
@@ -107,14 +109,42 @@ type execChild struct {
 	once   sync.Once
 }
 
+// The child's standard error is logged a line at a time, each cut to
+// maxChildLogLine bytes, at most childLogRate lines a second beyond a burst of
+// childLogBurst. What anyone can make the child write must not fill the
+// broker's log.
+const (
+	maxChildLogLine = 512
+	childLogRate    = 5
+	childLogBurst   = 50
+)
+
 func (p *execChild) log(r io.Reader, log *slog.Logger) {
 	defer close(p.logged)
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 4096), 64<<10)
-	for sc.Scan() {
-		if log != nil {
-			log.Info("job proxy child: " + sc.Text())
+	lim := rate.NewLimiter(childLogRate, childLogBurst)
+	dropped := 0
+	br := bufio.NewReaderSize(r, maxChildLogLine)
+	for {
+		line, isPrefix, err := br.ReadLine()
+		if err != nil {
+			break
 		}
+		text := string(line)
+		for isPrefix && err == nil { // the rest of a long line is not logged
+			_, isPrefix, err = br.ReadLine()
+		}
+		if log == nil {
+			continue
+		}
+		if !lim.Allow() {
+			dropped++
+			continue
+		}
+		if dropped > 0 {
+			log.Warn("job proxy child: lines not logged", "lines", dropped)
+			dropped = 0
+		}
+		log.Info("job proxy child", "line", text)
 	}
 	_, _ = io.Copy(io.Discard, r)
 }

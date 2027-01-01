@@ -73,16 +73,37 @@ func (r *frameReader) next() (Frame, int, error) {
 }
 
 func (r *frameReader) fill() error {
-	n, oobn, flags, _, err := r.c.ReadMsgUnix(r.tmp, r.oob)
-	n, oobn = max(n, 0), max(oobn, 0) // -1 with some errors
-	if oobn > 0 {
-		if perr := r.takeRights(r.oob[:oobn]); perr != nil {
-			return perr
-		}
+	raw, err := r.c.SyscallConn()
+	if err != nil {
+		return err
 	}
-	if flags&unix.MSG_CTRUNC != 0 {
+	var n, oobn, flags int
+	var rerr, perr error
+	err = raw.Read(func(fd uintptr) bool {
+		// As the net package does: no process may be started between
+		// receiving descriptors and marking them close-on-exec, where the
+		// kernel does not do it as it delivers them.
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+		n, oobn, flags, _, rerr = unix.Recvmsg(int(fd), r.tmp, r.oob, recvFlags) //nolint:gosec // a descriptor
+		if errors.Is(rerr, unix.EAGAIN) || errors.Is(rerr, unix.EINTR) {
+			return false
+		}
+		if rerr == nil && oobn > 0 {
+			perr = r.takeRights(r.oob[:oobn])
+		}
+		return true
+	})
+	if err == nil {
+		err = rerr
+	}
+	if perr != nil {
+		return perr
+	}
+	if err == nil && flags&unix.MSG_CTRUNC != 0 {
 		return errors.New("descriptors were dropped from a message")
 	}
+	n = max(n, 0)
 	r.buf = append(r.buf, r.tmp[:n]...)
 	if len(r.buf) > 2*MaxFrame {
 		return fmt.Errorf("%w: %d bytes without a frame", errFrame, len(r.buf))
@@ -90,7 +111,7 @@ func (r *frameReader) fill() error {
 	if err != nil {
 		return err
 	}
-	if n == 0 && oobn == 0 {
+	if n == 0 && oobn <= 0 {
 		return net.ErrClosed
 	}
 	return nil
@@ -107,8 +128,6 @@ func (r *frameReader) takeRights(oob []byte) error {
 			continue
 		}
 		for _, fd := range fds {
-			// Linux receives with MSG_CMSG_CLOEXEC; elsewhere there is a
-			// moment in which a process started now would inherit it.
 			syscall.CloseOnExec(fd)
 		}
 		r.fds = append(r.fds, fds...)

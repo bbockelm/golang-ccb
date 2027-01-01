@@ -241,6 +241,8 @@ func (c *child) ask(ctx context.Context, f Frame) (uint32, Code) {
 		return f.ID, code
 	case <-ctx.Done():
 		c.forget(f.ID)
+		// The broker stops working on it, or releases what it reached.
+		_ = c.send(Frame{Type: FrameAbandon, ID: f.ID}, -1)
 		return f.ID, CodeFailed
 	}
 }

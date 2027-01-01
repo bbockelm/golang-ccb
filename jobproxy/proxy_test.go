@@ -333,6 +333,12 @@ func TestAuthFailuresPaced(t *testing.T) {
 	if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("the second failure was answered at once: %d, %v", n, err)
 	}
+	// It is answered once the handshake's time is up.
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	status, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || !strings.Contains(status, " 407 ") {
+		t.Errorf("the second failure: %q, %v", status, err)
+	}
 }
 
 // The broker ends a child that hands it a socket that is not a client of
