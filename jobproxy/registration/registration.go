@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/htcondor/cedar/client/sharedport"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/cedar/stream"
+	"github.com/htcondor/golang-htcondor/config"
 )
 
 // Command is CCB_JOB_PROXY_REGISTER, the CEDAR command a wrapper registers
@@ -53,8 +55,13 @@ type Config struct {
 	// makes a random one.
 	Secret string
 	// ProxyHost is the host the environment names the proxy by. Empty is
-	// "localhost".
+	// "127.0.0.1".
 	ProxyHost string
+	// FSDir is the directory FS authentication puts its marker in; it must be
+	// the broker's (FSDir). Empty reads it from this host's HTCondor
+	// configuration, as the broker does. It is ignored when Security names
+	// FSLocalDir.
+	FSDir string
 	// Security authenticates to the broker. Nil is FS alone, which is what
 	// the broker accepts.
 	Security *security.SecurityConfig
@@ -99,7 +106,14 @@ func Register(ctx context.Context, cfg Config) (*Registration, error) {
 		return nil, errors.New("registration: the secret must be 64 lower-case hexadecimal digits")
 	}
 	if cfg.ProxyHost == "" {
-		cfg.ProxyHost = "localhost"
+		cfg.ProxyHost = "127.0.0.1"
+	}
+	if cfg.FSDir == "" && (cfg.Security == nil || cfg.Security.FSLocalDir == "") {
+		dir, err := hostFSDir()
+		if err != nil {
+			return nil, err
+		}
+		cfg.FSDir = dir
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 20 * time.Second
@@ -240,6 +254,9 @@ func (r *Registration) register(ctx context.Context) (net.Conn, int, error) {
 	}
 	cfg := *sec
 	cfg.Command = Command
+	if cfg.FSLocalDir == "" {
+		cfg.FSLocalDir = r.cfg.FSDir
+	}
 	// A fresh cache: the broker takes only a registration it authenticated
 	// itself, never a resumed session.
 	cfg.SessionCache = security.NewSessionCache()
@@ -267,6 +284,38 @@ func (r *Registration) register(ctx context.Context) (net.Conn, int, error) {
 	_ = conn.SetDeadline(time.Time{})
 	ok = true
 	return conn, int(port), nil
+}
+
+// FSDir is the directory FS authentication to the job proxy's broker puts its
+// marker in, from a host's HTCondor configuration (get): CCB_JOB_PROXY_FS_DIR,
+// else FS_LOCAL_DIR, else $(LOCAL_DIR)/job_proxy_fs; "" when none is set. The
+// broker and a wrapper that leaves Config.FSDir empty both use it, so they
+// agree. It must be a directory the wrapper sees as the broker does: not
+// under one that MOUNT_UNDER_SCRATCH gives the job a copy of its own.
+func FSDir(get func(string) (string, bool)) string {
+	for _, k := range []string{"CCB_JOB_PROXY_FS_DIR", "FS_LOCAL_DIR"} {
+		if v, ok := get(k); ok && strings.TrimSpace(v) != "" {
+			return filepath.Clean(strings.TrimSpace(v))
+		}
+	}
+	if v, ok := get("LOCAL_DIR"); ok && strings.TrimSpace(v) != "" {
+		return filepath.Join(strings.TrimSpace(v), "job_proxy_fs")
+	}
+	return ""
+}
+
+// hostFSDir is FSDir from this host's HTCondor configuration, read as the
+// broker's subsystem reads it.
+func hostFSDir() (string, error) {
+	cfg, err := config.NewWithOptions(config.ConfigOptions{Subsystem: "CCB"})
+	if err != nil {
+		return "", fmt.Errorf("registration: reading the HTCondor configuration for the FS directory (or set Config.FSDir): %w", err)
+	}
+	dir := FSDir(cfg.Get)
+	if dir == "" {
+		return "", errors.New("registration: no FS directory: set Config.FSDir, or CCB_JOB_PROXY_FS_DIR, FS_LOCAL_DIR or LOCAL_DIR in the HTCondor configuration")
+	}
+	return dir, nil
 }
 
 // FSSecurity is the client security the broker accepts for a registration:

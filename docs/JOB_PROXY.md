@@ -23,8 +23,9 @@ privileges, no tun device and no Docker, and carries TCP only.
    the job's sandbox, and the job's parent) makes a random 256-bit secret and
    registers it with the local broker: CEDAR command `CCB_JOB_PROXY_REGISTER`
    (70001, in HTCondor's retired `PW_BASE` block, which no HTCondor command
-   uses) on the broker's command port or shared-port endpoint, authenticated
-   with `FS`, which proves the caller's local account. The broker negotiates
+   uses) on the broker's shared-port endpoint, authenticated with `FS`, which
+   proves the caller's local account. FS makes its marker in
+   `CCB_JOB_PROXY_FS_DIR`, which the broker and the wrapper both read (§5). The broker negotiates
    this command with `FS` alone, whatever its other security settings say. It may send the job's `GlobalJobId`: printable ASCII without spaces, at
    most 256 bytes. It
    keeps that connection open for as long as the job runs.
@@ -36,11 +37,10 @@ privileges, no tun device and no Docker, and carries TCP only.
    job's open connections through the proxy are reset. After a broker restart
    the wrapper registers the same secret again.
 3. The wrapper starts the job with
-   `ALL_PROXY=socks5h://job:SECRET@localhost:PORT` and
-   `http_proxy`, `https_proxy` = `http://job:SECRET@localhost:PORT`, and the
+   `ALL_PROXY=socks5h://job:SECRET@127.0.0.1:PORT` and
+   `http_proxy`, `https_proxy` = `http://job:SECRET@127.0.0.1:PORT`, and the
    upper-case forms. The registration connection is close-on-exec: the job
-   must not inherit it. The broker listens on 127.0.0.1 only, so `localhost`
-   must resolve to it first; a wrapper can name `127.0.0.1` instead (§6).
+   must not inherit it. The broker listens on 127.0.0.1 only.
 4. The broker holds the listening socket (`127.0.0.1:CCB_JOB_PROXY_PORT`). On
    the first connection it starts a child, the same binary as
    `htc-ccb job-proxy-child`, and passes it the listening socket and one end of a
@@ -75,12 +75,14 @@ cannot:
 
 - **register a secret.** The registration command is on the broker's
   shared-port endpoint, which a sandbox that allows one loopback port does not
-  reach, and needs `FS` authentication as an allowed account. On a machine that
-  does not sandbox its jobs, a job can register a secret of its own, valid while
-  it keeps the connection open.
+  reach, and needs `FS` authentication as an allowed account.
 - **keep a credential after its wrapper ends.** The secret lives as long as the
   registration connection; closing it, or killing the wrapper, revokes it and
   resets the job's connections.
+
+On a machine that does not sandbox its jobs, a job runs as the account that
+registered its secret and knows the secret: it can register that secret again,
+or one of its own, and keep it after its wrapper ends, within the caps of §5.
 - **use another job's secret** without being given it. Secrets are compared in
   constant time, looked up by their SHA-256, and never logged. Failed attempts
   are rate-limited, and past the limit each is answered late.
@@ -196,6 +198,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_MAX_STREAMS` | connections of all jobs at once (1024) |
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT` | registrations one account holds at once (64) |
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS` | registrations of all accounts at once (1024) |
+| `CCB_JOB_PROXY_FS_DIR` | the directory `FS` authentication of a registration makes its marker in. Unset, `FS_LOCAL_DIR`, else `$(LOCAL_DIR)/job_proxy_fs`. The broker makes it world-writable with the sticky bit. It must not be under a `MOUNT_UNDER_SCRATCH` entry: the wrapper must see it as the broker does |
 | `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
 | `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |
 | `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | failed secrets answered at once per second (5, burst 20); past it each waits its turn, up to the handshake timeout |
@@ -258,7 +261,14 @@ cmd.Env = append(cmd.Env, reg.Env()...)
 
 Its connection is close-on-exec; the wrapper must not pass it to the job some
 other way. `Config.ProxyHost` changes the host the environment names
-(`localhost` by default).
+(`127.0.0.1` by default). `Config.FSDir`, empty by default, is read from the
+host's HTCondor configuration as the broker reads it
+(`registration.FSDir`).
+
+Register through the broker's shared-port endpoint (`?sock=` in its sinful):
+its socket is in a directory only HTCondor may write to. The package also
+takes a plain `host:port`; there, a process that holds the port while the
+broker is down receives the secret.
 
 ## 7. Platforms
 

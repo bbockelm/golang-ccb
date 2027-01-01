@@ -34,6 +34,7 @@ type proxyRig struct {
 	exit, inside *Server
 	exitAudit    *fakeJournal
 	insideAddr   string // where a wrapper registers
+	fsDir        string // the inside broker's FS directory
 	host         string // a non-loopback address of this host
 	echo         string // host:port, on the job allow-list
 	other        string // host:port, on the daemons' allow-list alone
@@ -129,8 +130,10 @@ func startProxyRig(t *testing.T, o rigOptions) *proxyRig {
 		idle = time.Minute
 	}
 	spawn := jobproxy.UnconfinedSpawner(jobproxy.ChildConfig{IdleTimeout: idle, HandshakeTimeout: 5 * time.Second})
+	r.fsDir = t.TempDir()
 	jc := &JobProxyConfig{
 		Listener:    proxyLn,
+		FSDir:       r.fsDir,
 		MayRegister: func(a string) bool { return a == account },
 		Spawn: func(l, c *os.File) (jobproxy.Child, error) {
 			ch, err := spawn(l, c)
@@ -158,7 +161,7 @@ func (r *proxyRig) proxyAddr() string {
 // register registers a secret as the wrapper would.
 func (r *proxyRig) register(jobID string) *registration.Registration {
 	r.t.Helper()
-	reg, err := registration.Register(r.t.Context(), registration.Config{Broker: r.insideAddr, GlobalJobID: jobID})
+	reg, err := registration.Register(r.t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir, GlobalJobID: jobID})
 	if err != nil {
 		r.t.Fatalf("registering: %v", err)
 	}
@@ -354,21 +357,21 @@ func TestJobProxyRegistrationRules(t *testing.T) {
 	r := startProxyRig(t, rigOptions{inside: func(jc *JobProxyConfig) {
 		jc.MayRegister = func(string) bool { return false }
 	}})
-	if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr}); err == nil ||
+	if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir}); err == nil ||
 		!strings.Contains(err.Error(), "may not register") {
 		t.Errorf("an account not allowed registered: %v", err)
 	}
 	// A GlobalJobId that is not printable ASCII is refused.
 	r2 := startProxyRig(t, rigOptions{})
 	for _, id := range []string{"a\nb", "a b", strings.Repeat("x", 257), "caf\u00e9"} {
-		if _, err := registration.Register(t.Context(), registration.Config{Broker: r2.insideAddr, GlobalJobID: id}); err == nil ||
+		if _, err := registration.Register(t.Context(), registration.Config{Broker: r2.insideAddr, FSDir: r2.fsDir, GlobalJobID: id}); err == nil ||
 			!strings.Contains(err.Error(), "GlobalJobId") {
 			t.Errorf("GlobalJobId %q: %v", id, err)
 		}
 	}
 	// A handshake without FS is refused.
 	none := &security.SecurityConfig{Authentication: security.SecurityNever, Encryption: security.SecurityNever, Integrity: security.SecurityNever}
-	if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, Security: none}); err == nil {
+	if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir, Security: none}); err == nil {
 		t.Error("a registration without authentication was taken")
 	}
 }
@@ -496,7 +499,7 @@ func TestJobProxyLimits(t *testing.T) {
 	t.Run("registrations per account", func(t *testing.T) {
 		r := startProxyRig(t, rigOptions{inside: func(jc *JobProxyConfig) { jc.MaxRegistrationsPerAccount = 1 }})
 		a := r.register("")
-		if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr}); err == nil ||
+		if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir}); err == nil ||
 			!strings.Contains(err.Error(), "too many") {
 			t.Errorf("a second registration of the account: %v", err)
 		}
@@ -580,11 +583,11 @@ func TestJobProxyLimits(t *testing.T) {
 func TestJobProxySecretHeldTwice(t *testing.T) {
 	r := startProxyRig(t, rigOptions{})
 	secret := strings.Repeat("a1", 32)
-	first, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, Secret: secret})
+	first, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir, Secret: secret})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, Secret: secret})
+	second, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr, FSDir: r.fsDir, Secret: secret})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -88,7 +89,9 @@ func TestJobProxyKnobs(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	sock := &jobProxySocket{ln: ln}
+	local := t.TempDir()
 	jc, err := configureJobProxy(proxyConfig(t, strings.Join([]string{
+		"LOCAL_DIR = " + local,
 		"SLOT1_USER = slot1",
 		"CCB_JOB_PROXY_HANDSHAKE_TIMEOUT = 7",
 		"CCB_JOB_PROXY_MAX_STREAMS_PER_JOB = 3",
@@ -114,6 +117,11 @@ func TestJobProxyKnobs(t *testing.T) {
 		jc.NextHop != "wss://exit.example.org/ccb" || jc.TunnelIdleTimeout != 9*time.Second ||
 		jc.Listener != ln || jc.Spawn == nil || !jc.MayRegister("slot1") || jc.MayRegister("root") {
 		t.Errorf("job proxy config = %+v", jc)
+	}
+	// The FS directory defaults under LOCAL_DIR, made like /tmp.
+	if fi, err := os.Stat(jc.FSDir); jc.FSDir != filepath.Join(local, "job_proxy_fs") || err != nil ||
+		fi.Mode()&(os.ModeSticky|0o777) != os.ModeSticky|0o777 {
+		t.Errorf("FS directory %q: %v %v", jc.FSDir, fi, err)
 	}
 	if off, err := configureJobProxy(proxyConfig(t, ""), &jobProxySocket{}, testLogger(t), nil); off != nil || err != nil {
 		t.Errorf("with no port: %+v %v", off, err)
@@ -167,7 +175,7 @@ func TestJobProxyChildMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	jc, err := configureJobProxy(proxyConfig(t, "CCB_JOB_PROXY_REQUIRE_CONFINEMENT = false\nCCB_JOB_PROXY_IDLE_TIMEOUT = 1"),
+	jc, err := configureJobProxy(proxyConfig(t, "LOCAL_DIR = "+t.TempDir()+"\nCCB_JOB_PROXY_REQUIRE_CONFINEMENT = false\nCCB_JOB_PROXY_IDLE_TIMEOUT = 1"),
 		&jobProxySocket{ln: ln}, testLogger(t), nil)
 	if err != nil {
 		t.Fatal(err)

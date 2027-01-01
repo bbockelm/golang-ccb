@@ -39,6 +39,12 @@ type JobProxyConfig struct {
 	// root never may. Nil lets nobody.
 	MayRegister func(account string) bool
 
+	// FSDir is where FS authentication of a registration puts its marker:
+	// registration.FSDir of this host's configuration, which wrappers read
+	// too. Empty is the broker's FS_LOCAL_DIR (Security.FSLocalDir), or
+	// /tmp.
+	FSDir string
+
 	// HandshakeTimeout bounds a client's handshake with the child and the
 	// wait for its handoff. Zero is jobproxy.DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
@@ -295,6 +301,9 @@ func validJobID(id string) bool {
 // of the broker, with FS the only method.
 func (s *Server) jobProxySecurity() *security.SecurityConfig {
 	cfg := *s.cfg.Security
+	if dir := s.jobProxy.cfg.FSDir; dir != "" {
+		cfg.FSLocalDir = dir
+	}
 	cfg.AuthMethods = []security.AuthMethod{security.AuthFS}
 	cfg.Authentication = security.SecurityRequired
 	if cfg.Encryption == security.SecurityRequired {

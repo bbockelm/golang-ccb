@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 	ccbserver "github.com/bbockelm/golang-ccb"
 	"github.com/bbockelm/golang-ccb/jobproxy"
+	"github.com/bbockelm/golang-ccb/jobproxy/registration"
 )
 
 // jobProxyChildCommand is the first argument that runs this binary as the
@@ -105,7 +107,12 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 		log.Warn(logging.DestinationGeneral, "the job proxy is on and no account may register with it: "+
 			"set SLOT<N>_USER, DEDICATED_EXECUTE_ACCOUNT_REGEXP or CCB_JOB_PROXY_USERS")
 	}
+	fsDir, err := jobProxyFSDir(cfg, log)
+	if err != nil {
+		return nil, err
+	}
 	jc := &ccbserver.JobProxyConfig{
+		FSDir:                      fsDir,
 		Listener:                   sock.ln,
 		MayRegister:                may,
 		HandshakeTimeout:           configSeconds(cfg, "CCB_JOB_PROXY_HANDSHAKE_TIMEOUT"),
@@ -168,6 +175,43 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 		"accounts", who, "child_uid", uid, "child_gid", gid, "require_confinement", require,
 		"next_hop", jc.NextHop)
 	return jc, nil
+}
+
+// jobProxyFSDir is the directory FS authentication of a registration uses
+// (registration.FSDir), made if missing. Every slot account's wrapper makes
+// its marker in it, so, like /tmp, it is world-writable with the sticky bit.
+func jobProxyFSDir(cfg *config.Config, log *logging.Logger) (string, error) {
+	dir := registration.FSDir(cfg.Get)
+	if dir == "" {
+		return "", errors.New("the job proxy needs a directory for FS authentication: set CCB_JOB_PROXY_FS_DIR, FS_LOCAL_DIR or LOCAL_DIR")
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %q is not an absolute path", dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %w", err)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %w", err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %s is not a directory", dir)
+	}
+	const want = os.ModeSticky | 0o777
+	if fi.Mode()&want != want {
+		if err := os.Chmod(dir, want); err != nil {
+			return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %s must be world-writable with the sticky bit: %w", dir, err)
+		}
+	}
+	for _, m := range strings.FieldsFunc(configString(cfg, "MOUNT_UNDER_SCRATCH", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
+		m = filepath.Clean(m)
+		if dir == m || strings.HasPrefix(dir, m+string(filepath.Separator)) {
+			log.Warn(logging.DestinationGeneral, "the job proxy's FS directory "+dir+
+				" is under MOUNT_UNDER_SCRATCH entry "+m+": a wrapper in the job's mount namespace cannot register; set CCB_JOB_PROXY_FS_DIR")
+		}
+	}
+	return dir, nil
 }
 
 // jobProxyChildIdentity is who the child runs as: CCB_JOB_PROXY_USER, or
