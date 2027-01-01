@@ -1,0 +1,250 @@
+# A proxy for jobs, through the tunnel
+
+A job can reach named hosts through a SOCKS5 and HTTP `CONNECT` proxy on one
+loopback port of its machine. The broker on that machine (`htc-ccb`, the inside
+broker) sends each connection down a tunnel of its own to the outside broker,
+which resolves the name and connects if its allow-list for jobs names the
+destination.
+
+```
+job -- 127.0.0.1:PORT -- parsing child -- htc-ccb == jobs' carrier == exit htc-ccb -- host:port
+        (one port)       (no files,       (credentials,              (allow-list,
+                          no credentials)  limits)                    resolution)
+```
+
+It is meant for jobs whose sandbox allows them one loopback TCP port and
+nothing else, such as macOS Seatbelt jobs, and for programs that take
+`https_proxy` or `ALL_PROXY`. Unlike [JOB_VPN.md](JOB_VPN.md) it needs no
+privileges, no tun device and no Docker, and carries TCP only.
+
+## 1. How a connection is made
+
+1. The job wrapper (`USER_JOB_WRAPPER`, running as the slot's account outside
+   the job's sandbox, and the job's parent) makes a random 256-bit secret and
+   registers it with the local broker: CEDAR command `CCB_JOB_PROXY_REGISTER`
+   (70001) on the broker's command port or shared-port endpoint, authenticated
+   with `FS`, which proves the caller's local account. The broker negotiates
+   this command with `FS` alone, whatever its other security settings say. It may send the job's `GlobalJobId`. It
+   keeps that connection open for as long as the job runs.
+2. The broker accepts it if the account may register (`CCB_JOB_PROXY_USERS`)
+   and answers with the proxy's port. A secret already registered by another
+   account is refused. The secret is forgotten when its last registration
+   connection closes, so a wrapper that exits or is killed revokes it, and the
+   job's open connections through the proxy are reset. After a broker restart
+   the wrapper registers the same secret again.
+3. The wrapper starts the job with
+   `ALL_PROXY=socks5h://job:SECRET@localhost:PORT` and
+   `http_proxy`, `https_proxy` = `http://job:SECRET@localhost:PORT`, and the
+   upper-case forms. The registration connection is close-on-exec: the job
+   must not inherit it. The broker listens on 127.0.0.1 only, so `localhost`
+   must resolve to it first; a wrapper can name `127.0.0.1` instead (§6).
+4. The broker holds the listening socket (`127.0.0.1:CCB_JOB_PROXY_PORT`). On
+   the first connection it starts a child, the same binary as
+   `htc-ccb job-proxy-child`, and passes it the listening socket and one end of a
+   socket pair. The child accepts connections and parses them; the broker does
+   not.
+5. The child tells SOCKS5 from HTTP by the first byte (`0x05`). SOCKS5: the
+   username/password method (RFC 1929) only, `CONNECT` only; a domain name is
+   passed on unresolved. `BIND` and `UDP ASSOCIATE` are refused. HTTP: `CONNECT`
+   with `Proxy-Authorization: Basic`; a request for an `http://` URL is refused
+   with status 405 and a message saying to use `https://` or `ALL_PROXY`. The
+   password is the secret; the username is not checked.
+6. For each request the child sends the broker the secret, host and port over
+   the socket pair (§4). The broker checks the secret and the limits, and opens
+   a stream for `vpn+name://HOST:PORT` on the jobs' carrier. On success the
+   child writes the protocol's success reply, passes the client's socket to the
+   broker with any bytes it read past the request, and closes its own copy. The
+   broker relays between that socket and the stream.
+7. The outside broker that dials (the exit) resolves the name, checks every
+   address, and connects.
+8. The child exits after `CCB_JOB_PROXY_IDLE_TIMEOUT` with no connection in
+   progress and none arriving. The broker starts it again on the next
+   connection. Connections already handed over are not affected.
+
+## 2. What a job can and cannot do
+
+A job holding its secret can open TCP connections to the destinations the
+exit's `CCB_JOB_PROXY_TARGET_ALLOWLIST` names, within the limits of §5. It
+cannot:
+
+- **register a secret.** The registration command is on the broker's
+  shared-port endpoint, which a sandbox that allows one loopback port does not
+  reach, and needs `FS` authentication as an allowed account. On a machine that
+  does not sandbox its jobs, a job can register a secret of its own, valid while
+  it keeps the connection open.
+- **keep a credential after its wrapper ends.** The secret lives as long as the
+  registration connection; closing it, or killing the wrapper, revokes it and
+  resets the job's connections.
+- **use another job's secret** without being given it. Secrets are compared in
+  constant time, looked up by their SHA-256, and never logged. Failed attempts
+  are rate-limited, and past the limit each is answered late.
+- **reach the broker's credentials through a parsing fault.** Parsing happens
+  in the child, which holds no credentials, has no environment from the broker,
+  runs with real, effective and saved ids of an unprivileged account
+  (`CCB_JOB_PROXY_USER`), and before it reads any input gives up all file access
+  and outgoing connections: Landlock on Linux, `sandbox_init` with a deny-all
+  profile on macOS. Landlock also keeps it from tracing the broker. The broker
+  checks each frame the child sends (§4), and that a socket handed over is a TCP
+  connection to the proxy's port from a loopback address.
+- **reach a destination the exit does not allow.** The exit refuses what the
+  allow-list does not name, and, after resolving a name, loopback, link-local,
+  multicast, cloud metadata and the exit's own addresses, those on
+  `CCB_VPN_TARGET_DENYLIST`, and ports on `CCB_VPN_BLOCKED_PORTS`. It dials the
+  address it checked. `CCB_OUTBOUND_TARGET_ALLOWLIST`, what daemons may reach, is
+  not consulted for job streams.
+- **delay the daemons' traffic.** Job streams take a carrier session of their
+  own (§3), so a job filling the link cannot hold up the keepalives of the
+  session that carries the startd's registration and the collector relay.
+
+Out of scope: an administrator of the execute machine can read every secret
+and every byte. A job may use the destinations it is allowed for anything, as
+the exit sees them; the exit's journal records which job it was. Where
+confinement is not available the child runs unconfined only if
+`CCB_JOB_PROXY_REQUIRE_CONFINEMENT = false`.
+
+## 3. The jobs' carrier
+
+Job streams never share the daemons' carrier session. The broker opens a second
+session to the next hop when the first job stream needs one, and closes it after
+`CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT` without streams. It is the same kind as the
+broker's carrier (WebSocket, WebTransport, HTTPS and its fallback, `tcp://`).
+`cmd:`, `stdio:`, `ssh://` and `fs:` carriers cannot be opened twice; job streams
+then share the one session, and the broker logs a warning. A `host:port` next
+hop is a new connection per stream.
+
+Today one yamux session carries everything, and yamux's write timeout equals the
+keepalive, so a saturated uplink can close the whole tunnel and with it the
+startd's registration. A second session keeps that from happening. Two
+WebSockets, one for jobs, measured as low a delay under load as WebTransport or
+lower, at about half the CPU ([TRANSPORTS.md §3.4](TRANSPORTS.md#34-the-webtransport-carrier-transportwtcarrier)):
+webtransport-go does not expose quic-go's stream priorities. WebTransport still
+keeps one stream's lost packet from holding up the others within a session, and
+is a fine choice for the jobs' carrier.
+
+`CCB_JOB_PROXY_NEXT_HOP` sends job streams to a different next hop (a different
+exit) than the daemons' traffic, with its own carrier, or a TCP connection per
+stream for a sinful. Unset, they go to the broker's next hops,
+`CCB_OUTBOUND_NEXT_HOP`. A broker with no next hop is its own exit.
+
+With `CCB_VPN_OWN_TUNNEL = true`, [JOB_VPN.md](JOB_VPN.md)'s flows use the same
+jobs' carrier.
+
+## 4. Between the child and the broker
+
+A `SOCK_STREAM` Unix socket pair. Each frame is:
+
+```
+length  uint16, big-endian: 1 + the body's length, at most 8192
+type    uint8
+body
+```
+
+Strings in a body are a `uint8` length and that many bytes. Integers are
+big-endian.
+
+| Type | Direction | Body |
+|---|---|---|
+| `0x01` check | child to broker | id `uint32`, secret (1–255 bytes) |
+| `0x02` connect | child to broker | id `uint32`, protocol `uint8` (1 SOCKS5, 2 HTTP), secret, host (1–255 bytes), port `uint16` (not 0) |
+| `0x03` handoff | child to broker | id `uint32`, then the bytes read past the request (at most 4096). The client's socket rides with it as `SCM_RIGHTS` |
+| `0x04` abandon | child to broker | id `uint32`: the client left between a successful connect and its handoff |
+| `0x81` result | broker to child | id `uint32`, code `uint8` |
+
+Codes: 0 done, 1 bad credential, 2 not allowed, 3 unreachable, 4 limit reached,
+5 failed. The child maps them to SOCKS5 replies (`0x00`, RFC 1929 failure,
+`0x02`, `0x04`, `0x01`, `0x01`) and HTTP statuses (200, 407, 403, 502, 429,
+502).
+
+The child picks ids; an id is in use from its check or connect to its result,
+or for a connect that succeeded, to its handoff or abandon. A host is an IP
+address or a name of letters, digits, `-`, `_` and `.`. The broker ends the
+child on any frame that breaks these rules, on a handoff without a socket, or on
+a socket that is not a TCP connection to the proxy's port from a loopback
+address. A connect that succeeded and is not handed over within
+`CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` is reset.
+
+## 5. Configuration
+
+On the jobs' machine:
+
+| Knob | Meaning |
+|---|---|
+| `CCB_JOB_PROXY_PORT` | the loopback port of the proxy. Unset, the default, turns all of this off |
+| `CCB_JOB_PROXY_USERS` | the accounts that may register: names, or `*` for every account but root. Unset, the accounts `DEDICATED_EXECUTE_ACCOUNT_REGEXP` matches and those named by `SLOT<N>_USER` |
+| `CCB_JOB_PROXY_NEXT_HOP` | one next hop for job streams: a sinful, or a `wss://`, `ws://`, `wts://`, `https://`, `http://` or `tcp://` carrier. Unset, the broker's own next hops |
+| `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, the broker's own, or `nobody` when that is root |
+| `CCB_JOB_PROXY_REQUIRE_CONFINEMENT` | refuse to run the child without Landlock or Seatbelt (`true`) |
+| `CCB_JOB_PROXY_IDLE_TIMEOUT` | seconds the child stays with nothing to do (60) |
+| `CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT` | seconds the jobs' carrier stays without streams (120) |
+| `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` | seconds a client has to finish its request, and the broker to be handed a socket after a connect (10) |
+| `CCB_JOB_PROXY_MAX_STREAMS_PER_JOB` | connections of one secret at once (64) |
+| `CCB_JOB_PROXY_MAX_STREAMS` | connections of all jobs at once (1024) |
+| `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
+| `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |
+| `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | failed secrets answered at once per second (5, burst 20); past it each waits its turn, up to the handshake timeout |
+
+`DEDICATED_EXECUTE_ACCOUNT_REGEXP` and `SLOT<N>_USER` are the default because
+they name the accounts HTCondor runs jobs as on that machine, and so the
+accounts job wrappers run as; the daemons' accounts are not among them. Root
+may never register. A machine that runs jobs as their owners
+(`STARTER_ALLOW_RUNAS_OWNER`) or as `nobody` sets `CCB_JOB_PROXY_USERS`; the
+broker logs a warning when no account may register. `CCB_LIMIT_JOB_*` ([RATE_LIMITS.md](RATE_LIMITS.md#jobs-flows))
+applies to job streams as to the VPN's flows.
+
+On the exit, which has `CCB_OUTBOUND_PROXY = true` (it does not need
+`CCB_VPN_EXIT`):
+
+| Knob | Meaning |
+|---|---|
+| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset, the default, refuses them all |
+| `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` | job streams at once over one carrier pipe, or from one sender over TCP (1024) |
+| `CCB_VPN_ALLOW`, `CCB_VPN_DENY` | which brokers may send jobs' traffic ([JOB_VPN.md §1](JOB_VPN.md#1-the-exit)) |
+| `CCB_VPN_TARGET_DENYLIST`, `CCB_VPN_BLOCKED_PORTS` | addresses and ports no job may reach, as for the VPN |
+
+An allow-list entry's host is a name (`api.example.org`), a name under a domain
+(`*.example.org`, which does not match `example.org`), an address or a CIDR
+block (`192.0.2.10`, `[2001:db8::/32]`); its port is a number or `*`:
+
+```
+CCB_JOB_PROXY_TARGET_ALLOWLIST = api.example.org:443, *.hf.example.org:443, 192.0.2.0/24:8000
+```
+
+A name entry allows what the name resolves to, private addresses included. An
+address entry allows a private address only if the entry lies within a private
+range, and one of the exit's own addresses only if the entry is exactly that
+address. A job that asks for an address matches address entries only.
+
+The exit tells job streams from daemons' by their `vpn+` target and records
+the job, as `job GLOBALJOBID (ACCOUNT)` or `job of ACCOUNT` when the wrapper
+sent no `GlobalJobId`, as the request's name in its audit journal
+(`CCB_AUDIT_JOB_FLOWS`) and debug log. An exit that predates the proxy refuses
+`vpn+name://` targets.
+
+## 6. For wrapper authors
+
+`github.com/bbockelm/golang-ccb/jobproxy/registration` registers, holds the
+connection, registers again after a drop, and builds the environment:
+
+```go
+reg, err := registration.Register(ctx, registration.Config{
+	Broker:      brokerAddr, // the local broker's sinful, with ?sock= for shared port
+	GlobalJobID: jobID,
+})
+if err != nil { ... }
+defer reg.Close()
+cmd.Env = append(cmd.Env, reg.Env()...)
+```
+
+Its connection is close-on-exec; the wrapper must not pass it to the job some
+other way. `Config.ProxyHost` changes the host the environment names
+(`localhost` by default).
+
+## 7. Platforms
+
+The proxy runs where the child can be handed a socket: Linux and macOS, and
+other Unix systems without confinement. Landlock needs Linux 5.13; it blocks the
+child's outgoing TCP connections from Linux 6.7 (ABI 4), and its signals to the
+broker and connections to abstract Unix sockets from 6.12 (ABI 6). Before ABI 4
+the child can still open TCP connections, and it can connect to Unix sockets by
+path on every ABI that lacks a right for it; it holds no credentials to use on
+them. On Windows the proxy is not available.
