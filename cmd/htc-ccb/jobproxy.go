@@ -185,8 +185,9 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 }
 
 // jobProxyFSDir is the directory FS authentication of a registration uses
-// (registration.FSDir), made if missing. Every slot account's wrapper makes
-// its marker in it, so, like /tmp, it is world-writable with the sticky bit.
+// (registration.FSDir), made if missing (prepareFSDir). Every slot account's
+// wrapper makes its marker in it, so, like /tmp, it is world-writable with
+// the sticky bit.
 func jobProxyFSDir(cfg *config.Config, log *logging.Logger) (string, error) {
 	dir := registration.FSDir(cfg.Get)
 	if dir == "" {
@@ -195,21 +196,8 @@ func jobProxyFSDir(cfg *config.Config, log *logging.Logger) (string, error) {
 	if !filepath.IsAbs(dir) {
 		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %q is not an absolute path", dir)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := prepareFSDir(dir, brokerUID()); err != nil {
 		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %w", err)
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %w", err)
-	}
-	if !fi.IsDir() {
-		return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %s is not a directory", dir)
-	}
-	const want = os.ModeSticky | 0o777
-	if fi.Mode()&want != want {
-		if err := os.Chmod(dir, want); err != nil {
-			return "", fmt.Errorf("CCB_JOB_PROXY_FS_DIR: %s must be world-writable with the sticky bit: %w", dir, err)
-		}
 	}
 	for _, m := range strings.FieldsFunc(configString(cfg, "MOUNT_UNDER_SCRATCH", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
 		m = filepath.Clean(m)
