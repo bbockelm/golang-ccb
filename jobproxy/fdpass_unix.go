@@ -66,6 +66,11 @@ func (r *frameReader) next() (Frame, int, error) {
 			r.fds = r.fds[1:]
 			return f, fd, nil
 		}
+		// What is left is the start of one frame, which DecodeFrame has
+		// checked is at most 2+MaxFrame bytes long.
+		if len(r.buf) >= 2+MaxFrame {
+			return Frame{}, -1, fmt.Errorf("%w: %d bytes without a frame", errFrame, len(r.buf))
+		}
 		if err := r.fill(); err != nil {
 			return Frame{}, -1, err
 		}
@@ -105,9 +110,6 @@ func (r *frameReader) fill() error {
 	}
 	n = max(n, 0)
 	r.buf = append(r.buf, r.tmp[:n]...)
-	if len(r.buf) > 2*MaxFrame {
-		return fmt.Errorf("%w: %d bytes without a frame", errFrame, len(r.buf))
-	}
 	if err != nil {
 		return err
 	}

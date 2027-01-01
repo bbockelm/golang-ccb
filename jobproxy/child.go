@@ -87,7 +87,7 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 	go func() { <-ctx.Done(); _ = cfg.Control.Close(); _ = cfg.Listener.Close() }()
 
 	slots := make(chan struct{}, cfg.MaxHandshakes)
-	accepted := make(chan net.Conn)
+	accepted := make(chan *incoming)
 	acceptErr := make(chan error, 1)
 	go func() {
 		for {
@@ -109,9 +109,14 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 					return
 				}
 			}
+			// Queued here, in the order of arrival, so the oldest is
+			// evicted first.
+			in := c.admit(ctx, conn)
 			select {
-			case accepted <- conn:
+			case accepted <- in:
 			case <-ctx.Done():
+				in.cancel()
+				c.authenticating(in.fresh)
 				_ = conn.Close()
 				return
 			}
@@ -129,13 +134,13 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 	defer idle.Stop()
 	for {
 		select {
-		case conn := <-accepted:
+		case in := <-accepted:
 			active++
 			idle.Stop()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				c.handle(ctx, conn)
+				c.handle(in)
 				<-slots
 				select {
 				case done <- struct{}{}:
@@ -314,16 +319,31 @@ func (c *child) send(f Frame, fd int) error {
 	return writeFrame(c.cfg.Control, b, fd)
 }
 
+// incoming is a connection accepted and not yet handled.
+type incoming struct {
+	conn   net.Conn
+	start  time.Time
+	ctx    context.Context // ends at HandshakeTimeout, or on eviction
+	cancel context.CancelFunc
+	fresh  *list.Element // on c.fresh until it presents a credential
+}
+
+// admit puts conn at the back of the connections that may be evicted.
+func (c *child) admit(ctx context.Context, conn net.Conn) *incoming {
+	in := &incoming{conn: conn, start: time.Now()}
+	in.ctx, in.cancel = context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
+	c.freshMu.Lock()
+	in.fresh = c.fresh.PushBack(in.cancel)
+	c.freshMu.Unlock()
+	return in
+}
+
 // handle parses one connection and hands it to the broker if the broker
 // connected it.
-func (c *child) handle(ctx context.Context, conn net.Conn) {
+func (c *child) handle(in *incoming) {
+	conn, hctx, e, start := in.conn, in.ctx, in.fresh, in.start
 	defer func() { _ = conn.Close() }()
-	start := time.Now()
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
-	defer cancel()
-	c.freshMu.Lock()
-	e := c.fresh.PushBack(context.CancelFunc(cancel))
-	c.freshMu.Unlock()
+	defer in.cancel()
 	defer c.authenticating(e)
 	_ = conn.SetDeadline(start.Add(c.cfg.PreAuthTimeout))
 	stop := context.AfterFunc(hctx, func() { _ = conn.SetDeadline(time.Now()) })
