@@ -107,7 +107,7 @@ func TestExecChild(t *testing.T) {
 	needConfinement(t)
 	reg := &Registry{}
 	secret := newSecret(t)
-	_, release, _ := reg.Register(secret, "slot1", "")
+	_, release, _ := reg.Register(secret, "slot1", os.Getuid(), "")
 	defer release()
 	h := &testHandler{reg: reg, names: map[string]string{"echo.test:7": echoServer(t)}}
 	spawn := ExecSpawner(os.Args[0], nil, []string{envChild + "=confined"}, nil)
@@ -136,7 +136,7 @@ func TestExecChildGivesUpRoot(t *testing.T) {
 	}
 	reg := &Registry{}
 	secret := newSecret(t)
-	_, release, _ := reg.Register(secret, "slot1", "")
+	_, release, _ := reg.Register(secret, "slot1", os.Getuid(), "")
 	defer release()
 	h := &testHandler{reg: reg, names: map[string]string{"echo.test:7": echoServer(t)}}
 	var log bytes.Buffer

@@ -119,6 +119,7 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 		MaxStreamsPerJob:           configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_JOB", 0),
 		MaxStreams:                 configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS", 0),
 		MaxRegistrationsPerAccount: configInt(cfg, "CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT", 0),
+		SkipOwnerCheck:             configBool(cfg, "CCB_JOB_PROXY_SKIP_OWNER_CHECK", false),
 		MaxRegistrations:           configInt(cfg, "CCB_JOB_PROXY_MAX_REGISTRATIONS", 0),
 		NextHop:                    configString(cfg, "CCB_JOB_PROXY_NEXT_HOP", ""),
 		TunnelIdleTimeout:          configSeconds(cfg, "CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT"),

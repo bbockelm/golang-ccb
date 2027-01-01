@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -57,7 +58,8 @@ func supervised(t *testing.T, h Handler, spawn SpawnFunc, timeout time.Duration)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	sup, err := NewSupervisor(SupervisorConfig{Listener: ln, Handler: h, Spawn: spawn, HandshakeTimeout: timeout})
+	sup, err := NewSupervisor(SupervisorConfig{Listener: ln, Handler: h, Spawn: spawn, HandshakeTimeout: timeout,
+		Owner: func(netip.AddrPort, netip.AddrPort) (int, error) { return os.Getuid(), nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +123,9 @@ type funcHandler struct {
 }
 
 func (h funcHandler) Check(s []byte) Code { return h.check(s) }
+
+// Owner says every secret is this test's user's.
+func (h funcHandler) Owner([]byte) (int, bool) { return os.Getuid(), true }
 func (h funcHandler) Connect(ctx context.Context, r Request) (Pending, Code) {
 	return h.connect(ctx, r)
 }
@@ -149,14 +154,15 @@ func TestHandoffOfADepartedClient(t *testing.T) {
 		if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Error("the client's reset did not arrive")
 		}
-		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: 1, Proto: ProtoSOCKS5, Secret: testSecret, Host: "x.test", Port: 1}, -1)
+		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: 1, Proto: ProtoSOCKS5, Secret: testSecret, Host: "x.test", Port: 1,
+			Client: clientAddr(conn)}, -1)
 		if got := readResults(t, ctrl, 1); got[1] != CodeOK {
 			t.Errorf("connect: %v", got)
 		}
 		raw, _ := conn.(*net.TCPConn).SyscallConn()
 		_ = raw.Control(func(fd uintptr) { sendFrame(t, ctrl, Frame{Type: FrameHandoff, ID: 1}, int(fd)) })
 		// The broker still answers this child.
-		sendFrame(t, ctrl, Frame{Type: FrameCheck, ID: 2, Secret: testSecret}, -1)
+		sendFrame(t, ctrl, Frame{Type: FrameCheck, ID: 2, Secret: testSecret, Client: cl}, -1)
 		if got := readResults(t, ctrl, 1); got[2] != CodeOK {
 			t.Errorf("check after the handoff: %v", got)
 		}
@@ -187,7 +193,7 @@ func TestHandoffOfADepartedClient(t *testing.T) {
 func TestClientsThatResetKeepTheChild(t *testing.T) {
 	h := &testHandler{reg: &Registry{}, names: map[string]string{"echo.test:1": echoServer(t)}}
 	secret := newSecret(t)
-	if _, _, err := h.reg.Register(secret, "u", ""); err != nil {
+	if _, _, err := h.reg.Register(secret, "u", os.Getuid(), ""); err != nil {
 		t.Fatal(err)
 	}
 	sup, addr := proxyUnder(t, h, UnconfinedSpawner(ChildConfig{IdleTimeout: time.Hour}), nil)
@@ -222,7 +228,7 @@ func TestChildThatDoesNotReadIsEnded(t *testing.T) {
 	spawn, kills := scriptedChild(func(ctrl *net.UnixConn, _ net.Listener) {
 		var b []byte
 		for id := uint32(1); ; id++ {
-			b, _ = AppendFrame(b[:0], Frame{Type: FrameCheck, ID: id, Secret: testSecret})
+			b, _ = AppendFrame(b[:0], Frame{Type: FrameCheck, ID: id, Secret: testSecret, Client: cl})
 			if _, err := ctrl.Write(b); err != nil {
 				return
 			}
@@ -258,9 +264,9 @@ func TestRequestsBeyondTheLimit(t *testing.T) {
 	}
 	spawn, kills := scriptedChild(func(ctrl *net.UnixConn, _ net.Listener) {
 		for id := uint32(1); id <= maxInFlight; id++ {
-			sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: id, Proto: ProtoHTTP, Secret: testSecret, Host: "x.test", Port: 1}, -1)
+			sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: id, Proto: ProtoHTTP, Secret: testSecret, Host: "x.test", Port: 1, Client: cl}, -1)
 		}
-		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: maxInFlight + 1, Proto: ProtoHTTP, Secret: testSecret, Host: "x.test", Port: 1}, -1)
+		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: maxInFlight + 1, Proto: ProtoHTTP, Secret: testSecret, Host: "x.test", Port: 1, Client: cl}, -1)
 		if got := readResults(t, ctrl, 1); got[maxInFlight+1] != CodeLimited {
 			t.Errorf("the request past the limit: %v, want CodeLimited", got)
 		}
@@ -286,6 +292,50 @@ func TestRequestsBeyondTheLimit(t *testing.T) {
 	}
 	if n := cancelled.Load(); n != maxInFlight {
 		t.Errorf("%d requests cancelled, want %d", n, maxInFlight)
+	}
+	if kills.Load() != 1 {
+		t.Errorf("the child was ended %d times", kills.Load())
+	}
+}
+
+// A child that hands over a client other than the one it asked for is
+// ended: the broker checked the owner of the one it asked for.
+func TestHandoffOfAnotherClientEndsTheChild(t *testing.T) {
+	rec := &recorder{}
+	h := funcHandler{
+		check:   func([]byte) Code { return CodeOK },
+		connect: func(context.Context, Request) (Pending, Code) { return rec, CodeOK },
+	}
+	spawn, kills := scriptedChild(func(ctrl *net.UnixConn, ln net.Listener) {
+		a, err1 := ln.Accept()
+		b, err2 := ln.Accept()
+		if err1 != nil || err2 != nil {
+			t.Error(err1, err2)
+			return
+		}
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: 1, Proto: ProtoSOCKS5, Secret: testSecret, Host: "x.test", Port: 1,
+			Client: clientAddr(a)}, -1)
+		if got := readResults(t, ctrl, 1); got[1] != CodeOK {
+			t.Errorf("connect: %v", got)
+		}
+		raw, _ := b.(*net.TCPConn).SyscallConn()
+		_ = raw.Control(func(fd uintptr) { sendFrame(t, ctrl, Frame{Type: FrameHandoff, ID: 1}, int(fd)) })
+		_, _ = ctrl.Read(make([]byte, 1)) // until the broker closes the socket pair
+	})
+	sup, ln := supervised(t, h, spawn, time.Minute)
+	for range 2 {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+	}
+	if err := sup.runChild(t.Context()); !errors.Is(err, errFrame) {
+		t.Errorf("serving the child: %v, want a broken rule", err)
+	}
+	if !rec.abandoned.Load() || rec.relayed.Load() {
+		t.Error("the destination was not abandoned")
 	}
 	if kills.Load() != 1 {
 		t.Errorf("the child was ended %d times", kills.Load())

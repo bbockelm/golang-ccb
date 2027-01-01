@@ -99,6 +99,9 @@ type Frame struct {
 	Port   uint16   // connect
 	Early  []byte   // handoff
 	Code   Code     // result
+	// Client is the address of the client the check or connect is for, as
+	// the child saw it: a loopback address. The broker checks who owns it.
+	Client netip.AddrPort // check, connect
 }
 
 // Request is a connect, as the broker's Handler sees it.
@@ -107,6 +110,9 @@ type Request struct {
 	Secret []byte
 	Host   string
 	Port   uint16
+	// Client is the client's address; the broker has checked that its
+	// owner registered Secret.
+	Client netip.AddrPort
 }
 
 // errFrame is a frame that breaks the rules of docs/JOB_PROXY.md §4.
@@ -124,11 +130,13 @@ func AppendFrame(b []byte, f Frame) ([]byte, error) {
 	switch f.Type {
 	case FrameCheck:
 		b = appendString(b, f.Secret)
+		b = appendAddrPort(b, f.Client)
 	case FrameConnect:
 		b = append(b, byte(f.Proto))
 		b = appendString(b, f.Secret)
 		b = appendString(b, []byte(f.Host))
 		b = binary.BigEndian.AppendUint16(b, f.Port)
+		b = appendAddrPort(b, f.Client)
 	case FrameHandoff:
 		b = append(b, f.Early...)
 	case FrameAbandon:
@@ -137,6 +145,23 @@ func AppendFrame(b []byte, f Frame) ([]byte, error) {
 	}
 	binary.BigEndian.PutUint16(b[start:], uint16(len(b)-start-2)) //nolint:gosec // bounded by check
 	return b, nil
+}
+
+// appendAddrPort appends a, whose address is 4 or 16 bytes, as its length,
+// address and port.
+func appendAddrPort(b []byte, a netip.AddrPort) []byte {
+	addr := a.Addr().AsSlice()
+	b = append(b, byte(len(addr)))
+	b = append(b, addr...)
+	return binary.BigEndian.AppendUint16(b, a.Port())
+}
+
+// checkClient reports whether a is a client address a frame may name.
+func checkClient(a netip.AddrPort) error {
+	if !a.IsValid() || !a.Addr().Unmap().IsLoopback() || a.Addr().Zone() != "" || a.Port() == 0 {
+		return fmt.Errorf("%w: client %v", errFrame, a)
+	}
+	return nil
 }
 
 func appendString(b, s []byte) []byte {
@@ -148,8 +173,14 @@ func appendString(b, s []byte) []byte {
 func (f Frame) check() error {
 	switch f.Type {
 	case FrameCheck:
+		if err := checkClient(f.Client); err != nil {
+			return err
+		}
 		return checkSecret(f.Secret)
 	case FrameConnect:
+		if err := checkClient(f.Client); err != nil {
+			return err
+		}
 		if f.Proto != ProtoSOCKS5 && f.Proto != ProtoHTTP {
 			return fmt.Errorf("%w: protocol %d", errFrame, f.Proto)
 		}
@@ -208,11 +239,13 @@ func DecodeFrame(b []byte) (f Frame, n int, err error) {
 	switch f.Type {
 	case FrameCheck:
 		f.Secret = r.string()
+		f.Client = r.addrPort()
 	case FrameConnect:
 		f.Proto = Protocol(r.byte())
 		f.Secret = r.string()
 		f.Host = string(r.string())
 		f.Port = r.uint16()
+		f.Client = r.addrPort()
 	case FrameHandoff:
 		f.Early = r.rest()
 	case FrameAbandon:
@@ -251,6 +284,23 @@ func (r *reader) byte() byte {
 		return v[0]
 	}
 	return 0
+}
+
+func (r *reader) addrPort() netip.AddrPort {
+	var a netip.Addr
+	switch n := r.byte(); n {
+	case 4:
+		if v := r.take(4); v != nil {
+			a = netip.AddrFrom4([4]byte(v))
+		}
+	case 16:
+		if v := r.take(16); v != nil {
+			a = netip.AddrFrom16([16]byte(v))
+		}
+	default:
+		r.bad = true
+	}
+	return netip.AddrPortFrom(a, r.uint16())
 }
 
 func (r *reader) uint16() uint16 {

@@ -10,20 +10,20 @@ import (
 func TestRegistry(t *testing.T) {
 	var r Registry
 	a := bytes.Repeat([]byte("a1"), 32)
-	if _, _, err := r.Register([]byte("short"), "slot1", ""); !errors.Is(err, ErrBadSecret) {
+	if _, _, err := r.Register([]byte("short"), "slot1", 1001, ""); !errors.Is(err, ErrBadSecret) {
 		t.Errorf("a short secret: %v", err)
 	}
-	if _, _, err := r.Register(bytes.Repeat([]byte("A1"), 32), "slot1", ""); !errors.Is(err, ErrBadSecret) {
+	if _, _, err := r.Register(bytes.Repeat([]byte("A1"), 32), "slot1", 1001, ""); !errors.Is(err, ErrBadSecret) {
 		t.Errorf("an upper-case secret: %v", err)
 	}
-	c, release1, err := r.Register(a, "slot1", "")
+	c, release1, err := r.Register(a, "slot1", 1001, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.Register(a, "slot2", ""); !errors.Is(err, ErrSecretTaken) {
+	if _, _, err := r.Register(a, "slot2", 1001, ""); !errors.Is(err, ErrSecretTaken) {
 		t.Errorf("another account's registration of the secret: %v", err)
 	}
-	c2, release2, err := r.Register(a, "slot1", "job#1")
+	c2, release2, err := r.Register(a, "slot1", 1001, "job#1")
 	if err != nil || c2 != c || c.JobID != "" { // the first registration's
 		t.Fatalf("the same account again: %v, %v, %q", err, c2 == c, c.JobID)
 	}
@@ -39,7 +39,7 @@ func TestRegistry(t *testing.T) {
 	if r.Lookup(a) != nil || c.Context().Err() == nil || r.Len() != 0 {
 		t.Error("not revoked when the last registration let go")
 	}
-	if _, release, err := r.Register(a, "slot2", ""); err != nil {
+	if _, release, err := r.Register(a, "slot2", 1001, ""); err != nil {
 		t.Errorf("a revoked secret could not be registered again: %v", err)
 	} else {
 		release()
@@ -56,23 +56,23 @@ func secretN(i int) []byte {
 // and a release makes room.
 func TestRegistryCaps(t *testing.T) {
 	r := Registry{MaxPerAccount: 2, MaxTotal: 3}
-	_, rel1, err1 := r.Register(secretN(1), "a", "")
-	_, rel2, err2 := r.Register(secretN(1), "a", "") // the same secret held twice
+	_, rel1, err1 := r.Register(secretN(1), "a", 1001, "")
+	_, rel2, err2 := r.Register(secretN(1), "a", 1001, "") // the same secret held twice
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if _, _, err := r.Register(secretN(2), "a", ""); !errors.Is(err, ErrTooMany) {
+	if _, _, err := r.Register(secretN(2), "a", 1001, ""); !errors.Is(err, ErrTooMany) {
 		t.Errorf("a third for one account: %v", err)
 	}
-	_, rel3, err := r.Register(secretN(3), "b", "")
+	_, rel3, err := r.Register(secretN(3), "b", 1001, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.Register(secretN(4), "c", ""); !errors.Is(err, ErrTooMany) {
+	if _, _, err := r.Register(secretN(4), "c", 1001, ""); !errors.Is(err, ErrTooMany) {
 		t.Errorf("a fourth in all: %v", err)
 	}
 	rel1()
-	_, rel4, err := r.Register(secretN(4), "c", "")
+	_, rel4, err := r.Register(secretN(4), "c", 1001, "")
 	if err != nil {
 		t.Errorf("after a release: %v", err)
 	}

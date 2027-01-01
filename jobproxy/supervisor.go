@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -18,6 +19,9 @@ import (
 type Handler interface {
 	// Check reports whether secret is a registered credential.
 	Check(secret []byte) Code
+	// Owner returns the user id of the account that registered secret, or
+	// false if it is not registered.
+	Owner(secret []byte) (uid int, ok bool)
 	// Connect checks r's credential and limits, and reaches its destination.
 	// With CodeOK it returns the far end, to be relayed or abandoned.
 	Connect(ctx context.Context, r Request) (Pending, Code)
@@ -61,7 +65,15 @@ type SupervisorConfig struct {
 	// AuthFailures paces answers to bad credentials: past its rate, each
 	// waits its turn, up to HandshakeTimeout. Nil does not pace them.
 	AuthFailures *rate.Limiter
-	Logger       *slog.Logger
+	// Owner finds the account that owns a client's connection. Nil is
+	// SocketOwner, on the platforms that have it. Every request and every
+	// client handed over must come from a connection owned by the account
+	// that registered its secret.
+	Owner OwnerFunc
+	// SkipOwnerCheck accepts clients whatever account owns their
+	// connection.
+	SkipOwnerCheck bool
+	Logger         *slog.Logger
 }
 
 // Supervisor starts children on the proxy's listener as connections arrive,
@@ -104,6 +116,12 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Owner == nil && !cfg.SkipOwnerCheck {
+		if socketOwner == nil {
+			return nil, fmt.Errorf("%w: a Supervisor needs SkipOwnerCheck here", ErrNoOwnerLookup)
+		}
+		cfg.Owner = socketOwner
 	}
 	wait, err := cfg.Listener.File()
 	if err != nil {
@@ -212,8 +230,10 @@ type session struct {
 
 // waiting is a destination waiting for its client's handoff.
 type waiting struct {
-	p     Pending
-	timer *time.Timer
+	p      Pending
+	timer  *time.Timer
+	client netip.AddrPort // the client the child asked for
+	uid    int            // who registered its secret
 }
 
 // serve answers the child's frames until the socket pair closes, the child
@@ -320,6 +340,20 @@ func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 			_ = client.Close()
 			return nil
 		}
+		// The addresses are the socket's own, not what the child says.
+		from := unmapAP(client.RemoteAddr().(*net.TCPAddr).AddrPort()) //nolint:forcetypeassert // adopt checked
+		if from != w.client {
+			_ = client.Close()
+			w.p.Abandon()
+			return fmt.Errorf("%w: it handed over the client %v for a request from %v", errFrame, from, w.client)
+		}
+		if !ss.s.ownedBy(w.uid, from) {
+			// The client's port may have changed hands since its request.
+			ss.s.countFailure()
+			_ = client.Close()
+			w.p.Abandon()
+			return nil
+		}
 		go w.p.Relay(client, f.Early)
 	case FrameAbandon:
 		if w := ss.take(f.ID); w != nil {
@@ -345,10 +379,14 @@ func (ss *session) answer(ctx context.Context, f Frame) {
 	h := ss.s.cfg.Handler
 	var code Code
 	var p Pending
-	if f.Type == FrameCheck {
+	uid, owned := ss.s.owned(f.Secret, f.Client)
+	switch {
+	case !owned:
+		code = CodeBadCredential
+	case f.Type == FrameCheck:
 		code = h.Check(f.Secret)
-	} else {
-		p, code = h.Connect(ctx, Request{Proto: f.Proto, Secret: f.Secret, Host: f.Host, Port: f.Port})
+	default:
+		p, code = h.Connect(ctx, Request{Proto: f.Proto, Secret: f.Secret, Host: f.Host, Port: f.Port, Client: f.Client})
 		if p != nil && (code != CodeOK || ctx.Err() != nil) {
 			p.Abandon()
 			p = nil
@@ -367,7 +405,7 @@ func (ss *session) answer(ctx context.Context, f Frame) {
 	}
 	if p != nil {
 		id := f.ID
-		ss.pending[id] = &waiting{p: p, timer: time.AfterFunc(ss.s.cfg.HandshakeTimeout, func() {
+		ss.pending[id] = &waiting{p: p, client: unmapAP(f.Client), uid: uid, timer: time.AfterFunc(ss.s.cfg.HandshakeTimeout, func() {
 			if w := ss.take(id); w != nil {
 				w.p.Abandon()
 			}
@@ -408,6 +446,42 @@ func (ss *session) abandonAll() {
 	for _, w := range ws {
 		w.timer.Stop()
 		w.p.Abandon()
+	}
+}
+
+// owned reports whether the connection from client is owned by the account
+// that registered secret, and that account's user id.
+func (s *Supervisor) owned(secret []byte, client netip.AddrPort) (int, bool) {
+	uid, ok := s.cfg.Handler.Owner(secret)
+	if !ok {
+		return 0, false
+	}
+	return uid, s.ownedBy(uid, client)
+}
+
+// ownedBy reports whether the connection from client to the proxy is owned
+// by uid. It logs a refusal without the secret.
+func (s *Supervisor) ownedBy(uid int, client netip.AddrPort) bool {
+	if s.cfg.SkipOwnerCheck {
+		return true
+	}
+	got, err := s.cfg.Owner(unmapAP(client), unmapAP(s.want.AddrPort()))
+	switch {
+	case err != nil:
+		s.cfg.Logger.Warn("job proxy client refused: its connection's owner is not known", "client", client, "error", err)
+		return false
+	case got != uid:
+		s.cfg.Logger.Warn("job proxy client refused: its connection is not owned by the account that registered its secret",
+			"client", client, "client_uid", got, "registered_uid", uid)
+		return false
+	}
+	return true
+}
+
+// countFailure counts a refusal against AuthFailures without waiting.
+func (s *Supervisor) countFailure() {
+	if s.cfg.AuthFailures != nil {
+		s.cfg.AuthFailures.Allow()
 	}
 }
 

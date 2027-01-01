@@ -800,7 +800,7 @@ func TestJobProxyRevokedDuringConnect(t *testing.T) {
 	r := startProxyRig(t, rigOptions{})
 	jp := r.inside.jobProxy
 	secret := []byte(strings.Repeat("ab", 32))
-	_, release, err := jp.registry.Register(secret, "slot1", "")
+	_, release, err := jp.registry.Register(secret, "slot1", os.Getuid(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

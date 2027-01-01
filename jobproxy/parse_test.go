@@ -181,7 +181,7 @@ func (a fuzzAsker) check(secret []byte) Code {
 }
 
 func (a fuzzAsker) connect(r Request) Code {
-	if _, err := AppendFrame(nil, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port}); err != nil {
+	if _, err := AppendFrame(nil, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port, Client: cl}); err != nil {
 		a.t.Fatalf("asked to connect with a request the broker would refuse: %+v: %v", r, err)
 	}
 	return a.code

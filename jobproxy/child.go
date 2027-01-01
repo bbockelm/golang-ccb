@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
@@ -358,7 +359,7 @@ func (c *child) handle(in *incoming) {
 		return
 	}
 	_ = conn.SetDeadline(start.Add(c.cfg.HandshakeTimeout))
-	a := &connAsker{c: c, ctx: hctx, fresh: e}
+	a := &connAsker{c: c, ctx: hctx, fresh: e, client: clientAddr(conn)}
 	var ok bool
 	if first[0] == socksVersion {
 		ok, err = serveSOCKS5(br, conn, a)
@@ -406,18 +407,27 @@ type connAsker struct {
 	c         *child
 	ctx       context.Context
 	fresh     *list.Element
+	client    netip.AddrPort // the client's address, which the broker checks the owner of
 	connectID uint32
+}
+
+// clientAddr is conn's peer address.
+func clientAddr(conn net.Conn) netip.AddrPort {
+	if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		return a.AddrPort()
+	}
+	return netip.AddrPort{}
 }
 
 func (a *connAsker) check(secret []byte) Code {
 	a.c.authenticating(a.fresh)
-	_, code := a.c.ask(a.ctx, Frame{Type: FrameCheck, Secret: secret})
+	_, code := a.c.ask(a.ctx, Frame{Type: FrameCheck, Secret: secret, Client: a.client})
 	return code
 }
 
 func (a *connAsker) connect(r Request) Code {
 	a.c.authenticating(a.fresh)
-	id, code := a.c.ask(a.ctx, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port})
+	id, code := a.c.ask(a.ctx, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port, Client: a.client})
 	a.connectID = id
 	return code
 }

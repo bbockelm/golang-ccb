@@ -57,6 +57,9 @@ type Credential struct {
 	// changes.
 	Account string
 	JobID   string
+	// UID is the account's user id. A client's connection must be owned by
+	// it.
+	UID int
 
 	secret []byte
 	refs   int // registrations that hold it
@@ -72,9 +75,9 @@ type Credential struct {
 // Context ends when the credential is revoked.
 func (c *Credential) Context() context.Context { return c.ctx }
 
-// Register adds secret for account, or adds a hold on it if account has it
+// Register adds secret for account, whose user id is uid, or adds a hold on it if account has it
 // already. release drops the hold; the last release revokes it.
-func (r *Registry) Register(secret []byte, account, jobID string) (c *Credential, release func(), err error) {
+func (r *Registry) Register(secret []byte, account string, uid int, jobID string) (c *Credential, release func(), err error) {
 	if !ValidSecret(secret) {
 		return nil, nil, ErrBadSecret
 	}
@@ -86,7 +89,7 @@ func (r *Registry) Register(secret []byte, account, jobID string) (c *Credential
 		r.byAccount = map[string]int{}
 	}
 	c = r.m[key]
-	if c != nil && (subtle.ConstantTimeCompare(c.secret, secret) != 1 || c.Account != account) {
+	if c != nil && (subtle.ConstantTimeCompare(c.secret, secret) != 1 || c.Account != account || c.UID != uid) {
 		return nil, nil, ErrSecretTaken
 	}
 	if r.MaxPerAccount > 0 && r.byAccount[account] >= r.MaxPerAccount {
@@ -97,7 +100,7 @@ func (r *Registry) Register(secret []byte, account, jobID string) (c *Credential
 	}
 	if c == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		c = &Credential{Account: account, JobID: jobID, secret: append([]byte(nil), secret...), ctx: ctx, cancel: cancel}
+		c = &Credential{Account: account, UID: uid, JobID: jobID, secret: append([]byte(nil), secret...), ctx: ctx, cancel: cancel}
 		r.m[key] = c
 	}
 	c.refs++

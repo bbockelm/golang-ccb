@@ -86,6 +86,13 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
 - **use another job's secret** without being given it. Secrets are compared in
   constant time, looked up by their SHA-256, and never logged. Failed attempts
   are rate-limited, and past the limit each is answered late.
+- **use a secret from another account.** The broker finds the local account
+  that owns each client's connection, with `sock_diag` on Linux and the
+  `net.inet.tcp.pcblist_n` sysctl on macOS, and accepts a request only if it is
+  the account that registered the secret. It looks again, on the socket itself,
+  when the child hands the client over. A refusal counts as a failed attempt
+  and is logged without the secret. Where the owner cannot be found, the
+  broker refuses unless `CCB_JOB_PROXY_SKIP_OWNER_CHECK = true`.
 - **reach the broker's credentials through a parsing fault.** Parsing happens
   in the child, which holds no credentials, has no environment from the broker,
   runs with real, effective and saved ids of an unprivileged account
@@ -99,7 +106,7 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   broker not run as root cannot clear its supplementary groups; the child keeps
   them and logs a warning. The broker
   checks each frame the child sends (§4), and that a socket handed over is a TCP
-  connection to the proxy's port from a loopback address.
+  connection to the proxy's port from the loopback address its request named.
 - **reach a destination the exit does not allow.** The exit refuses what the
   allow-list does not name, and, after resolving a name, loopback, link-local,
   multicast, cloud metadata and the exit's own addresses, those on
@@ -109,6 +116,12 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
 - **delay the daemons' traffic.** Job streams take a carrier session of their
   own (§3), so a job filling the link cannot hold up the keepalives of the
   session that carries the startd's registration and the collector relay.
+
+The child sees every secret in transit, as it parses the requests. A child
+subverted through a parsing fault can learn the secrets of the jobs that use
+the proxy while it runs, but cannot use them from another account. It can
+send a job's connection to another destination that job is allowed; TLS end
+to end protects what the job sends.
 
 Out of scope: an administrator of the execute machine can read every secret
 and every byte. A job may use the destinations it is allowed for anything, as
@@ -154,12 +167,13 @@ body
 ```
 
 Strings in a body are a `uint8` length and that many bytes. Integers are
-big-endian.
+big-endian. A client is the client's address as the child saw it: a `uint8`
+length (4 or 16), a loopback address, and a port `uint16` (not 0).
 
 | Type | Direction | Body |
 |---|---|---|
-| `0x01` check | child to broker | id `uint32`, secret (1–255 bytes) |
-| `0x02` connect | child to broker | id `uint32`, protocol `uint8` (1 SOCKS5, 2 HTTP), secret, host (1–255 bytes), port `uint16` (not 0) |
+| `0x01` check | child to broker | id `uint32`, secret (1–255 bytes), client |
+| `0x02` connect | child to broker | id `uint32`, protocol `uint8` (1 SOCKS5, 2 HTTP), secret, host (1–255 bytes), port `uint16` (not 0), client |
 | `0x03` handoff | child to broker | id `uint32`, then the bytes read past the request (at most 4096). The client's socket rides with it as `SCM_RIGHTS` |
 | `0x04` abandon | child to broker | id `uint32`: the client left between a successful connect and its handoff |
 | `0x81` result | broker to child | id `uint32`, code `uint8` |
@@ -174,8 +188,9 @@ or for a connect that succeeded, to its handoff or abandon. A host is an IP
 address or a name of letters, digits, `-`, `_` and `.`. The broker ends the
 child on any frame that breaks these rules, on a handoff without a socket, or on
 a socket that is not a TCP connection to the proxy's port from a loopback
-address. A socket handed over whose client has already closed it is closed,
-and the child kept. A connect that succeeded and is not handed over within
+address, or from another address than the request named. A socket handed
+over whose client has already closed it is closed, and the child kept, as is
+one whose owner is not the account that registered the secret. A connect that succeeded and is not handed over within
 `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` is reset. The broker ends a child that has
 not read its results for `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT`; past 4096 requests
 in progress it answers "limited".
@@ -198,6 +213,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_MAX_STREAMS` | connections of all jobs at once (1024) |
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT` | registrations one account holds at once (64) |
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS` | registrations of all accounts at once (1024) |
+| `CCB_JOB_PROXY_SKIP_OWNER_CHECK` | accept clients whatever account owns their connection (`false`). Needed where the broker cannot find a connection's owner: platforms other than Linux and macOS |
 | `CCB_JOB_PROXY_FS_DIR` | the directory `FS` authentication of a registration makes its marker in. Unset, `FS_LOCAL_DIR`, else `$(LOCAL_DIR)/job_proxy_fs`. The broker makes it world-writable with the sticky bit. It must not be under a `MOUNT_UNDER_SCRATCH` entry: the wrapper must see it as the broker does |
 | `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
 | `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |

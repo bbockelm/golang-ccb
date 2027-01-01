@@ -65,6 +65,13 @@ func (h *testHandler) Check(secret []byte) Code {
 	return CodeOK
 }
 
+func (h *testHandler) Owner(secret []byte) (int, bool) {
+	if c := h.reg.Lookup(secret); c != nil {
+		return c.UID, true
+	}
+	return 0, false
+}
+
 func (h *testHandler) Connect(ctx context.Context, r Request) (Pending, Code) {
 	if h.reg.Lookup(r.Secret) == nil {
 		return nil, CodeBadCredential
@@ -136,12 +143,21 @@ func newSecret(t *testing.T) []byte {
 // returns the proxy's address.
 func proxyUnder(t *testing.T, h Handler, spawn SpawnFunc, lim *rate.Limiter) (*Supervisor, string) {
 	t.Helper()
+	return proxyWith(t, SupervisorConfig{Handler: h, Spawn: spawn, AuthFailures: lim})
+}
+
+// proxyWith is proxyUnder with cfg, whose Listener it sets.
+func proxyWith(t *testing.T, cfg SupervisorConfig) (*Supervisor, string) {
+	t.Helper()
 	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sup, err := NewSupervisor(SupervisorConfig{Listener: ln, Handler: h, Spawn: spawn,
-		HandshakeTimeout: 5 * time.Second, AuthFailures: lim})
+	cfg.Listener = ln
+	if cfg.HandshakeTimeout == 0 {
+		cfg.HandshakeTimeout = 5 * time.Second
+	}
+	sup, err := NewSupervisor(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +224,7 @@ func dialCONNECT(t *testing.T, proxyAddr string, secret []byte, target, early st
 func TestProxy(t *testing.T) {
 	reg := &Registry{}
 	secret := newSecret(t)
-	_, release, err := reg.Register(secret, "slot1", "job.example#1.0#1")
+	_, release, err := reg.Register(secret, "slot1", os.Getuid(), "job.example#1.0#1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +300,7 @@ func (c *notifyChild) Wait() error {
 func TestChildIdleExitAndRespawn(t *testing.T) {
 	reg := &Registry{}
 	secret := newSecret(t)
-	_, release, _ := reg.Register(secret, "slot1", "")
+	_, release, _ := reg.Register(secret, "slot1", os.Getuid(), "")
 	defer release()
 	h := &testHandler{reg: reg, names: map[string]string{"echo.test:7": echoServer(t)}}
 	cs := &countingSpawner{inner: UnconfinedSpawner(ChildConfig{IdleTimeout: 50 * time.Millisecond}), exited: make(chan struct{}, 4)}

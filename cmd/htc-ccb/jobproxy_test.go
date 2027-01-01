@@ -163,6 +163,7 @@ func TestMain(m *testing.M) {
 type refuseAll struct{}
 
 func (refuseAll) Check([]byte) jobproxy.Code { return jobproxy.CodeBadCredential }
+func (refuseAll) Owner([]byte) (int, bool)   { return 0, false }
 func (refuseAll) Connect(context.Context, jobproxy.Request) (jobproxy.Pending, jobproxy.Code) {
 	return nil, jobproxy.CodeBadCredential
 }

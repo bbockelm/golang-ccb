@@ -58,7 +58,7 @@ func echoHandler(t *testing.T) (*testHandler, []byte) {
 	t.Helper()
 	h := &testHandler{reg: &Registry{}, names: map[string]string{"echo.test:1": echoServer(t)}}
 	secret := newSecret(t)
-	if _, _, err := h.reg.Register(secret, "u", ""); err != nil {
+	if _, _, err := h.reg.Register(secret, "u", os.Getuid(), ""); err != nil {
 		t.Fatal(err)
 	}
 	return h, secret

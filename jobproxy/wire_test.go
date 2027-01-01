@@ -3,16 +3,20 @@ package jobproxy
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
 )
 
+// cl is a client address a frame may carry.
+var cl = netip.MustParseAddrPort("127.0.0.1:40000")
+
 func TestFrameRoundTrip(t *testing.T) {
 	frames := []Frame{
-		{Type: FrameCheck, ID: 1, Secret: []byte("s")},
-		{Type: FrameConnect, ID: 2, Proto: ProtoSOCKS5, Secret: bytes.Repeat([]byte("k"), MaxSecret), Host: "api.example.org", Port: 443},
-		{Type: FrameConnect, ID: 3, Proto: ProtoHTTP, Secret: []byte("x"), Host: "2001:db8::1", Port: 1},
+		{Type: FrameCheck, ID: 1, Secret: []byte("s"), Client: cl},
+		{Type: FrameConnect, ID: 2, Proto: ProtoSOCKS5, Secret: bytes.Repeat([]byte("k"), MaxSecret), Host: "api.example.org", Port: 443, Client: cl},
+		{Type: FrameConnect, ID: 3, Proto: ProtoHTTP, Secret: []byte("x"), Host: "2001:db8::1", Port: 1, Client: netip.MustParseAddrPort("[::1]:2")},
 		{Type: FrameHandoff, ID: 4, Early: []byte("hello")},
 		{Type: FrameHandoff, ID: 5, Early: bytes.Repeat([]byte{0}, MaxEarly)},
 		{Type: FrameAbandon, ID: 6},
@@ -50,16 +54,20 @@ func frameLen(b []byte) int { return 2 + int(b[0])<<8 + int(b[1]) }
 
 func TestFrameRefusals(t *testing.T) {
 	for name, f := range map[string]Frame{
-		"an empty secret":     {Type: FrameCheck, ID: 1},
-		"a long secret":       {Type: FrameCheck, ID: 1, Secret: bytes.Repeat([]byte("k"), MaxSecret+1)},
-		"port 0":              {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "h"},
-		"an empty host":       {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Port: 1},
-		"a host with a slash": {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "a/b", Port: 1},
-		"a host with a zone":  {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "fe80::1%eth0", Port: 1},
-		"an unknown protocol": {Type: FrameConnect, ID: 1, Proto: 9, Secret: []byte("k"), Host: "h", Port: 1},
+		"an empty secret":     {Type: FrameCheck, ID: 1, Client: cl},
+		"a long secret":       {Type: FrameCheck, ID: 1, Secret: bytes.Repeat([]byte("k"), MaxSecret+1), Client: cl},
+		"port 0":              {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "h", Client: cl},
+		"an empty host":       {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Port: 1, Client: cl},
+		"a host with a slash": {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "a/b", Port: 1, Client: cl},
+		"a host with a zone":  {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "fe80::1%eth0", Port: 1, Client: cl},
+		"an unknown protocol": {Type: FrameConnect, ID: 1, Proto: 9, Secret: []byte("k"), Host: "h", Port: 1, Client: cl},
 		"too much early data": {Type: FrameHandoff, ID: 1, Early: make([]byte, MaxEarly+1)},
 		"an unknown code":     {Type: FrameResult, ID: 1, Code: 99},
 		"an unknown type":     {Type: 0x7f, ID: 1},
+		"no client":           {Type: FrameCheck, ID: 1, Secret: []byte("k")},
+		"a client off loopback": {Type: FrameConnect, ID: 1, Proto: ProtoHTTP, Secret: []byte("k"), Host: "h", Port: 1,
+			Client: netip.MustParseAddrPort("192.0.2.1:5")},
+		"a client on port 0": {Type: FrameCheck, ID: 1, Secret: []byte("k"), Client: netip.MustParseAddrPort("127.0.0.1:0")},
 	} {
 		if _, err := AppendFrame(nil, f); !errors.Is(err, errFrame) {
 			t.Errorf("%s: encoded (%v)", name, err)
@@ -72,6 +80,7 @@ func TestFrameRefusals(t *testing.T) {
 		"a trailing byte":     {0, 6, FrameAbandon, 0, 0, 0, 1, 9},
 		"a short string":      {0, 7, FrameCheck, 0, 0, 0, 1, 5, 'a'},
 		"result without code": {0, 5, FrameResult, 0, 0, 0, 1},
+		"an address of 5":     {0, 14, FrameCheck, 0, 0, 0, 1, 1, 'a', 5, 127, 0, 0, 1, 1, 0, 1},
 	} {
 		if _, _, err := DecodeFrame(b); !errors.Is(err, errFrame) {
 			t.Errorf("%s: decoded (%v)", name, err)
@@ -96,8 +105,8 @@ func TestValidHost(t *testing.T) {
 // how it was sent.
 func FuzzDecodeFrame(f *testing.F) {
 	for _, fr := range []Frame{
-		{Type: FrameCheck, ID: 1, Secret: []byte("secret")},
-		{Type: FrameConnect, ID: 2, Proto: ProtoSOCKS5, Secret: []byte("k"), Host: "example.org", Port: 443},
+		{Type: FrameCheck, ID: 1, Secret: []byte("secret"), Client: cl},
+		{Type: FrameConnect, ID: 2, Proto: ProtoSOCKS5, Secret: []byte("k"), Host: "example.org", Port: 443, Client: cl},
 		{Type: FrameHandoff, ID: 3, Early: []byte("GET /")},
 		{Type: FrameAbandon, ID: 4},
 		{Type: FrameResult, ID: 5, Code: CodeOK},

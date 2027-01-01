@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os/user"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +46,12 @@ type JobProxyConfig struct {
 	// too. Empty is the broker's FS_LOCAL_DIR (Security.FSLocalDir), or
 	// /tmp.
 	FSDir string
+
+	// SkipOwnerCheck accepts a client whatever account owns its connection.
+	// Otherwise a client must connect from the account that registered its
+	// secret, which the broker checks where it can (jobproxy.SocketOwner)
+	// and refuses where it cannot.
+	SkipOwnerCheck bool
 
 	// HandshakeTimeout bounds a client's handshake with the child and the
 	// wait for its handoff. Zero is jobproxy.DefaultHandshakeTimeout.
@@ -146,6 +154,7 @@ func (s *Server) newJobProxy(cfg JobProxyConfig) (*jobProxy, error) {
 		Spawn:            cfg.Spawn,
 		HandshakeTimeout: cfg.HandshakeTimeout,
 		AuthFailures:     rate.NewLimiter(rate.Limit(cfg.AuthFailures.PerSecond), cfg.AuthFailures.opBurst()),
+		SkipOwnerCheck:   cfg.SkipOwnerCheck,
 		Logger:           jp.log,
 	})
 	if err != nil {
@@ -258,7 +267,12 @@ func (s *Server) handleJobProxyRegister(ctx context.Context, c *cedarserver.Conn
 			"account", account, "length", len(jobID))
 		return s.replyFailure(ctx, c, "GlobalJobId must be printable ASCII, without spaces, of at most 256 bytes")
 	}
-	cred, release, err := jp.registry.Register([]byte(ccb.AdString(ad, registration.AttrSecret)), account, jobID)
+	uid, err := accountUID(account)
+	if err != nil {
+		s.log.Warn("job proxy registration refused: the account has no user id", "account", account, "error", err)
+		return s.replyFailure(ctx, c, "account "+account+" has no user id on this host")
+	}
+	cred, release, err := jp.registry.Register([]byte(ccb.AdString(ad, registration.AttrSecret)), account, uid, jobID)
 	if err != nil {
 		s.log.Warn("job proxy registration refused", "account", account, "job", jobID, "error", err)
 		return s.replyFailure(ctx, c, err.Error())
@@ -280,6 +294,15 @@ func (s *Server) handleJobProxyRegister(ctx context.Context, c *cedarserver.Conn
 	_, _ = conn.Read(make([]byte, 1))
 	jp.log.Info("job proxy registration closed", "account", account, "job", cred.JobID)
 	return nil
+}
+
+// accountUID is the user id of a local account.
+func accountUID(account string) (int, error) {
+	u, err := user.Lookup(account)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(u.Uid)
 }
 
 // validJobID reports whether id, a GlobalJobId a wrapper sent, may be logged
@@ -357,6 +380,14 @@ func (jp *jobProxy) Check(secret []byte) jobproxy.Code {
 		return jobproxy.CodeBadCredential
 	}
 	return jobproxy.CodeOK
+}
+
+// Owner implements jobproxy.Handler.
+func (jp *jobProxy) Owner(secret []byte) (int, bool) {
+	if c := jp.registry.Lookup(secret); c != nil {
+		return c.UID, true
+	}
+	return 0, false
 }
 
 // jobName is the name a credential's connections go to the exit under.
