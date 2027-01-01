@@ -266,3 +266,18 @@ func (h *countingHandler) Connect(ctx context.Context, r Request) (Pending, Code
 	}
 	return p, code
 }
+
+// pcbOwner reads what the kernel gives it: nothing in it may make it panic,
+// and it finds an owner only for a socket with the addresses asked for.
+func FuzzPCBOwner(f *testing.F) {
+	client := netip.MustParseAddrPort("127.0.0.1:50000")
+	server := netip.MustParseAddrPort("127.0.0.1:3128")
+	f.Add(pcbFixture(pcbSocket{pcb: 1, local: client, remote: server, uid: 7, proto: ipprotoTCP}))
+	f.Add(pcbFixture())
+	f.Fuzz(func(t *testing.T, b []byte) {
+		_, _ = pcbOwner(b, client, server)
+		if len(b) >= inetDiagMsgLen {
+			_, _ = inetDiagOwner(b, client, server)
+		}
+	})
+}

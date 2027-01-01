@@ -63,7 +63,7 @@ func SocketOwner(client, server netip.AddrPort) (int, error) {
 					return 0, fmt.Errorf("%w: a short sock_diag error", errOwner)
 				}
 				if e := int32(ne.Uint32(m.Data)); e != 0 { //nolint:gosec // an errno
-					return 0, fmt.Errorf("%w: sock_diag: %v", errOwner, syscall.Errno(-e))
+					return 0, fmt.Errorf("%w: sock_diag: %v", errOwner, syscall.Errno(-e)) //nolint:errorlint // one wrapped error
 				}
 				return 0, fmt.Errorf("%w: sock_diag found no socket", errOwner)
 			case unix.SOCK_DIAG_BY_FAMILY:

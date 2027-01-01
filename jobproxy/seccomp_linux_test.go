@@ -31,6 +31,8 @@ func syscallProbe() map[string]string {
 		"sendto":           errOf(unix.Syscall6(unix.SYS_SENDTO, ^uintptr(0), 0, 0, 0, 0, 0)),
 		"kill other":       errOf(unix.Syscall(unix.SYS_KILL, nobody, 0, 0)),
 		"kill self":        errOf(unix.Syscall(unix.SYS_KILL, self, 0, 0)),
+		"kill parent":      errOf(unix.Syscall(unix.SYS_KILL, uintptr(os.Getppid()), 0, 0)),
+		"unix socket":      errOf(unix.Syscall(unix.SYS_SOCKET, unix.AF_UNIX, unix.SOCK_STREAM, 0)),
 		"tgkill other":     errOf(unix.Syscall(unix.SYS_TGKILL, nobody, nobody, 0)),
 		"ptrace":           errOf(unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_PEEKDATA, nobody, 0, 0, 0, 0)),
 		"io_uring_setup":   errOf(unix.Syscall(unix.SYS_IO_URING_SETUP, 0, 0, 0)),
@@ -42,7 +44,7 @@ func checkSyscallProbe(t *testing.T, got map[string]string) {
 	eperm := unix.EPERM.Error()
 	for call, want := range map[string]string{
 		"socket": eperm, "connect": eperm, "sendto addressed": eperm,
-		"sendto": unix.EBADF.Error(), "kill other": eperm, "kill self": "",
+		"sendto": unix.EBADF.Error(), "kill other": eperm, "kill self": "", "kill parent": eperm, "unix socket": eperm,
 		"tgkill other": eperm, "ptrace": eperm, "io_uring_setup": eperm,
 	} {
 		if got[call] != want {

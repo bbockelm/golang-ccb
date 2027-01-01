@@ -66,7 +66,7 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 	default:
 		return nil, fmt.Errorf("no seccomp filter for %s", runtime.GOARCH)
 	}
-	deny := uint32(unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM))
+	deny := unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 	allow := uint32(unix.SECCOMP_RET_ALLOW)
 	f := []unix.SockFilter{
 		bpfLoad(offArch),
