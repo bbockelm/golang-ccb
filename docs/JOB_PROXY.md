@@ -54,7 +54,9 @@ privileges, no tun device and no Docker, and carries TCP only.
    password is the secret; the username is not checked. A connection has 2
    seconds to send its first byte and `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` for its
    request. The child parses up to 1024 connections at once; when full, it
-   closes the oldest that has not yet presented a secret.
+   closes the oldest whose secret the broker has not accepted. Up to
+   `CCB_JOB_PROXY_MAX_STREAMS_PER_JOB` connections per accepted secret are
+   kept. A wrong secret is refused at once.
 6. For each request the child sends the broker the secret, host and port over
    the socket pair (§4). The broker checks the secret and the limits, and opens
    a stream for `vpn+name://HOST:PORT` on the jobs' carrier. On success the
@@ -217,7 +219,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_FS_DIR` | the directory `FS` authentication of a registration makes its marker in. Unset, `FS_LOCAL_DIR`, else `$(LOCAL_DIR)/job_proxy_fs`. The broker makes it world-writable with the sticky bit. It must not be under a `MOUNT_UNDER_SCRATCH` entry: the wrapper must see it as the broker does |
 | `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
 | `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |
-| `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | failed secrets answered at once per second (5, burst 20); past it each waits its turn, up to the handshake timeout |
+| `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | refused secrets per second (5, burst 20) past which a warning is logged |
 
 `DEDICATED_EXECUTE_ACCOUNT_REGEXP` and `SLOT<N>_USER` are the default because
 they name the accounts HTCondor runs jobs as on that machine, and so the

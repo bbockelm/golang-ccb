@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"github.com/bbockelm/golang-ccb/internal/seldom"
 )
 
 // Handler is what the broker does for the child's requests. Its methods are
@@ -62,8 +64,10 @@ type SupervisorConfig struct {
 	// client over, and how long a write to the child may block: a child that
 	// does not read its answers for that long is ended.
 	HandshakeTimeout time.Duration
-	// AuthFailures paces answers to bad credentials: past its rate, each
-	// waits its turn, up to HandshakeTimeout. Nil does not pace them.
+	// AuthFailures is the rate of refused secrets and connection owners
+	// past which the broker logs a warning. Refusals are answered at once:
+	// a secret is 256 bits, and an answer held back would hold a handshake
+	// slot in the child. Nil logs none.
 	AuthFailures *rate.Limiter
 	// Owner finds the account that owns a client's connection. Nil is
 	// SocketOwner, on the platforms that have it. Every request and every
@@ -87,6 +91,8 @@ type Supervisor struct {
 
 	mu      sync.Mutex
 	spawned int
+
+	failures seldom.Log
 }
 
 // maxInFlight bounds a child's requests the broker has not answered or whose
@@ -356,15 +362,17 @@ func (ss *session) dispatch(f Frame, fd int, wg *sync.WaitGroup) error {
 		}
 		go w.p.Relay(client, f.Early)
 	case FrameAbandon:
-		if w := ss.take(f.ID); w != nil {
-			w.p.Abandon()
-			return nil
-		}
-		// The child gave up on a request still being answered.
+		// Under one lock: answer moves a request from working to pending
+		// under the same lock, so one of the two is found.
 		ss.mu.Lock()
+		w := ss.takeLocked(f.ID)
 		cancel := ss.working[f.ID]
 		ss.mu.Unlock()
-		if cancel != nil {
+		switch {
+		case w != nil:
+			w.p.Abandon()
+		case cancel != nil:
+			// The child gave up on a request still being answered.
 			cancel()
 		}
 	default:
@@ -387,7 +395,7 @@ func (ss *session) answer(ctx context.Context, f Frame) {
 		code = h.Check(f.Secret)
 	default:
 		p, code = h.Connect(ctx, Request{Proto: f.Proto, Secret: f.Secret, Host: f.Host, Port: f.Port, Client: f.Client})
-		if p != nil && (code != CodeOK || ctx.Err() != nil) {
+		if p != nil && code != CodeOK {
 			p.Abandon()
 			p = nil
 		}
@@ -396,12 +404,23 @@ func (ss *session) answer(ctx context.Context, f Frame) {
 		}
 	}
 	if code == CodeBadCredential {
-		ss.s.pace(ctx)
+		ss.s.countFailure()
 	}
 	ss.mu.Lock()
+	// Whether the child gave up, or the session ended, is read under the
+	// lock FrameAbandon takes, and before the cancel below ends ctx.
+	gaveUp := ctx.Err() != nil
 	if cancel := ss.working[f.ID]; cancel != nil {
 		cancel()
 		delete(ss.working, f.ID)
+	}
+	if p != nil && gaveUp {
+		// Release it now rather than park it.
+		ss.mu.Unlock()
+		p.Abandon()
+		p = nil
+		code = CodeFailed
+		ss.mu.Lock()
 	}
 	if p != nil {
 		id := f.ID
@@ -429,6 +448,10 @@ func (ss *session) answer(ctx context.Context, f Frame) {
 func (ss *session) take(id uint32) *waiting {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
+	return ss.takeLocked(id)
+}
+
+func (ss *session) takeLocked(id uint32) *waiting {
 	w := ss.pending[id]
 	if w != nil {
 		w.timer.Stop()
@@ -478,36 +501,11 @@ func (s *Supervisor) ownedBy(uid int, client netip.AddrPort) bool {
 	return true
 }
 
-// countFailure counts a refusal against AuthFailures without waiting.
+// countFailure counts a refusal against AuthFailures, and past its rate
+// logs a warning, seldom.
 func (s *Supervisor) countFailure() {
-	if s.cfg.AuthFailures != nil {
-		s.cfg.AuthFailures.Allow()
-	}
-}
-
-// pace holds the answer to a bad credential past the rate of AuthFailures.
-func (s *Supervisor) pace(ctx context.Context) {
-	lim := s.cfg.AuthFailures
-	if lim == nil {
-		return
-	}
-	r := lim.Reserve()
-	if !r.OK() {
-		return
-	}
-	d := r.Delay()
-	if d <= 0 {
-		return
-	}
-	if d > s.cfg.HandshakeTimeout {
-		r.Cancel()
-		d = s.cfg.HandshakeTimeout
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-	case <-ctx.Done():
+	if s.cfg.AuthFailures != nil && !s.cfg.AuthFailures.Allow() {
+		s.failures.Warn(s.cfg.Logger, "job proxy refusals are past CCB_JOB_PROXY_AUTH_FAILURE_RATE")
 	}
 }
 

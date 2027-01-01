@@ -341,3 +341,43 @@ func TestHandoffOfAnotherClientEndsTheChild(t *testing.T) {
 		t.Errorf("the child was ended %d times", kills.Load())
 	}
 }
+
+// signalled is a Pending that closes abandoned when it is abandoned.
+type signalled struct{ abandoned chan struct{} }
+
+func (p signalled) Relay(c net.Conn, _ []byte) { _ = c.Close() }
+func (p signalled) Abandon()                   { close(p.abandoned) }
+
+// A destination reached after the child gave up on its request is released
+// at once, not held until the handshake timeout.
+func TestDestinationReachedAfterAbandonIsReleased(t *testing.T) {
+	p := signalled{abandoned: make(chan struct{})}
+	entered := make(chan struct{})
+	h := funcHandler{
+		check: func([]byte) Code { return CodeOK },
+		connect: func(ctx context.Context, _ Request) (Pending, Code) {
+			close(entered)
+			<-ctx.Done()
+			return p, CodeOK // reached all the same
+		},
+	}
+	released := make(chan struct{})
+	spawn, _ := scriptedChild(func(ctrl *net.UnixConn, _ net.Listener) {
+		sendFrame(t, ctrl, Frame{Type: FrameConnect, ID: 1, Proto: ProtoSOCKS5, Secret: testSecret, Host: "x.test", Port: 1, Client: cl}, -1)
+		<-entered
+		sendFrame(t, ctrl, Frame{Type: FrameAbandon, ID: 1}, -1)
+		<-released
+	})
+	sup, _ := supervised(t, h, spawn, time.Hour)
+	done := make(chan error, 1)
+	go func() { done <- sup.runChild(t.Context()) }()
+	select {
+	case <-p.abandoned:
+	case <-time.After(20 * time.Second):
+		t.Error("the destination was not released while the child lived")
+	}
+	close(released)
+	if err := <-done; err != nil {
+		t.Errorf("serving the child: %v", err)
+	}
+}

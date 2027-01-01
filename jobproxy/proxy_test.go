@@ -185,13 +185,30 @@ func echoes(t *testing.T, c net.Conn, msg string) {
 	}
 }
 
+// deadlineDialer dials TCP connections that give up 20 seconds on.
+type deadlineDialer struct{}
+
+func (deadlineDialer) Dial(network, addr string) (net.Conn, error) {
+	c, err := net.DialTimeout(network, addr, 20*time.Second)
+	if err == nil {
+		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	}
+	return c, err
+}
+
+// dialSOCKS connects to target through the proxy, giving up after 20
+// seconds.
 func dialSOCKS(t *testing.T, proxyAddr string, secret []byte, target string) (net.Conn, error) {
 	t.Helper()
-	d, err := proxy.SOCKS5("tcp", proxyAddr, &proxy.Auth{User: "job", Password: string(secret)}, proxy.Direct)
+	d, err := proxy.SOCKS5("tcp", proxyAddr, &proxy.Auth{User: "job", Password: string(secret)}, deadlineDialer{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d.Dial("tcp", target)
+	c, err := d.Dial("tcp", target)
+	if err == nil {
+		_ = c.SetDeadline(time.Time{})
+	}
+	return c, err
 }
 
 // dialCONNECT asks for target with HTTP CONNECT and returns the status line.
@@ -331,29 +348,20 @@ func TestChildIdleExitAndRespawn(t *testing.T) {
 	}
 }
 
-// Past the rate of failures, a bad secret's answer waits.
-func TestAuthFailuresPaced(t *testing.T) {
+// A bad secret is answered at once, past the rate of failures too: an
+// answer held back would hold a handshake slot.
+func TestBadSecretsAnsweredAtOnce(t *testing.T) {
 	h := &testHandler{reg: &Registry{}, names: map[string]string{}}
 	lim := rate.NewLimiter(rate.Every(time.Hour), 1)
 	_, addr := proxyUnder(t, h, UnconfinedSpawner(ChildConfig{IdleTimeout: time.Hour}), lim)
-	if _, status := dialCONNECT(t, addr, []byte("a"), "x.test:1", ""); !strings.Contains(status, " 407 ") {
-		t.Fatalf("first failure: %q", status)
-	}
-	c, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
-	fmt.Fprintf(c, "CONNECT x.test:1 HTTP/1.1\r\nProxy-Authorization: %s\r\n\r\n", basic("job", "b"))
-	_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("the second failure was answered at once: %d, %v", n, err)
-	}
-	// It is answered once the handshake's time is up.
-	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
-	status, err := bufio.NewReader(c).ReadString('\n')
-	if err != nil || !strings.Contains(status, " 407 ") {
-		t.Errorf("the second failure: %q, %v", status, err)
+	for i := range 3 {
+		start := time.Now()
+		if _, status := dialCONNECT(t, addr, []byte("a"), "x.test:1", ""); !strings.Contains(status, " 407 ") {
+			t.Fatalf("failure %d: %q", i, status)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("failure %d was answered after %v", i, d)
+		}
 	}
 }
 

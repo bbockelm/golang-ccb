@@ -29,7 +29,9 @@ type ChildOptions struct {
 	RequireConfinement bool
 	IdleTimeout        time.Duration
 	HandshakeTimeout   time.Duration
-	Logger             *slog.Logger
+	// MaxAuthenticatedPerSecret is ChildConfig's.
+	MaxAuthenticatedPerSecret int
+	Logger                    *slog.Logger
 }
 
 // RunChildProcess is the body of a child process started by ExecSpawner: it
@@ -79,7 +81,7 @@ func RunChildProcess(ctx context.Context, opts ChildOptions) error {
 		log.Warn("job proxy child runs unconfined", "error", err)
 	}
 	return RunChild(ctx, ChildConfig{Listener: ln, Control: ctrl, IdleTimeout: opts.IdleTimeout,
-		HandshakeTimeout: opts.HandshakeTimeout, Logger: log})
+		HandshakeTimeout: opts.HandshakeTimeout, MaxAuthenticatedPerSecret: opts.MaxAuthenticatedPerSecret, Logger: log})
 }
 
 // ExecSpawner starts children by running path with args, with no environment

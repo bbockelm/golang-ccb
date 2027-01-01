@@ -68,8 +68,9 @@ type JobProxyConfig struct {
 	// credential's connections and all of them. Zero is none.
 	BandwidthPerJob Rate
 	BandwidthTotal  Rate
-	// AuthFailures paces answers to unknown credentials beyond this rate.
-	// Zero is 5 a second, with a burst of 20.
+	// AuthFailures is the rate of refused credentials past which a warning
+	// is logged; refusals are answered at once. Zero is 5 a second, with a
+	// burst of 20.
 	AuthFailures Rate
 
 	// NextHop, if set, is where jobs' connections go in place of the

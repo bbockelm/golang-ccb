@@ -24,6 +24,9 @@ const (
 	DefaultPreAuthTimeout = 2 * time.Second
 	// DefaultMaxHandshakes is how many connections a child parses at once.
 	DefaultMaxHandshakes = 1024
+	// DefaultMaxAuthenticatedPerSecret is the broker's default cap on one
+	// job's connections, CCB_JOB_PROXY_MAX_STREAMS_PER_JOB.
+	DefaultMaxAuthenticatedPerSecret = 64
 )
 
 // ChildConfig is what RunChild needs.
@@ -40,10 +43,14 @@ type ChildConfig struct {
 	// PreAuthTimeout bounds the wait for a connection's first byte.
 	PreAuthTimeout time.Duration
 	// MaxHandshakes bounds the connections being parsed at once. When it is
-	// reached, the oldest connection that has not yet presented a
-	// credential is closed to make room.
+	// reached, the oldest connection whose secret the broker has not
+	// accepted is closed to make room.
 	MaxHandshakes int
-	Logger        *slog.Logger
+	// MaxAuthenticatedPerSecret bounds the connections of one secret that,
+	// accepted and still in their handshakes, may not be evicted. Zero is
+	// DefaultMaxAuthenticatedPerSecret.
+	MaxAuthenticatedPerSecret int
+	Logger                    *slog.Logger
 }
 
 func (c *ChildConfig) defaults() {
@@ -55,6 +62,9 @@ func (c *ChildConfig) defaults() {
 	}
 	if c.PreAuthTimeout <= 0 || c.PreAuthTimeout > c.HandshakeTimeout {
 		c.PreAuthTimeout = min(DefaultPreAuthTimeout, c.HandshakeTimeout)
+	}
+	if c.MaxAuthenticatedPerSecret <= 0 {
+		c.MaxAuthenticatedPerSecret = DefaultMaxAuthenticatedPerSecret
 	}
 	if c.MaxHandshakes <= 0 {
 		c.MaxHandshakes = DefaultMaxHandshakes
@@ -80,7 +90,7 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 	cfg.defaults()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &child{cfg: cfg, pending: map[uint32]chan Code{}, fresh: list.New()}
+	c := &child{cfg: cfg, pending: map[uint32]chan Code{}, fresh: list.New(), authed: map[string]int{}}
 	defer func() { _ = cfg.Listener.Close() }()
 
 	readErr := make(chan error, 1)
@@ -117,7 +127,7 @@ func RunChild(ctx context.Context, cfg ChildConfig) error {
 			case accepted <- in:
 			case <-ctx.Done():
 				in.cancel()
-				c.authenticating(in.fresh)
+				c.unlist(in.fresh)
 				_ = conn.Close()
 				return
 			}
@@ -200,14 +210,15 @@ type child struct {
 	pending map[uint32]chan Code
 	closed  bool
 
-	// fresh holds the cancel funcs of connections that have not yet asked
-	// the broker anything, oldest first.
+	// fresh holds the cancel funcs of connections whose secret the broker
+	// has not accepted, oldest first: those that may be evicted.
 	freshMu sync.Mutex
 	fresh   *list.List
+	authed  map[string]int // connections in their handshakes per accepted secret
 }
 
-// evictOldest ends the oldest connection that has not presented a
-// credential, if there is one.
+// evictOldest ends the oldest connection whose secret the broker has not
+// accepted, if there is one.
 func (c *child) evictOldest() {
 	c.freshMu.Lock()
 	e := c.fresh.Front()
@@ -220,8 +231,8 @@ func (c *child) evictOldest() {
 	}
 }
 
-// authenticating takes e off the list of connections that may be evicted.
-func (c *child) authenticating(e *list.Element) {
+// unlist takes e off the list of connections that may be evicted.
+func (c *child) unlist(e *list.Element) {
 	c.freshMu.Lock()
 	c.fresh.Remove(e) // a no-op once it is off the list
 	c.freshMu.Unlock()
@@ -345,7 +356,7 @@ func (c *child) handle(in *incoming) {
 	conn, hctx, e, start := in.conn, in.ctx, in.fresh, in.start
 	defer func() { _ = conn.Close() }()
 	defer in.cancel()
-	defer c.authenticating(e)
+	defer c.unlist(e)
 	_ = conn.SetDeadline(start.Add(c.cfg.PreAuthTimeout))
 	stop := context.AfterFunc(hctx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stop()
@@ -360,6 +371,7 @@ func (c *child) handle(in *incoming) {
 	}
 	_ = conn.SetDeadline(start.Add(c.cfg.HandshakeTimeout))
 	a := &connAsker{c: c, ctx: hctx, fresh: e, client: clientAddr(conn)}
+	defer a.done()
 	var ok bool
 	if first[0] == socksVersion {
 		ok, err = serveSOCKS5(br, conn, a)
@@ -407,6 +419,7 @@ type connAsker struct {
 	c         *child
 	ctx       context.Context
 	fresh     *list.Element
+	secret    string         // the accepted secret, once it counts against MaxAuthenticatedPerSecret
 	client    netip.AddrPort // the client's address, which the broker checks the owner of
 	connectID uint32
 }
@@ -420,14 +433,50 @@ func clientAddr(conn net.Conn) netip.AddrPort {
 }
 
 func (a *connAsker) check(secret []byte) Code {
-	a.c.authenticating(a.fresh)
 	_, code := a.c.ask(a.ctx, Frame{Type: FrameCheck, Secret: secret, Client: a.client})
+	if code == CodeOK {
+		a.authenticated(secret)
+	}
 	return code
 }
 
 func (a *connAsker) connect(r Request) Code {
-	a.c.authenticating(a.fresh)
 	id, code := a.c.ask(a.ctx, Frame{Type: FrameConnect, Proto: r.Proto, Secret: r.Secret, Host: r.Host, Port: r.Port, Client: a.client})
 	a.connectID = id
+	if code == CodeOK {
+		a.authenticated(r.Secret)
+	}
 	return code
+}
+
+// authenticated takes the connection off the list of those that may be
+// evicted, now that the broker has accepted its secret, unless that secret
+// already holds MaxAuthenticatedPerSecret connections in their handshakes.
+func (a *connAsker) authenticated(secret []byte) {
+	if a.secret != "" {
+		return
+	}
+	c := a.c
+	key := string(secret)
+	c.freshMu.Lock()
+	defer c.freshMu.Unlock()
+	if c.authed[key] >= c.cfg.MaxAuthenticatedPerSecret {
+		return
+	}
+	c.authed[key]++
+	a.secret = key
+	c.fresh.Remove(a.fresh)
+}
+
+// done releases what the connection held among the authenticated.
+func (a *connAsker) done() {
+	if a.secret == "" {
+		return
+	}
+	c := a.c
+	c.freshMu.Lock()
+	if c.authed[a.secret]--; c.authed[a.secret] <= 0 {
+		delete(c.authed, a.secret)
+	}
+	c.freshMu.Unlock()
 }

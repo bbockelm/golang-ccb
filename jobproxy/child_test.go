@@ -1,13 +1,17 @@
 package jobproxy
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // silent opens n connections to addr that send nothing.
@@ -125,5 +129,136 @@ func TestPreAuthTimeout(t *testing.T) {
 	_ = started.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := started.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("a connection that began its request: %v", err)
+	}
+}
+
+// socksAuth opens a SOCKS5 connection and authenticates with secret, and
+// returns the connection and the server's answer to the authentication.
+func socksAuth(t *testing.T, addr string, secret []byte) (net.Conn, byte) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	msg := append([]byte{5, 1, 2, 1, 3, 'j', 'o', 'b', byte(len(secret))}, secret...)
+	if _, err := c.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(c, reply); err != nil {
+		return c, 0xff
+	}
+	return c, reply[3]
+}
+
+// askSOCKS finishes a SOCKS5 request on an authenticated connection.
+func askSOCKS(t *testing.T, c net.Conn, host string, port uint16) error {
+	t.Helper()
+	req := append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := c.Write(req); err != nil {
+		return err
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(c, reply); err != nil {
+		return err
+	}
+	if reply[1] != 0 {
+		return fmt.Errorf("reply %#x", reply[1])
+	}
+	_ = c.SetDeadline(time.Time{})
+	return nil
+}
+
+// A connection whose secret the broker accepted is not evicted, however
+// many connections that send nothing arrive after it.
+func TestAcceptedConnectionSurvivesEviction(t *testing.T) {
+	const max = 8
+	h, secret := echoHandler(t)
+	_, addr := proxyUnder(t, h, UnconfinedSpawner(ChildConfig{IdleTimeout: time.Hour,
+		HandshakeTimeout: time.Hour, PreAuthTimeout: time.Hour, MaxHandshakes: max}), nil)
+	c, code := socksAuth(t, addr, secret)
+	if code != 0 {
+		t.Fatalf("authentication: %#x", code)
+	}
+	quiet := silent(t, addr, 4*max)
+	// Each arrival past the cap evicted an older silent one.
+	if !closedByProxy(quiet[0]) {
+		t.Fatal("no eviction happened")
+	}
+	if err := askSOCKS(t, c, "echo.test", 1); err != nil {
+		t.Fatalf("the accepted connection after the flood: %v", err)
+	}
+	echoes(t, c, "still here")
+}
+
+// Connections that present a wrong secret are answered at once and free
+// their slots: a flood of them does not hold up a client with a good one.
+func TestWrongSecretsDoNotHoldSlots(t *testing.T) {
+	const max = 8
+	h, secret := echoHandler(t)
+	lim := rate.NewLimiter(rate.Every(time.Hour), 1)
+	_, addr := proxyUnder(t, h, UnconfinedSpawner(ChildConfig{IdleTimeout: time.Hour,
+		HandshakeTimeout: time.Hour, PreAuthTimeout: time.Hour, MaxHandshakes: max}), lim)
+	wrong := bytes.Repeat([]byte("0"), len(secret))
+	var held []net.Conn
+	for range 4 * max {
+		c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		_, _ = c.Write(append([]byte{5, 1, 2, 1, 3, 'j', 'o', 'b', byte(len(wrong))}, wrong...))
+		held = append(held, c)
+	}
+	// Each is refused, none evicted for want of a slot.
+	for i, c := range held {
+		_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		reply, err := io.ReadAll(c)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("wrong secret %d: its connection is still open", i)
+		}
+		if !bytes.Equal(reply, []byte{5, 2, 1, 1}) {
+			t.Errorf("wrong secret %d: reply %v", i, reply)
+		}
+	}
+	start := time.Now()
+	c, err := dialSOCKS(t, addr, secret, "echo.test:1")
+	if err != nil {
+		t.Fatalf("a good secret after the flood: %v", err)
+	}
+	echoes(t, c, "through")
+	_ = c.Close()
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("a good secret waited %v", d)
+	}
+}
+
+// At most MaxAuthenticatedPerSecret connections of one secret are kept
+// from eviction.
+func TestAcceptedConnectionsPerSecretAreBounded(t *testing.T) {
+	const max = 8
+	h, secret := echoHandler(t)
+	_, addr := proxyUnder(t, h, UnconfinedSpawner(ChildConfig{IdleTimeout: time.Hour,
+		HandshakeTimeout: time.Hour, PreAuthTimeout: time.Hour, MaxHandshakes: max, MaxAuthenticatedPerSecret: 2}), nil)
+	var conns []net.Conn
+	for i := range 3 {
+		c, code := socksAuth(t, addr, secret)
+		if code != 0 {
+			t.Fatalf("authentication %d: %#x", i, code)
+		}
+		conns = append(conns, c)
+	}
+	// The third is evictable: max silent arrivals push it out.
+	silent(t, addr, max)
+	if !closedByProxy(conns[2]) {
+		t.Error("the third accepted connection of one secret was kept")
+	}
+	for i, c := range conns[:2] {
+		if err := askSOCKS(t, c, "echo.test", 1); err != nil {
+			t.Errorf("accepted connection %d: %v", i, err)
+		}
 	}
 }

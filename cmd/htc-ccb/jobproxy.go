@@ -40,6 +40,7 @@ func runJobProxyChild(args []string) error {
 	idle := fs.Duration("idle", jobproxy.DefaultIdleTimeout, "exit after this long with no connection")
 	handshake := fs.Duration("handshake", jobproxy.DefaultHandshakeTimeout, "how long a client has for its handshake")
 	require := fs.Bool("require-confinement", true, "refuse to serve without Landlock or Seatbelt")
+	perJob := fs.Int("per-job", jobproxy.DefaultMaxAuthenticatedPerSecret, "connections of one secret in their handshakes kept when the child is full")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -48,7 +49,7 @@ func runJobProxyChild(args []string) error {
 	defer stop()
 	return jobproxy.RunChildProcess(ctx, jobproxy.ChildOptions{
 		UID: *uid, GID: *gid, RequireConfinement: *require,
-		IdleTimeout: *idle, HandshakeTimeout: *handshake, Logger: log,
+		IdleTimeout: *idle, HandshakeTimeout: *handshake, MaxAuthenticatedPerSecret: *perJob, Logger: log,
 	})
 }
 
@@ -158,6 +159,10 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 	if handshake <= 0 {
 		handshake = jobproxy.DefaultHandshakeTimeout
 	}
+	perJob := jc.MaxStreamsPerJob
+	if perJob <= 0 {
+		perJob = jobproxy.DefaultMaxAuthenticatedPerSecret
+	}
 	uid, gid, err := jobProxyChildIdentity(cfg)
 	if err != nil {
 		return nil, err
@@ -170,6 +175,7 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 	args := []string{jobProxyChildCommand,
 		"-uid", strconv.Itoa(uid), "-gid", strconv.Itoa(gid),
 		"-idle", idle.String(), "-handshake", handshake.String(),
+		"-per-job", strconv.Itoa(perJob),
 		"-require-confinement=" + strconv.FormatBool(require)}
 	jc.Spawn = jobproxy.ExecSpawner(self, args, []string{}, slogger.With("for", "job proxy"))
 	log.Info(logging.DestinationGeneral, "job proxy configured", "listen", sock.ln.Addr().String(),
