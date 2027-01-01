@@ -6,4 +6,8 @@ import "testing"
 
 func syscallProbe() map[string]string { return nil }
 
+func fastOpenSetUp() func(string) map[string]string {
+	return func(string) map[string]string { return nil }
+}
+
 func checkSyscallProbe(*testing.T, map[string]string) {}

@@ -102,9 +102,14 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   and outgoing connections: Landlock on Linux, `sandbox_init` with a deny-all
   profile on macOS. Landlock also keeps it from tracing the broker. On Linux
   amd64 and arm64 a seccomp filter also refuses `socket`, `socketpair`,
-  `connect`, `bind`, `sendto` with an address, `sendmmsg`, `ptrace`,
-  `process_vm_readv`/`writev`, `pidfd_getfd`, `pidfd_send_signal`, `tkill`,
-  signal queueing, `io_uring`, and `kill` and `tgkill` to other processes. A
+  `connect`, `bind`, `sendto` with an address, `sendto` and `sendmsg` with
+  `MSG_FASTOPEN`, `setsockopt(TCP_FASTOPEN_CONNECT)`, `shutdown` other than
+  `SHUT_WR`, `sendmmsg`, `ptrace`, `process_vm_readv`/`writev`,
+  `process_madvise`, `pidfd_getfd`, `pidfd_send_signal`, `tkill`, signal
+  queueing, `io_uring`, `kill` and `tgkill` to other processes, `unshare`,
+  `setns`, `clone` with a `CLONE_NEW*` flag, the mount calls, `pivot_root`,
+  `chroot`, file handles, keys, `bpf`, `perf_event_open`, `userfaultfd`,
+  `kexec` and modules; `clone3` fails with `ENOSYS`. A
   broker not run as root cannot clear its supplementary groups; the child keeps
   them and logs a warning. The broker
   checks each frame the child sends (§4), and that a socket handed over is a TCP
@@ -294,7 +299,8 @@ The proxy runs where the child can be handed a socket: Linux and macOS, and
 other Unix systems without confinement. Landlock needs Linux 5.13; it blocks the
 child's outgoing TCP connections from Linux 6.7 (ABI 4), and its signals to the
 broker and connections to abstract Unix sockets from 6.12 (ABI 6). On amd64 and
-arm64 the seccomp filter refuses new sockets and `connect` on every kernel. On
+arm64 the seccomp filter refuses new sockets, `connect` and TCP Fast Open on
+every kernel. On
 other architectures there is no filter: before ABI 4 the child can still open
 TCP connections, and it can connect to Unix sockets by path; it holds no
 credentials to use on them. On Windows the proxy is not available.

@@ -32,6 +32,7 @@ type probeResult struct {
 // first, and prints what happened.
 func runProbe() int {
 	var r probeResult
+	fastOpen := fastOpenSetUp()
 	how, err := Confine()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -50,6 +51,9 @@ func runProbe() int {
 		r.Create = err.Error()
 	}
 	r.Syscalls = syscallProbe()
+	for k, v := range fastOpen(os.Getenv("JOBPROXY_TEST_DIAL")) {
+		r.Syscalls[k] = v
+	}
 	_ = json.NewEncoder(os.Stdout).Encode(r)
 	return 0
 }
@@ -73,7 +77,19 @@ func TestConfine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
+	// The probe's descriptor 3: a listener, as the child is given.
+	held, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	heldFile, err := held.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = heldFile.Close() }()
 	cmd := exec.Command(os.Args[0])
+	cmd.ExtraFiles = []*os.File{heldFile}
 	cmd.Env = []string{envProbe + "=" + file, "JOBPROXY_TEST_DIAL=" + ln.Addr().String()}
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
