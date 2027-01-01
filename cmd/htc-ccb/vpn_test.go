@@ -215,7 +215,7 @@ func TestVPNExitKnobs(t *testing.T) {
 		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = ,", true, false, "[]", "[]", "[]", true},
 		{"CCB_VPN_EXIT = true\nCCB_VPN_BLOCKED_PORTS = smtp", true, false, "[]", "[]", "[]", true},
 	} {
-		x, err := configureVPNExit(proxyConfig(t, tc.knobs), tc.proxy, testLogger(t))
+		x, err := configureVPNExit(proxyConfig(t, tc.knobs), tc.proxy, false, testLogger(t))
 		if x.on != tc.exit || fmt.Sprint(x.allow) != tc.allow || fmt.Sprint(x.deny) != tc.deny || fmt.Sprint(x.blocked) != tc.ports || (err != nil) != tc.fails {
 			t.Errorf("%q: %+v %v", tc.knobs, x, err)
 		}

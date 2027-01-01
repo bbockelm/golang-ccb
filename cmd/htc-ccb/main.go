@@ -58,9 +58,12 @@ var streamingVersionString = fmt.Sprintf(
 
 func main() {
 	var err error
-	if len(os.Args) > 1 && os.Args[1] == "top" {
+	switch {
+	case len(os.Args) > 1 && os.Args[1] == "top":
 		err = runTop(os.Args[2:])
-	} else {
+	case len(os.Args) > 1 && os.Args[1] == jobProxyChildCommand:
+		err = runJobProxyChild(os.Args[2:])
+	default:
 		err = run()
 	}
 	if err != nil {
@@ -127,6 +130,8 @@ func run() error {
 	// CONNECT only to 443.
 	early := bindCarrierEarly(cfg, *carrierCheck, *finishLogin)
 	jobs := bindVPNEarly(cfg, *carrierCheck, *finishLogin)
+	proxySock := bindJobProxyEarly(cfg, *carrierCheck, *finishLogin)
+	defer proxySock.close()
 
 	// Bootstrap logging and condor_master integration. New drops privileges to
 	// the condor user (when started as root), so anything opened after this owns
@@ -270,10 +275,11 @@ func run() error {
 	// directly, so it needs no CCB client credentials.
 	outboundProxy := configBool(d.Config(), "CCB_OUTBOUND_PROXY", false)
 	outboundAllowlist := ccb.SplitBrokerList(configString(d.Config(), "CCB_OUTBOUND_TARGET_ALLOWLIST", ""))
-	jobExit, err := configureVPN(d, jobs, outboundProxy, outboundAllowlist, log)
+	forJobs, err := configureJobs(d, jobs, proxySock, outboundProxy, outboundAllowlist, log)
 	if err != nil {
 		return err
 	}
+	jobExit := forJobs.exit
 
 	// Inside-CCB roles: when CCB_OUTBOUND_NEXT_HOP is set this broker forwards
 	// outbound proxy requests to that next hop AND registers upstream with it for
@@ -331,6 +337,9 @@ func run() error {
 		VPNTargetDenylist:                jobExit.deny,
 		VPNBlockedPorts:                  jobExit.blocked,
 		VPNOwnCarrier:                    configBool(d.Config(), "CCB_VPN_OWN_TUNNEL", false),
+		JobProxy:                         forJobs.proxy,
+		JobProxyTargetAllowlist:          forJobs.proxyTargets,
+		JobProxyMaxStreamsPerPipe:        forJobs.proxyPerPipe,
 		OutboundNextHops:                 nextHops,
 		OutboundNextHopSecurity:          nextHopSec,
 		Upstream:                         upstream,
@@ -526,6 +535,8 @@ func newBroker(d *daemon.Daemon, cfg ccbserver.Config) (*ccbserver.Server, *daem
 	if err := d.InstallSecurityLevels(cs); err != nil {
 		return nil, nil, fmt.Errorf("building per-level security policy: %w", err)
 	}
+	// Over the per-level policy: a job wrapper's registration is FS alone.
+	srv.InstallJobProxySecurity(cs)
 	return srv, az, nil
 }
 
