@@ -151,13 +151,18 @@ func validName(s string) bool {
 //   - an address is reached by a name only through a name entry, and by an
 //     address only through an address entry;
 //   - an address entry lets a job reach an address that is not public only if
-//     the entry lies in such a range, as CCB_VPN_TARGET_ALLOWLIST does; a name
-//     entry names the host it allows, private or not;
+//     the entry lies in such a range, as CCB_VPN_TARGET_ALLOWLIST does; an
+//     exact name entry names the host it allows, private or not; a name
+//     covered only by *.DOMAIN entries reaches an address that is not public
+//     only if an address entry allows it, or wildcardPrivate;
 //   - one of the broker's own addresses is reached only through an address
 //     entry that is exactly it, by a name or an address.
 type jobProxyPolicy struct {
 	allow []JobProxyTarget
 	exit  *jobExitPolicy
+	// wildcardPrivate lets *.DOMAIN entries reach addresses that are not
+	// public (Config.JobProxyWildcardPrivate).
+	wildcardPrivate bool
 
 	// lookup resolves a name; nil is the system resolver. For tests.
 	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -174,16 +179,52 @@ func (p *jobProxyPolicy) prefixesFor(port uint16) []netip.Prefix {
 	return out
 }
 
-// checkAddr applies the policy to an address a job reaches by name (byName)
-// or by the address itself.
-func (p *jobProxyPolicy) checkAddr(ctx context.Context, dst netip.AddrPort, byName bool) error {
+// reach is how a job names the destination it reaches.
+type reach int
+
+const (
+	byAddress  reach = iota // an address, allowed by address entries
+	byName                  // a name that an exact name entry covers
+	byWildcard              // a name that only *.DOMAIN entries cover
+	notNamed                // a name that no entry covers
+)
+
+// reachFor is how host, a name already lower-cased without its trailing
+// dot, or an address, is reached on port.
+func (p *jobProxyPolicy) reachFor(host string, port uint16) reach {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return byAddress
+	}
+	how := notNamed
+	for _, t := range p.allow {
+		if t.portMatches(port) && t.matchesName(host) {
+			if !t.domain {
+				return byName
+			}
+			how = byWildcard
+		}
+	}
+	return how
+}
+
+// checkAddr applies the policy to an address a job reaches as how says.
+func (p *jobProxyPolicy) checkAddr(ctx context.Context, dst netip.AddrPort, how reach) error {
 	a, own, err := p.exit.screen(ctx, dst)
 	if err != nil {
 		return err
 	}
 	entries := p.prefixesFor(dst.Port())
-	if !byName {
+	switch how {
+	case byAddress:
 		return allowedBy(a, own, entries, false, "CCB_JOB_PROXY_TARGET_ALLOWLIST")
+	case notNamed:
+		return fmt.Errorf("job traffic to %s refused by CCB_JOB_PROXY_TARGET_ALLOWLIST", a)
+	case byWildcard:
+		// Past a *.DOMAIN entry, an address that is not public needs
+		// wildcardPrivate or an address entry of its own.
+		if !p.wildcardPrivate && covers(notPublic, a) && allowedBy(a, own, entries, false, "") != nil {
+			return fmt.Errorf("job traffic to %s refused: not a public address, which a *.DOMAIN entry does not reach (CCB_JOB_PROXY_WILDCARD_PRIVATE)", a)
+		}
 	}
 	if !own {
 		return nil
@@ -201,7 +242,7 @@ func (p *jobProxyPolicy) checkAddr(ctx context.Context, dst netip.AddrPort, byNa
 func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) ([]netip.AddrPort, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		dst := netip.AddrPortFrom(a, port)
-		if err := p.checkAddr(ctx, dst, false); err != nil {
+		if err := p.checkAddr(ctx, dst, byAddress); err != nil {
 			return nil, err
 		}
 		return []netip.AddrPort{dst}, nil
@@ -210,14 +251,8 @@ func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) 
 	if !validName(name) {
 		return nil, fmt.Errorf("job traffic to %q refused: not a host name", host)
 	}
-	named := false
-	for _, t := range p.allow {
-		if t.portMatches(port) && t.matchesName(name) {
-			named = true
-			break
-		}
-	}
-	if !named {
+	how := p.reachFor(name, port)
+	if how == notNamed {
 		return nil, fmt.Errorf("job traffic to %s refused by CCB_JOB_PROXY_TARGET_ALLOWLIST",
 			net.JoinHostPort(name, strconv.Itoa(int(port))))
 	}
@@ -227,7 +262,8 @@ func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) 
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
-	as, err := look(ctx, name)
+	// The absolute name: no search domain is tried.
+	as, err := look(ctx, name+".")
 	if err != nil {
 		return nil, fmt.Errorf("resolving %s: %w", name, err)
 	}
@@ -235,7 +271,7 @@ func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) 
 	var first error
 	for _, a := range as {
 		dst := netip.AddrPortFrom(a.Unmap(), port)
-		if err := p.checkAddr(ctx, dst, true); err != nil {
+		if err := p.checkAddr(ctx, dst, how); err != nil {
 			first = cmpErr(first, err)
 			continue
 		}
@@ -274,14 +310,13 @@ func (s *Server) connectJobProxyTarget(ctx context.Context, target string) (net.
 	if err != nil {
 		return nil, targetRefused{err}
 	}
-	_, isAddr := netip.ParseAddr(host)
-	byName := isAddr != nil
+	how := p.reachFor(strings.ToLower(strings.TrimSuffix(host, ".")), uint16(port))
 	control := func(_, address string, _ syscall.RawConn) error {
 		dst, err := netip.ParseAddrPort(address)
 		if err != nil {
 			return fmt.Errorf("bad dial address %q: %w", address, err)
 		}
-		return p.checkAddr(dctx, dst, byName)
+		return p.checkAddr(dctx, dst, how)
 	}
 	d := net.Dialer{Control: chainDialControl(control, s.cfg.DialControl)}
 	var last error

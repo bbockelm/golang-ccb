@@ -113,7 +113,7 @@ func startProxyRig(t *testing.T, o rigOptions) *proxyRig {
 	})
 	// A name the job gives resolves at the exit.
 	r.exit.jobProxyExit.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-		if host == "echo.test" {
+		if host == "echo.test." {
 			return []netip.Addr{netip.MustParseAddr(r.host)}, nil
 		}
 		return nil, fmt.Errorf("no such host %s", host)
@@ -307,21 +307,32 @@ func TestJobProxyRefusesTargets(t *testing.T) {
 	echoes(t, conn, "daemon")
 	_ = conn.Close()
 
-	for _, target := range []string{
-		r.other,                                   // the daemons' allow-list only
-		"echo.test:" + otherPort,                  // a listed name on another port
-		"127.0.0.1:" + otherPort,                  // loopback
-		"elsewhere.test:" + otherPort,             // not listed
-		net.JoinHostPort("169.254.169.254", "80"), // link-local
+	for target, why := range map[string]string{
+		r.other:                                   "this broker's own address",                 // the daemons' allow-list only, on this host
+		"echo.test:" + otherPort:                  "refused by CCB_JOB_PROXY_TARGET_ALLOWLIST", // a listed name on another port
+		"127.0.0.1:" + otherPort:                  "not an address jobs may reach",             // loopback
+		"elsewhere.test:" + otherPort:             "refused by CCB_JOB_PROXY_TARGET_ALLOWLIST", // not listed
+		net.JoinHostPort("169.254.169.254", "80"): "not an address jobs may reach",             // link-local
 	} {
+		// The exit's reason.
+		host, port, _ := net.SplitHostPort(target)
+		n, _ := strconv.Atoi(port)
+		if _, err := r.exit.connectJobProxyTarget(t.Context(), jobProxyTarget(host, uint16(n))); err == nil ||
+			!errors.As(err, new(targetRefused)) || !strings.Contains(err.Error(), why) {
+			t.Errorf("the exit on %s: %v, want %q", target, err, why)
+		}
+		// x/net/proxy reports reply 0x02 as "not allowed by ruleset".
 		if c, err := r.socks(reg.Secret(), target); err == nil {
 			_ = c.Close()
 			t.Errorf("SOCKS5 to %s was let through", target)
+		} else if !strings.Contains(err.Error(), "not allowed by ruleset") {
+			t.Errorf("SOCKS5 to %s: %v, want a refusal by ruleset", target, err)
 		}
 		if _, code, err := r.connect(reg.Secret(), target); err != nil || code != http.StatusForbidden {
 			t.Errorf("CONNECT to %s: %d %v, want 403", target, code, err)
 		}
 	}
+
 	// Plain HTTP through the proxy is refused with a status that says so.
 	c, err := net.Dial("tcp", r.proxyAddr())
 	if err != nil {
@@ -346,6 +357,14 @@ func TestJobProxyRegistrationRules(t *testing.T) {
 	if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr}); err == nil ||
 		!strings.Contains(err.Error(), "may not register") {
 		t.Errorf("an account not allowed registered: %v", err)
+	}
+	// A GlobalJobId that is not printable ASCII is refused.
+	r2 := startProxyRig(t, rigOptions{})
+	for _, id := range []string{"a\nb", "a b", strings.Repeat("x", 257), "caf\u00e9"} {
+		if _, err := registration.Register(t.Context(), registration.Config{Broker: r2.insideAddr, GlobalJobID: id}); err == nil ||
+			!strings.Contains(err.Error(), "GlobalJobId") {
+			t.Errorf("GlobalJobId %q: %v", id, err)
+		}
 	}
 	// A handshake without FS is refused.
 	none := &security.SecurityConfig{Authentication: security.SecurityNever, Encryption: security.SecurityNever, Integrity: security.SecurityNever}
@@ -474,6 +493,48 @@ func TestJobProxyLimits(t *testing.T) {
 			t.Errorf("past CCB_JOB_PROXY_MAX_STREAMS: %d, want 429", code)
 		}
 	})
+	t.Run("registrations per account", func(t *testing.T) {
+		r := startProxyRig(t, rigOptions{inside: func(jc *JobProxyConfig) { jc.MaxRegistrationsPerAccount = 1 }})
+		a := r.register("")
+		if _, err := registration.Register(t.Context(), registration.Config{Broker: r.insideAddr}); err == nil ||
+			!strings.Contains(err.Error(), "too many") {
+			t.Errorf("a second registration of the account: %v", err)
+		}
+		_ = a.Close()
+		eventually(t, "room for another registration", func() bool { return r.inside.JobProxyRegistrations() == 0 })
+		r.register("")
+	})
+	t.Run("bytes sent with the request", func(t *testing.T) {
+		const burst = 1 << 20
+		r := startProxyRig(t, rigOptions{inside: func(jc *JobProxyConfig) {
+			jc.BandwidthPerJob = Rate{PerSecond: 1, Burst: burst}
+		}})
+		a := r.register("")
+		c, err := net.Dial("tcp", r.proxyAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+		early := strings.Repeat("e", 1000)
+		fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nProxy-Authorization: Basic %s\r\n\r\n%s", r.echo,
+			base64.StdEncoding.EncodeToString([]byte("job:"+a.Secret())), early)
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT: %v %v", resp, err)
+		}
+		_ = resp.Body.Close()
+		if br.Buffered() > 0 {
+			t.Fatal("bytes after the proxy's answer")
+		}
+		wantRead(t, "the echo of the early bytes", c, early)
+		// The early bytes and their echo both passed the job's limiter.
+		cred := r.inside.jobProxy.registry.Lookup([]byte(a.Secret()))
+		if used := burst - r.inside.jobProxy.jobLimiter(cred).Tokens(); used < float64(2*len(early)-10) {
+			t.Errorf("the job's limiter counted %.0f bytes, want %d", used, 2*len(early))
+		}
+	})
 	t.Run("per pipe at the exit", func(t *testing.T) {
 		r := startProxyRig(t, rigOptions{exit: func(c *Config) { c.JobProxyMaxStreamsPerPipe = 1 }})
 		a := r.register("")
@@ -569,7 +630,7 @@ func TestParseJobProxyTargets(t *testing.T) {
 }
 
 func TestJobProxyPolicy(t *testing.T) {
-	allow, err := ParseJobProxyTargets("named.test:443, *.wild.test:*, 192.0.2.10:443, 10.1.0.0/16:22, 0.0.0.0/0:8443, 198.51.100.7:9")
+	allow, err := ParseJobProxyTargets("named.test:443, *.wild.test:*, both.wild.test:80, 192.0.2.10:443, 10.1.0.0/16:22, 0.0.0.0/0:8443, 198.51.100.7:9")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,15 +640,22 @@ func TestJobProxyPolicy(t *testing.T) {
 		}}
 	names := map[string][]netip.Addr{
 		"named.test":      {netip.MustParseAddr("10.9.9.9")}, // private, allowed by a name entry
-		"a.wild.test":     {netip.MustParseAddr("192.0.2.99")},
+		"a.wild.test":     {netip.MustParseAddr("9.9.9.9")},
 		"own.wild.test":   {netip.MustParseAddr("198.51.100.8")}, // this broker, no exact entry
 		"me.wild.test":    {netip.MustParseAddr("198.51.100.7")}, // this broker, exact entry on port 9
 		"lo.wild.test":    {netip.MustParseAddr("127.0.0.1")},
 		"deny.wild.test":  {netip.MustParseAddr("203.0.113.5")},
-		"mixed.wild.test": {netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.98")},
+		"mixed.wild.test": {netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("9.9.9.8")},
+		"priv.wild.test":  {netip.MustParseAddr("10.9.9.8")},        // private, under a wildcard only
+		"both.wild.test":  {netip.MustParseAddr("10.9.9.7")},        // private, with an exact entry too
+		"cgn.wild.test":   {netip.MustParseAddr("100.64.1.1")},      // shared address space
+		"v6.wild.test":    {netip.MustParseAddr("fd00::1")},         // unique local
+		"pub6.wild.test":  {netip.MustParseAddr("2001:4860::8888")}, // public
+		"net.wild.test":   {netip.MustParseAddr("10.1.2.4")},        // private, with an address entry
 	}
 	p := &jobProxyPolicy{allow: allow, exit: exit, lookup: func(_ context.Context, h string) ([]netip.Addr, error) {
-		if as, ok := names[h]; ok {
+		// Names are looked up absolute.
+		if as, ok := names[strings.TrimSuffix(h, ".")]; ok && strings.HasSuffix(h, ".") {
 			return as, nil
 		}
 		return nil, errors.New("no such host")
@@ -600,7 +668,7 @@ func TestJobProxyPolicy(t *testing.T) {
 		{"named.test", 443, "10.9.9.9"},
 		{"NAMED.test.", 443, "10.9.9.9"},
 		{"named.test", 80, ""},
-		{"a.wild.test", 1234, "192.0.2.99"},
+		{"a.wild.test", 1234, "9.9.9.9"},
 		{"wild.test", 1234, ""},
 		{"own.wild.test", 9, ""},
 		{"me.wild.test", 9, "198.51.100.7"},
@@ -608,7 +676,14 @@ func TestJobProxyPolicy(t *testing.T) {
 		{"lo.wild.test", 80, ""},
 		{"deny.wild.test", 80, ""},
 		{"a.wild.test", 25, ""},
-		{"mixed.wild.test", 80, "192.0.2.98"},
+		{"mixed.wild.test", 80, "9.9.9.8"},
+		{"priv.wild.test", 80, ""},
+		{"both.wild.test", 80, "10.9.9.7"},
+		{"cgn.wild.test", 80, ""},
+		{"v6.wild.test", 80, ""},
+		{"pub6.wild.test", 80, "2001:4860::8888"},
+		{"net.wild.test", 22, "10.1.2.4"},
+		{"net.wild.test", 23, ""},
 		{"192.0.2.10", 443, "192.0.2.10"},
 		{"192.0.2.10", 444, ""},
 		{"10.1.2.3", 22, "10.1.2.3"},
@@ -628,6 +703,15 @@ func TestJobProxyPolicy(t *testing.T) {
 			t.Errorf("%s:%d refused: %v", tc.host, tc.port, err)
 		case tc.want != "" && (len(got) != 1 || asIPv4(got[0].Addr()).String() != tc.want):
 			t.Errorf("%s:%d reached %v, want %s", tc.host, tc.port, got, tc.want)
+		}
+	}
+	// With CCB_JOB_PROXY_WILDCARD_PRIVATE, *.DOMAIN entries reach private
+	// addresses; what the exit never lets jobs reach stays refused.
+	p.wildcardPrivate = true
+	for host, want := range map[string]string{"priv.wild.test": "10.9.9.8", "v6.wild.test": "fd00::1", "lo.wild.test": ""} {
+		got, err := p.resolve(t.Context(), host, 80)
+		if want == "" && err == nil || want != "" && (err != nil || len(got) != 1 || got[0].Addr().String() != want) {
+			t.Errorf("with wildcardPrivate, %s: %v %v", host, got, err)
 		}
 	}
 }
@@ -685,7 +769,7 @@ func FuzzJobProxyTarget(f *testing.F) {
 			return
 		}
 		for _, d := range dsts {
-			if err := p.checkAddr(t.Context(), d, true); err != nil {
+			if err := p.checkAddr(t.Context(), d, p.reachFor(strings.ToLower(strings.TrimSuffix(host, ".")), uint16(port))); err != nil {
 				t.Errorf("%q reached %v, which the policy refuses: %v", s, d, err)
 			}
 		}
@@ -694,4 +778,37 @@ func FuzzJobProxyTarget(f *testing.F) {
 			t.Errorf("%q: the name %q is not on the list", s, host)
 		}
 	})
+}
+
+// revokingTransport revokes a credential as its connection is made.
+type revokingTransport struct {
+	outboundTransport
+	revoke func()
+}
+
+func (t revokingTransport) connect(ctx context.Context, target string, ttl int) (net.Conn, error) {
+	c, err := t.outboundTransport.connect(ctx, target, ttl)
+	t.revoke()
+	return c, err
+}
+
+// A credential revoked while its connection is made gets no connection.
+func TestJobProxyRevokedDuringConnect(t *testing.T) {
+	r := startProxyRig(t, rigOptions{})
+	jp := r.inside.jobProxy
+	secret := []byte(strings.Repeat("ab", 32))
+	_, release, err := jp.registry.Register(secret, "slot1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jp.out = revokingTransport{outboundTransport: jp.out, revoke: release}
+	host, port, _ := net.SplitHostPort(r.echo)
+	n, _ := strconv.Atoi(port)
+	p, code := jp.Connect(t.Context(), jobproxy.Request{Proto: jobproxy.ProtoSOCKS5, Secret: secret, Host: host, Port: uint16(n)})
+	if p != nil || code != jobproxy.CodeBadCredential {
+		t.Errorf("Connect: %v %v, want no connection and a bad credential", p, code)
+	}
+	if n := jp.streams.Load(); n != 0 {
+		t.Errorf("%d streams counted after the refusal", n)
+	}
 }

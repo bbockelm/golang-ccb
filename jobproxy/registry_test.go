@@ -3,6 +3,7 @@ package jobproxy
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -23,7 +24,7 @@ func TestRegistry(t *testing.T) {
 		t.Errorf("another account's registration of the secret: %v", err)
 	}
 	c2, release2, err := r.Register(a, "slot1", "job#1")
-	if err != nil || c2 != c || c.JobID != "job#1" {
+	if err != nil || c2 != c || c.JobID != "" { // the first registration's
 		t.Fatalf("the same account again: %v, %v, %q", err, c2 == c, c.JobID)
 	}
 	if r.Lookup(a) != c || r.Lookup(bytes.Repeat([]byte("a2"), 32)) != nil || r.Lookup(nil) != nil {
@@ -42,5 +43,43 @@ func TestRegistry(t *testing.T) {
 		t.Errorf("a revoked secret could not be registered again: %v", err)
 	} else {
 		release()
+	}
+}
+
+func secretN(i int) []byte {
+	b := bytes.Repeat([]byte("0"), SecretLen)
+	copy(b[SecretLen-4:], fmt.Sprintf("%04x", i))
+	return b
+}
+
+// Registrations held are capped per account and in all; each hold counts,
+// and a release makes room.
+func TestRegistryCaps(t *testing.T) {
+	r := Registry{MaxPerAccount: 2, MaxTotal: 3}
+	_, rel1, err1 := r.Register(secretN(1), "a", "")
+	_, rel2, err2 := r.Register(secretN(1), "a", "") // the same secret held twice
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if _, _, err := r.Register(secretN(2), "a", ""); !errors.Is(err, ErrTooMany) {
+		t.Errorf("a third for one account: %v", err)
+	}
+	_, rel3, err := r.Register(secretN(3), "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.Register(secretN(4), "c", ""); !errors.Is(err, ErrTooMany) {
+		t.Errorf("a fourth in all: %v", err)
+	}
+	rel1()
+	_, rel4, err := r.Register(secretN(4), "c", "")
+	if err != nil {
+		t.Errorf("after a release: %v", err)
+	}
+	rel2()
+	rel3()
+	rel4()
+	if r.Len() != 0 || r.held != 0 || len(r.byAccount) != 0 {
+		t.Errorf("after every release: %d secrets, %d held, %v", r.Len(), r.held, r.byAccount)
 	}
 }

@@ -29,7 +29,9 @@ import (
 )
 
 // Command is CCB_JOB_PROXY_REGISTER, the CEDAR command a wrapper registers
-// with.
+// with. It is in HTCondor's retired PW_BASE block (70000, commented out in
+// condor_commands.h, as is PW_SETPASS at 70001), which htc-ccb's own commands
+// occupy; no HTCondor command uses it.
 const Command = 70001
 
 // Attributes of the command's ads.

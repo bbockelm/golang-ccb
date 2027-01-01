@@ -22,13 +22,16 @@ privileges, no tun device and no Docker, and carries TCP only.
 1. The job wrapper (`USER_JOB_WRAPPER`, running as the slot's account outside
    the job's sandbox, and the job's parent) makes a random 256-bit secret and
    registers it with the local broker: CEDAR command `CCB_JOB_PROXY_REGISTER`
-   (70001) on the broker's command port or shared-port endpoint, authenticated
+   (70001, in HTCondor's retired `PW_BASE` block, which no HTCondor command
+   uses) on the broker's command port or shared-port endpoint, authenticated
    with `FS`, which proves the caller's local account. The broker negotiates
-   this command with `FS` alone, whatever its other security settings say. It may send the job's `GlobalJobId`. It
+   this command with `FS` alone, whatever its other security settings say. It may send the job's `GlobalJobId`: printable ASCII without spaces, at
+   most 256 bytes. It
    keeps that connection open for as long as the job runs.
 2. The broker accepts it if the account may register (`CCB_JOB_PROXY_USERS`)
    and answers with the proxy's port. A secret already registered by another
-   account is refused. The secret is forgotten when its last registration
+   account is refused, as is a registration past the caps of §5. A secret
+   keeps the `GlobalJobId` of its first registration. The secret is forgotten when its last registration
    connection closes, so a wrapper that exits or is killed revokes it, and the
    job's open connections through the proxy are reset. After a broker restart
    the wrapper registers the same secret again.
@@ -191,6 +194,8 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` | seconds a client has to finish its request, and the broker to be handed a socket after a connect (10) |
 | `CCB_JOB_PROXY_MAX_STREAMS_PER_JOB` | connections of one secret at once (64) |
 | `CCB_JOB_PROXY_MAX_STREAMS` | connections of all jobs at once (1024) |
+| `CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT` | registrations one account holds at once (64) |
+| `CCB_JOB_PROXY_MAX_REGISTRATIONS` | registrations of all accounts at once (1024) |
 | `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
 | `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |
 | `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | failed secrets answered at once per second (5, burst 20); past it each waits its turn, up to the handshake timeout |
@@ -210,6 +215,7 @@ On the exit, which has `CCB_OUTBOUND_PROXY = true` (it does not need
 |---|---|
 | `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset, the default, refuses them all |
 | `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` | job streams at once over one carrier pipe, or from one sender over TCP (1024) |
+| `CCB_JOB_PROXY_WILDCARD_PRIVATE` | let `*.DOMAIN` entries reach addresses that are not public (`false`) |
 | `CCB_VPN_ALLOW`, `CCB_VPN_DENY` | which brokers may send jobs' traffic ([JOB_VPN.md §1](JOB_VPN.md#1-the-exit)) |
 | `CCB_VPN_TARGET_DENYLIST`, `CCB_VPN_BLOCKED_PORTS` | addresses and ports no job may reach, as for the VPN |
 
@@ -221,7 +227,10 @@ block (`192.0.2.10`, `[2001:db8::/32]`); its port is a number or `*`:
 CCB_JOB_PROXY_TARGET_ALLOWLIST = api.example.org:443, *.hf.example.org:443, 192.0.2.0/24:8000
 ```
 
-A name entry allows what the name resolves to, private addresses included. An
+The exit resolves a name as absolute: no search domain is tried. An exact name
+entry allows what the name resolves to, private addresses included. A
+`*.DOMAIN` entry allows only public addresses, unless an address entry also
+allows the address or `CCB_JOB_PROXY_WILDCARD_PRIVATE` is true. An
 address entry allows a private address only if the entry lies within a private
 range, and one of the exit's own addresses only if the entry is exactly that
 address. A job that asks for an address matches address entries only.

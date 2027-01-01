@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 )
@@ -32,16 +33,28 @@ var ErrSecretTaken = errors.New("the secret is registered by another account")
 // ErrBadSecret is a secret that is not 64 lower-case hexadecimal digits.
 var ErrBadSecret = errors.New("the secret is not 64 lower-case hexadecimal digits")
 
+// ErrTooMany is a registration past MaxPerAccount or MaxTotal.
+var ErrTooMany = errors.New("too many job proxy registrations")
+
 // Registry holds the registered secrets. The zero value is ready to use.
 type Registry struct {
-	mu sync.Mutex
-	m  map[[sha256.Size]byte]*Credential
+	// MaxPerAccount and MaxTotal cap the registrations held at once, by one
+	// account and by all; each hold counts, a secret registered twice
+	// twice. Zero is no cap.
+	MaxPerAccount int
+	MaxTotal      int
+
+	mu        sync.Mutex
+	m         map[[sha256.Size]byte]*Credential
+	held      int
+	byAccount map[string]int
 }
 
 // Credential is one registered secret.
 type Credential struct {
 	// Account is the local account that registered it, and JobID the job
-	// it said it is for, which may be empty.
+	// its first registration said it is for, which may be empty. Neither
+	// changes.
 	Account string
 	JobID   string
 
@@ -70,19 +83,26 @@ func (r *Registry) Register(secret []byte, account, jobID string) (c *Credential
 	defer r.mu.Unlock()
 	if r.m == nil {
 		r.m = map[[sha256.Size]byte]*Credential{}
+		r.byAccount = map[string]int{}
 	}
 	c = r.m[key]
-	switch {
-	case c == nil:
+	if c != nil && (subtle.ConstantTimeCompare(c.secret, secret) != 1 || c.Account != account) {
+		return nil, nil, ErrSecretTaken
+	}
+	if r.MaxPerAccount > 0 && r.byAccount[account] >= r.MaxPerAccount {
+		return nil, nil, fmt.Errorf("%w: account %s holds %d", ErrTooMany, account, r.byAccount[account])
+	}
+	if r.MaxTotal > 0 && r.held >= r.MaxTotal {
+		return nil, nil, fmt.Errorf("%w: %d held", ErrTooMany, r.held)
+	}
+	if c == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		c = &Credential{Account: account, JobID: jobID, secret: append([]byte(nil), secret...), ctx: ctx, cancel: cancel}
 		r.m[key] = c
-	case subtle.ConstantTimeCompare(c.secret, secret) != 1 || c.Account != account:
-		return nil, nil, ErrSecretTaken
-	case jobID != "" && c.JobID == "":
-		c.JobID = jobID
 	}
 	c.refs++
+	r.held++
+	r.byAccount[account]++
 	var once sync.Once
 	return c, func() { once.Do(func() { r.release(key, c) }) }, nil
 }
@@ -90,6 +110,10 @@ func (r *Registry) Register(secret []byte, account, jobID string) (c *Credential
 func (r *Registry) release(key [sha256.Size]byte, c *Credential) {
 	r.mu.Lock()
 	c.refs--
+	r.held--
+	if r.byAccount[c.Account]--; r.byAccount[c.Account] == 0 {
+		delete(r.byAccount, c.Account)
+	}
 	gone := c.refs == 0
 	if gone && r.m[key] == c {
 		delete(r.m, key)

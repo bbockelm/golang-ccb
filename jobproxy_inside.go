@@ -46,6 +46,10 @@ type JobProxyConfig struct {
 	// all of them have open. Zero is 64 and 1024.
 	MaxStreamsPerJob int
 	MaxStreams       int
+	// MaxRegistrationsPerAccount and MaxRegistrations cap the registrations
+	// held at once by one account and by all. Zero is 64 and 1024.
+	MaxRegistrationsPerAccount int
+	MaxRegistrations           int
 	// BandwidthPerJob and BandwidthTotal, in bytes per second, bound one
 	// credential's connections and all of them. Zero is none.
 	BandwidthPerJob Rate
@@ -68,6 +72,8 @@ type JobProxyConfig struct {
 const (
 	defaultJobProxyStreamsPerJob = 64
 	defaultJobProxyStreams       = 1024
+	defaultJobProxyRegsPerAcct   = 64
+	defaultJobProxyRegs          = 1024
 	defaultJobProxyTunnelIdle    = 2 * time.Minute
 )
 
@@ -114,10 +120,17 @@ func (s *Server) newJobProxy(cfg JobProxyConfig) (*jobProxy, error) {
 	if cfg.TunnelIdleTimeout <= 0 {
 		cfg.TunnelIdleTimeout = defaultJobProxyTunnelIdle
 	}
+	if cfg.MaxRegistrationsPerAccount <= 0 {
+		cfg.MaxRegistrationsPerAccount = defaultJobProxyRegsPerAcct
+	}
+	if cfg.MaxRegistrations <= 0 {
+		cfg.MaxRegistrations = defaultJobProxyRegs
+	}
 	if !cfg.AuthFailures.Limited() {
 		cfg.AuthFailures = Rate{PerSecond: 5, Burst: 20}
 	}
 	jp := &jobProxy{s: s, cfg: cfg, log: s.log.With("for", "job proxy"), port: addr.Port, started: make(chan struct{})}
+	jp.registry.MaxPerAccount, jp.registry.MaxTotal = cfg.MaxRegistrationsPerAccount, cfg.MaxRegistrations
 	if cfg.BandwidthTotal.Limited() {
 		jp.total = rate.NewLimiter(rate.Limit(cfg.BandwidthTotal.PerSecond), cfg.BandwidthTotal.byteBurst())
 	}
@@ -142,7 +155,8 @@ func (s *Server) newJobProxy(cfg JobProxyConfig) (*jobProxy, error) {
 func (s *Server) setUpJobProxy() error {
 	cfg := s.cfg
 	if len(cfg.JobProxyTargetAllowlist) > 0 {
-		s.jobProxyExit = &jobProxyPolicy{allow: cfg.JobProxyTargetAllowlist, exit: &s.jobExit}
+		s.jobProxyExit = &jobProxyPolicy{allow: cfg.JobProxyTargetAllowlist, exit: &s.jobExit,
+			wildcardPrivate: cfg.JobProxyWildcardPrivate}
 	}
 	if cfg.JobProxy == nil {
 		return nil
@@ -233,8 +247,10 @@ func (s *Server) handleJobProxyRegister(ctx context.Context, c *cedarserver.Conn
 		return fmt.Errorf("job proxy registration: reading ad: %w", err)
 	}
 	jobID := ccb.AdString(ad, registration.AttrGlobalJobID)
-	if len(jobID) > 256 {
-		return s.replyFailure(ctx, c, "GlobalJobId is too long")
+	if !validJobID(jobID) {
+		s.log.Warn("job proxy registration refused: a GlobalJobId that is not printable ASCII of at most 256 bytes",
+			"account", account, "length", len(jobID))
+		return s.replyFailure(ctx, c, "GlobalJobId must be printable ASCII, without spaces, of at most 256 bytes")
 	}
 	cred, release, err := jp.registry.Register([]byte(ccb.AdString(ad, registration.AttrSecret)), account, jobID)
 	if err != nil {
@@ -258,6 +274,21 @@ func (s *Server) handleJobProxyRegister(ctx context.Context, c *cedarserver.Conn
 	_, _ = conn.Read(make([]byte, 1))
 	jp.log.Info("job proxy registration closed", "account", account, "job", cred.JobID)
 	return nil
+}
+
+// validJobID reports whether id, a GlobalJobId a wrapper sent, may be logged
+// and journaled as it is: at most 256 bytes of printable ASCII without
+// spaces. Empty is allowed.
+func validJobID(id string) bool {
+	if len(id) > 256 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] <= ' ' || id[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // jobProxySecurity is the security policy for CCB_JOB_PROXY_REGISTER: that
@@ -390,6 +421,13 @@ func (jp *jobProxy) Connect(ctx context.Context, r jobproxy.Request) (jobproxy.P
 	start := time.Now()
 	conn, err := jp.out.connect(withJobName(ctx, name), target, s.outboundTTL())
 	rt.result().Dial = time.Since(start)
+	if err == nil && cred.Context().Err() != nil {
+		// Revoked while the connection was made.
+		reset(conn)
+		undo()
+		rt.end(TraceError)
+		return nil, jobproxy.CodeBadCredential
+	}
 	if err != nil {
 		undo()
 		code := jobProxyCode(err)
@@ -453,17 +491,6 @@ func (p *jobProxyConn) Relay(client net.Conn, early []byte) {
 	defer cancel()
 	stop := context.AfterFunc(p.cred.Context(), cancel)
 	defer stop()
-	if len(early) > 0 {
-		_ = p.target.SetWriteDeadline(time.Now().Add(jp.cfg.HandshakeTimeout))
-		_, err := p.target.Write(early)
-		_ = p.target.SetWriteDeadline(time.Time{})
-		if err != nil {
-			reset(p.target)
-			reset(client)
-			return
-		}
-	}
-	targetEp := s.limits.endpointFor(p.target.RemoteAddr())
 	lims := s.limits.bandwidthFor(p.ep)
 	if l := jp.jobLimiter(p.cred); l != nil {
 		lims = append(lims, l)
@@ -471,10 +498,46 @@ func (p *jobProxyConn) Relay(client net.Conn, early []byte) {
 	if jp.total != nil {
 		lims = append(lims, jp.total)
 	}
+	if len(early) > 0 {
+		wctx, wcancel := context.WithTimeout(ctx, jp.cfg.HandshakeTimeout)
+		err := waitBytes(wctx, lims, len(early))
+		wcancel()
+		if err == nil {
+			err = ctx.Err() // the credential revoked, or the broker stopping
+		}
+		if err == nil {
+			_ = p.target.SetWriteDeadline(time.Now().Add(jp.cfg.HandshakeTimeout))
+			_, err = p.target.Write(early)
+			_ = p.target.SetWriteDeadline(time.Time{})
+		}
+		if err != nil {
+			reset(p.target)
+			reset(client)
+			return
+		}
+	}
+	targetEp := s.limits.endpointFor(p.target.RemoteAddr())
 	st := s.spliceJob(ctx, TracedRelay{Op: OpJobFlow}, p.ep, targetEp, client, p.target, lims...)
 	if p.log.Enabled(ctx, slog.LevelDebug) {
 		p.log.Debug("job proxy connection closed", st.LogArgs()...)
 	}
+}
+
+// waitBytes waits until each of lims allows n bytes.
+func waitBytes(ctx context.Context, lims []*rate.Limiter, n int) error {
+	for _, l := range lims {
+		if l == nil || l.Limit() == rate.Inf {
+			continue
+		}
+		for left := n; left > 0; {
+			chunk := min(left, max(l.Burst(), 1))
+			if err := l.WaitN(ctx, chunk); err != nil {
+				return err
+			}
+			left -= chunk
+		}
+	}
+	return nil
 }
 
 // jobLimiter is cred's BandwidthPerJob limiter, shared by its connections,

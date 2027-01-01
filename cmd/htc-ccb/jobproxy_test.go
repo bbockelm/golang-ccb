@@ -55,15 +55,17 @@ func TestJobProxyExitKnobs(t *testing.T) {
 		targets int
 		perPipe int
 		fails   bool
+		wild    bool
 	}{
-		{"", 0, 0, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443, *.example.net:*", 2, 1024, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7", 1, 7, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org", 0, 0, true},
+		{"", 0, 0, false, false},
+		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443, *.example.net:*", 2, 1024, false, false},
+		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7", 1, 7, false, false},
+		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = *.example.net:*\nCCB_JOB_PROXY_WILDCARD_PRIVATE = true", 1, 1024, false, true},
+		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org", 0, 0, true, false},
 	} {
-		targets, perPipe, err := configureJobProxyExit(proxyConfig(t, tc.knobs))
-		if len(targets) != tc.targets || perPipe != tc.perPipe || (err != nil) != tc.fails {
-			t.Errorf("%q: %v %d %v", tc.knobs, targets, perPipe, err)
+		x, err := configureJobProxyExit(proxyConfig(t, tc.knobs))
+		if len(x.targets) != tc.targets || x.perPipe != tc.perPipe || x.wildcardPrivate != tc.wild || (err != nil) != tc.fails {
+			t.Errorf("%q: %+v %v", tc.knobs, x, err)
 		}
 	}
 	// The job proxy's exit reads the deny-list and blocked ports without
@@ -91,6 +93,8 @@ func TestJobProxyKnobs(t *testing.T) {
 		"CCB_JOB_PROXY_HANDSHAKE_TIMEOUT = 7",
 		"CCB_JOB_PROXY_MAX_STREAMS_PER_JOB = 3",
 		"CCB_JOB_PROXY_MAX_STREAMS = 30",
+		"CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT = 5",
+		"CCB_JOB_PROXY_MAX_REGISTRATIONS = 50",
 		"CCB_JOB_PROXY_BANDWIDTH_PER_JOB = 1M",
 		"CCB_JOB_PROXY_BANDWIDTH_TOTAL = 10M",
 		"CCB_JOB_PROXY_AUTH_FAILURE_RATE = 2",
@@ -104,6 +108,7 @@ func TestJobProxyKnobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if jc.HandshakeTimeout != 7*time.Second || jc.MaxStreamsPerJob != 3 || jc.MaxStreams != 30 ||
+		jc.MaxRegistrationsPerAccount != 5 || jc.MaxRegistrations != 50 ||
 		jc.BandwidthPerJob.PerSecond != 1<<20 || jc.BandwidthTotal.PerSecond != 10<<20 ||
 		jc.AuthFailures.PerSecond != 2 || jc.AuthFailures.Burst != 4 ||
 		jc.NextHop != "wss://exit.example.org/ccb" || jc.TunnelIdleTimeout != 9*time.Second ||

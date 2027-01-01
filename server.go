@@ -150,6 +150,11 @@ type Config struct {
 	// CCB_JOB_PROXY_TARGET_ALLOWLIST.
 	JobProxyTargetAllowlist []JobProxyTarget
 
+	// JobProxyWildcardPrivate lets *.DOMAIN entries of
+	// JobProxyTargetAllowlist reach addresses that are not public. Mirrors
+	// config CCB_JOB_PROXY_WILDCARD_PRIVATE.
+	JobProxyWildcardPrivate bool
+
 	// JobProxyMaxStreamsPerPipe caps the job proxy connections one carrier
 	// pipe, or one peer not on a carrier, has open at this exit. Zero is
 	// no cap. Mirrors config CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE.

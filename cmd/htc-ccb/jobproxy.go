@@ -106,13 +106,15 @@ func configureJobProxy(cfg *config.Config, sock *jobProxySocket, log *logging.Lo
 			"set SLOT<N>_USER, DEDICATED_EXECUTE_ACCOUNT_REGEXP or CCB_JOB_PROXY_USERS")
 	}
 	jc := &ccbserver.JobProxyConfig{
-		Listener:          sock.ln,
-		MayRegister:       may,
-		HandshakeTimeout:  configSeconds(cfg, "CCB_JOB_PROXY_HANDSHAKE_TIMEOUT"),
-		MaxStreamsPerJob:  configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_JOB", 0),
-		MaxStreams:        configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS", 0),
-		NextHop:           configString(cfg, "CCB_JOB_PROXY_NEXT_HOP", ""),
-		TunnelIdleTimeout: configSeconds(cfg, "CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT"),
+		Listener:                   sock.ln,
+		MayRegister:                may,
+		HandshakeTimeout:           configSeconds(cfg, "CCB_JOB_PROXY_HANDSHAKE_TIMEOUT"),
+		MaxStreamsPerJob:           configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_JOB", 0),
+		MaxStreams:                 configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS", 0),
+		MaxRegistrationsPerAccount: configInt(cfg, "CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT", 0),
+		MaxRegistrations:           configInt(cfg, "CCB_JOB_PROXY_MAX_REGISTRATIONS", 0),
+		NextHop:                    configString(cfg, "CCB_JOB_PROXY_NEXT_HOP", ""),
+		TunnelIdleTimeout:          configSeconds(cfg, "CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT"),
 	}
 	for _, k := range []struct {
 		name string
@@ -247,19 +249,18 @@ func jobProxyAccounts(cfg *config.Config) (may func(string) bool, who string, er
 // jobSettings are the knobs of what the broker does for jobs: their VPNs
 // and their proxies, at either end.
 type jobSettings struct {
-	exit         vpnExit
-	proxy        *ccbserver.JobProxyConfig
-	proxyTargets []ccbserver.JobProxyTarget
-	proxyPerPipe int
+	exit      vpnExit
+	proxy     *ccbserver.JobProxyConfig
+	proxyExit jobProxyExit
 }
 
 func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, outboundProxy bool, daemonTargets []string, log *logging.Logger) (jobSettings, error) {
 	var j jobSettings
 	var err error
-	if j.proxyTargets, j.proxyPerPipe, err = configureJobProxyExit(d.Config()); err != nil {
+	if j.proxyExit, err = configureJobProxyExit(d.Config()); err != nil {
 		return j, err
 	}
-	if j.exit, err = configureVPN(d, v, outboundProxy, len(j.proxyTargets) > 0, daemonTargets, log); err != nil {
+	if j.exit, err = configureVPN(d, v, outboundProxy, len(j.proxyExit.targets) > 0, daemonTargets, log); err != nil {
 		return j, err
 	}
 	j.proxy, err = configureJobProxy(d.Config(), proxySock, log, d.Slog())
@@ -267,14 +268,25 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 }
 
 // configureJobProxyExit reads an exit's job proxy knobs.
-func configureJobProxyExit(cfg *config.Config) ([]ccbserver.JobProxyTarget, int, error) {
+func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
 	v, ok := cfg.Get("CCB_JOB_PROXY_TARGET_ALLOWLIST")
 	if !ok || strings.TrimSpace(v) == "" {
-		return nil, 0, nil
+		return jobProxyExit{}, nil
 	}
 	allow, err := ccbserver.ParseJobProxyTargets(v)
 	if err != nil {
-		return nil, 0, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %w", err)
+		return jobProxyExit{}, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %w", err)
 	}
-	return allow, configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE", 1024), nil
+	return jobProxyExit{
+		targets:         allow,
+		perPipe:         configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE", 1024),
+		wildcardPrivate: configBool(cfg, "CCB_JOB_PROXY_WILDCARD_PRIVATE", false),
+	}, nil
+}
+
+// jobProxyExit is an exit's job proxy knobs.
+type jobProxyExit struct {
+	targets         []ccbserver.JobProxyTarget
+	perPipe         int
+	wildcardPrivate bool
 }
