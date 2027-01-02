@@ -33,8 +33,9 @@ func TestMain(m *testing.M) {
 			uid, _ = strconv.Atoi(u)
 			gid, _ = strconv.Atoi(g)
 		}
+		seccompLogUnlisted = os.Getenv(envSeccompLog) != ""
 		err := RunChildProcess(context.Background(), ChildOptions{UID: uid, GID: gid,
-			RequireConfinement: mode == "confined", IdleTimeout: time.Hour,
+			RequireConfinement: mode == "confined", SkipLandlock: os.Getenv(envNoLandlock) != "", IdleTimeout: time.Hour,
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil))})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -42,11 +43,31 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	case os.Getenv(envProbe) != "":
+		seccompLogUnlisted = os.Getenv(envSeccompLog) != ""
 		os.Exit(runProbe())
 	case os.Getenv(envDialer) != "":
 		os.Exit(runDialer(os.Getenv(envDialer)))
 	}
 	os.Exit(m.Run())
+}
+
+// envNoLandlock, set for a test run, confines its child processes with the
+// seccomp allowlist alone, as on a kernel without Landlock; envSeccompLog
+// makes their filters log calls off the list instead of refusing them, to
+// find what the list needs.
+const (
+	envNoLandlock = "JOBPROXY_TEST_NO_LANDLOCK"
+	envSeccompLog = "JOBPROXY_TEST_SECCOMP_LOG"
+)
+
+// childEnv is env with envNoLandlock and envSeccompLog passed on.
+func childEnv(env ...string) []string {
+	for _, k := range []string{envNoLandlock, envSeccompLog} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 // testHandler is a broker that knows the secrets of reg and connects names

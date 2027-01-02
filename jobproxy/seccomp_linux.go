@@ -11,27 +11,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// deniedSyscalls fail with EPERM in the child. It needs none of them: it
-// accepts on the listener it was given and talks over the socket pair it was
-// given. io_uring is denied because its operations are not filtered; the
-// rest reach kernel facilities (namespaces, mounts, keys, BPF, perf,
-// modules, handles, userfaultfd) the child has no use for.
-var deniedSyscalls = []uint32{
-	unix.SYS_SOCKET, unix.SYS_SOCKETPAIR, unix.SYS_CONNECT, unix.SYS_BIND,
-	unix.SYS_SENDMMSG,
-	unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV,
-	unix.SYS_PIDFD_GETFD, unix.SYS_PIDFD_SEND_SIGNAL, unix.SYS_PROCESS_MADVISE,
-	unix.SYS_TKILL, unix.SYS_RT_SIGQUEUEINFO, unix.SYS_RT_TGSIGQUEUEINFO,
-	unix.SYS_IO_URING_SETUP, unix.SYS_IO_URING_ENTER, unix.SYS_IO_URING_REGISTER,
-	unix.SYS_UNSHARE, unix.SYS_SETNS,
-	unix.SYS_MOUNT, unix.SYS_UMOUNT2, unix.SYS_PIVOT_ROOT, unix.SYS_CHROOT,
-	unix.SYS_FSOPEN, unix.SYS_FSCONFIG, unix.SYS_FSMOUNT, unix.SYS_FSPICK,
-	unix.SYS_MOVE_MOUNT, unix.SYS_OPEN_TREE, unix.SYS_OPEN_TREE_ATTR, unix.SYS_MOUNT_SETATTR,
-	unix.SYS_OPEN_BY_HANDLE_AT, unix.SYS_NAME_TO_HANDLE_AT,
-	unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY,
-	unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN, unix.SYS_USERFAULTFD,
-	unix.SYS_KEXEC_LOAD, unix.SYS_KEXEC_FILE_LOAD,
-	unix.SYS_INIT_MODULE, unix.SYS_FINIT_MODULE, unix.SYS_DELETE_MODULE,
+// allowedSyscalls are the calls the child may make once confined, on both
+// architectures, with no check of their arguments: what the Go runtime needs
+// (memory, threads' futexes and signals, the network poller, timers, and
+// pread64 on the cgroup files it opened at start to size GOMAXPROCS) and
+// what the child does (accept on its listener, read and write its
+// connections and socket pair, pass a descriptor, close). The calls with
+// arguments checked are in seccompFilter. The list was found by running the
+// child's tests with unlisted calls logged (SECCOMP_RET_LOG) and reading the
+// kernel's log; the one logged call left out is openat, from the time
+// package loading the local zone, which then falls back to UTC.
+var allowedSyscalls = []uint32{
+	unix.SYS_READ, unix.SYS_PREAD64, unix.SYS_WRITE, unix.SYS_READV, unix.SYS_WRITEV, unix.SYS_CLOSE,
+	unix.SYS_ACCEPT4, unix.SYS_RECVMSG, unix.SYS_RECVFROM,
+	unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, unix.SYS_GETSOCKOPT, unix.SYS_FCNTL,
+	unix.SYS_EPOLL_CTL, unix.SYS_EPOLL_PWAIT, unix.SYS_EPOLL_PWAIT2,
+	unix.SYS_FUTEX, unix.SYS_MMAP, unix.SYS_MUNMAP, unix.SYS_MPROTECT, unix.SYS_MADVISE, unix.SYS_BRK,
+	unix.SYS_RT_SIGACTION, unix.SYS_RT_SIGPROCMASK, unix.SYS_RT_SIGRETURN, unix.SYS_SIGALTSTACK,
+	unix.SYS_CLOCK_GETTIME, unix.SYS_NANOSLEEP, unix.SYS_CLOCK_NANOSLEEP, unix.SYS_RESTART_SYSCALL,
+	unix.SYS_SCHED_YIELD, unix.SYS_SCHED_GETAFFINITY, unix.SYS_GETPID, unix.SYS_GETTID,
+	unix.SYS_EXIT, unix.SYS_EXIT_GROUP, unix.SYS_GETRANDOM,
+	// A thread that glibc starts (in a program built with cgo) registers
+	// these.
+	unix.SYS_SET_ROBUST_LIST, unix.SYS_RSEQ,
 }
 
 // cloneNewFlags are clone's CLONE_NEW* flags (CLONE_NEWTIME is clone3's and
@@ -68,16 +70,28 @@ func on(nr uint32, body ...unix.SockFilter) []unix.SockFilter {
 	return append([]unix.SockFilter{bpfJump(unix.BPF_JEQ, nr, 0, uint8(len(body)))}, body...) //nolint:gosec // short blocks
 }
 
-// seccompFilter is the child's filter for a process with id pid:
+// refused is the answer to a call that is not on the list: ENOSYS, as if
+// the kernel did not have it, so that code that probes for a newer call
+// falls back as it would on an older kernel, where EPERM can read as a
+// failure worth retrying or reporting. A call on the list made with
+// arguments the filter refuses fails with EPERM.
+const refused = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
+
+// seccompFilter is the child's filter for a process with id pid: an
+// allowlist. Anything not allowed fails with ENOSYS (refused), which leaves
+// the child no way to open a file, start a program, make or connect a
+// socket, or reach any kernel facility it does not use.
 //   - a call of another architecture's convention is refused;
-//   - deniedSyscalls are refused;
-//   - clone3 fails with ENOSYS, so callers fall back to clone, whose flags
-//     a filter can read; clone with a CLONE_NEW* flag is refused;
-//   - sendto with a destination address or MSG_FASTOPEN is refused, and
-//     sendmsg with MSG_FASTOPEN;
+//   - allowedSyscalls are allowed;
+//   - clone is allowed for a thread (CLONE_THREAD) without a CLONE_NEW*
+//     flag; clone3 is refused, so callers fall back to clone, whose flags a
+//     filter can read;
+//   - sendto is allowed without a destination address or MSG_FASTOPEN, and
+//     sendmsg without MSG_FASTOPEN;
 //   - shutdown is allowed only for SHUT_WR: SHUT_RD on the listener would
 //     return it to a state from which it can connect;
-//   - setsockopt TCP_FASTOPEN_CONNECT is refused;
+//   - setsockopt is allowed but for TCP_FASTOPEN_CONNECT;
+//   - prlimit64 is allowed to read the process's own limits;
 //   - kill and tgkill are allowed only for the process itself.
 //
 // sendmsg's address cannot be inspected by a filter (it is behind a
@@ -97,6 +111,10 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 	}
 	deny := unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 	allow := uint32(unix.SECCOMP_RET_ALLOW)
+	unlisted := refused
+	if seccompLogUnlisted {
+		unlisted = unix.SECCOMP_RET_LOG
+	}
 	f := []unix.SockFilter{
 		bpfLoad(offArch),
 		bpfJump(unix.BPF_JEQ, arch, 1, 0),
@@ -107,15 +125,16 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 		// The x32 convention sets bit 30 of the number.
 		f = append(f, bpfJump(unix.BPF_JGE, 0x40000000, 0, 1), bpfRet(deny))
 	}
-	for _, nr := range deniedSyscalls {
-		f = append(f, bpfJump(unix.BPF_JEQ, nr, 0, 1), bpfRet(deny))
+	for _, nr := range allowedSyscalls {
+		f = append(f, bpfJump(unix.BPF_JEQ, nr, 0, 1), bpfRet(allow))
 	}
-	f = append(f, on(unix.SYS_CLONE3, bpfRet(unix.SECCOMP_RET_ERRNO|uint32(unix.ENOSYS)))...)
+	f = append(f, on(unix.SYS_CLONE3, bpfRet(refused))...)
 	// Every block below loads an argument and so ends in returns.
 	// clone(flags, ...) on both architectures.
 	f = append(f, on(unix.SYS_CLONE,
 		bpfLoad(argLow(0)),
-		bpfJump(unix.BPF_JSET, cloneNewFlags, 0, 1),
+		bpfJump(unix.BPF_JSET, cloneNewFlags, 1, 0),
+		bpfJump(unix.BPF_JSET, unix.CLONE_THREAD, 1, 0),
 		bpfRet(deny),
 		bpfRet(allow),
 	)...)
@@ -153,6 +172,18 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 		bpfRet(deny),
 		bpfRet(allow),
 	)...)
+	// prlimit64(pid, resource, new, old): reading the process's own limits
+	// (pid 0, no new limit), as descriptorLimit does.
+	f = append(f, on(unix.SYS_PRLIMIT64,
+		bpfLoad(argLow(0)),
+		bpfJump(unix.BPF_JEQ, 0, 0, 5),
+		bpfLoad(argLow(2)),
+		bpfJump(unix.BPF_JEQ, 0, 0, 3),
+		bpfLoad(argHigh(2)),
+		bpfJump(unix.BPF_JEQ, 0, 0, 1),
+		bpfRet(allow),
+		bpfRet(deny),
+	)...)
 	// kill(pid, sig) and tgkill(tgid, tid, sig): the kernel reads the first
 	// argument as a 32-bit pid.
 	for _, nr := range []uint32{unix.SYS_KILL, unix.SYS_TGKILL} {
@@ -163,25 +194,33 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 			bpfRet(deny),
 		)...)
 	}
-	return append(f, bpfRet(allow)), nil
+	return append(f, bpfRet(unlisted)), nil
+}
+
+// seccompAvailable reports whether the kernel has seccomp filters.
+func seccompAvailable() error {
+	if _, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("%w: seccomp: %v", ErrNoConfinement, err) //nolint:errorlint // one wrapped error
+	}
+	return nil
 }
 
 // restrictSyscalls installs seccompFilter on every thread. The caller has set
 // no_new_privs.
-func restrictSyscalls() (string, error) {
+func restrictSyscalls() error {
 	f, err := seccompFilter(uint32(os.Getpid())) //nolint:gosec // a pid
 	if err != nil {
-		return "", err
+		return err
 	}
 	prog := unix.SockFprog{Len: uint16(len(f)), Filter: &f[0]} //nolint:gosec // a short program
 	r, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER,
 		unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&prog)))
 	runtime.KeepAlive(f)
 	if errno != 0 {
-		return "", fmt.Errorf("seccomp: %w", errno)
+		return fmt.Errorf("seccomp: %w", errno)
 	}
 	if r != 0 {
-		return "", fmt.Errorf("seccomp: thread %d could not take the filter", r)
+		return fmt.Errorf("seccomp: thread %d could not take the filter", r)
 	}
-	return "seccomp", nil
+	return nil
 }

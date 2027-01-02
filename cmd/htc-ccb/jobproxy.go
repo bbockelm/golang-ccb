@@ -39,7 +39,7 @@ func runJobProxyChild(args []string) error {
 	gid := fs.Int("gid", -1, "group id to run as; -1 keeps the process's own")
 	idle := fs.Duration("idle", jobproxy.DefaultIdleTimeout, "exit after this long with no connection")
 	handshake := fs.Duration("handshake", jobproxy.DefaultHandshakeTimeout, "how long a client has for its handshake")
-	require := fs.Bool("require-confinement", true, "refuse to serve without Landlock or Seatbelt")
+	require := fs.Bool("require-confinement", true, "refuse to serve without the seccomp allowlist (Linux) or Seatbelt (macOS)")
 	perJob := fs.Int("per-job", jobproxy.DefaultMaxAuthenticatedPerSecret, "connections of one secret in their handshakes kept when the child is full")
 	if err := fs.Parse(args); err != nil {
 		return err

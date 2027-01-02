@@ -7,8 +7,12 @@ import (
 	"runtime"
 )
 
-// restrictSyscalls has no filter for this architecture; Landlock alone
-// confines the child.
-func restrictSyscalls() (string, error) {
-	return "", fmt.Errorf("%w: no seccomp filter for %s", errNoSeccomp, runtime.GOARCH)
+// seccompAvailable reports that there is no seccomp filter for this
+// architecture, where Landlock alone is not enough for
+// CCB_JOB_PROXY_REQUIRE_CONFINEMENT.
+func seccompAvailable() error {
+	return fmt.Errorf("%w: no seccomp filter for %s", ErrNoConfinement, runtime.GOARCH)
 }
+
+// restrictSyscalls is not called without a filter.
+func restrictSyscalls() error { return seccompAvailable() }

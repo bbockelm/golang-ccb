@@ -33,7 +33,12 @@ type probeResult struct {
 func runProbe() int {
 	var r probeResult
 	fastOpen := fastOpenSetUp()
-	how, err := Confine()
+	// Start the runtime's poller first, as the child's listener does.
+	if _, err := net.FileListener(os.NewFile(3, "held")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	how, err := confine(os.Getenv(envNoLandlock) != "")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -90,7 +95,7 @@ func TestConfine(t *testing.T) {
 	defer func() { _ = heldFile.Close() }()
 	cmd := exec.Command(os.Args[0])
 	cmd.ExtraFiles = []*os.File{heldFile}
-	cmd.Env = []string{envProbe + "=" + file, "JOBPROXY_TEST_DIAL=" + ln.Addr().String()}
+	cmd.Env = childEnv(envProbe+"="+file, "JOBPROXY_TEST_DIAL="+ln.Addr().String())
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -115,6 +120,9 @@ func TestConfine(t *testing.T) {
 	} else if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
 		t.Errorf("confined by %s, without the seccomp filter", r.Confined)
 	}
+	if os.Getenv(envNoLandlock) != "" && strings.Contains(r.Confined, "landlock") {
+		t.Errorf("confined by %s with %s set", r.Confined, envNoLandlock)
+	}
 }
 
 // A child process, confined, serves the proxy through the broker: the
@@ -126,7 +134,7 @@ func TestExecChild(t *testing.T) {
 	_, release, _ := reg.Register(secret, "slot1", os.Getuid(), "")
 	defer release()
 	h := &testHandler{reg: reg, names: map[string]string{"echo.test:7": echoServer(t)}}
-	spawn := ExecSpawner(os.Args[0], nil, []string{envChild + "=confined"}, nil)
+	spawn := ExecSpawner(os.Args[0], nil, childEnv(envChild+"=confined"), nil)
 	sup, addr := proxyUnder(t, h, spawn, nil)
 	c, err := dialSOCKS(t, addr, secret, "echo.test:7")
 	if err != nil {
@@ -156,7 +164,7 @@ func TestExecChildGivesUpRoot(t *testing.T) {
 	defer release()
 	h := &testHandler{reg: reg, names: map[string]string{"echo.test:7": echoServer(t)}}
 	var log bytes.Buffer
-	spawn := ExecSpawner(os.Args[0], nil, []string{envChild + "=confined:65534:65534"},
+	spawn := ExecSpawner(os.Args[0], nil, childEnv(envChild+"=confined:65534:65534"),
 		slog.New(slog.NewTextHandler(&log, nil)))
 	_, addr := proxyUnder(t, h, spawn, nil)
 	c, err := dialSOCKS(t, addr, secret, "echo.test:7")

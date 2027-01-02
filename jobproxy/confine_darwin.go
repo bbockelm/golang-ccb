@@ -18,3 +18,6 @@ func Confine() (string, error) {
 	}
 	return "seatbelt", nil
 }
+
+// confine is Confine; Landlock is Linux's.
+func confine(bool) (string, error) { return Confine() }

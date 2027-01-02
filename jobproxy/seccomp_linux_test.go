@@ -14,8 +14,8 @@ import (
 )
 
 // syscallProbe makes calls the filter decides on, with arguments for which
-// the kernel itself answers something other than EPERM, and reports each
-// call's errno ("" for success).
+// the kernel itself answers something other than EPERM or ENOSYS, and
+// reports each call's errno ("" for success).
 func syscallProbe() map[string]string {
 	errOf := func(_, _ uintptr, e unix.Errno) string {
 		if e == 0 {
@@ -24,6 +24,8 @@ func syscallProbe() map[string]string {
 		return e.Error()
 	}
 	const nobody = 0x3fffffff // no such process
+	root, _ := unix.BytePtrFromString("/")
+	var st unix.Stat_t
 	var sa unix.RawSockaddrInet4
 	addr := uintptr(unsafe.Pointer(&sa))
 	self := uintptr(os.Getpid())
@@ -55,8 +57,23 @@ func syscallProbe() map[string]string {
 		"bpf":             errOf(unix.Syscall(unix.SYS_BPF, ^uintptr(0)>>33, 0, 0)),
 		"keyctl":          errOf(unix.Syscall6(unix.SYS_KEYCTL, ^uintptr(0)>>33, 0, 0, 0, 0, 0)),
 		"process_madvise": errOf(unix.Syscall6(unix.SYS_PROCESS_MADVISE, ^uintptr(0), 0, 0, 0, 0, 0)),
+		// Allowed, these would succeed or fail with EFAULT.
+		"openat":       errOf(unix.Syscall6(unix.SYS_OPENAT, atFDCWD, uintptr(unsafe.Pointer(root)), unix.O_RDONLY|unix.O_CLOEXEC, 0, 0, 0)),
+		"openat2":      errOf(unix.Syscall6(unix.SYS_OPENAT2, atFDCWD, uintptr(unsafe.Pointer(root)), 0, 0, 0, 0)),
+		"stat":         errOf(unix.Syscall6(fstatatNR, atFDCWD, uintptr(unsafe.Pointer(root)), uintptr(unsafe.Pointer(&st)), 0, 0, 0)),
+		"statx":        errOf(unix.Syscall6(unix.SYS_STATX, atFDCWD, uintptr(unsafe.Pointer(root)), 0, 0, 0, 0)),
+		"execve":       errOf(unix.Syscall(unix.SYS_EXECVE, 0, 0, 0)),
+		"execveat":     errOf(unix.Syscall6(unix.SYS_EXECVEAT, atFDCWD, 0, 0, 0, 0, 0)),
+		"memfd_create": errOf(unix.Syscall(unix.SYS_MEMFD_CREATE, 0, 0, 0)),
+		"ioctl":        errOf(unix.Syscall(unix.SYS_IOCTL, ^uintptr(0), 0, 0)),
+		// A process, not a thread: CLONE_SIGHAND without CLONE_VM, which
+		// the kernel refuses with EINVAL if the filter lets it by.
+		"fork": errOf(unix.Syscall(unix.SYS_CLONE, uintptr(unix.SIGCHLD)|unix.CLONE_SIGHAND, 0, 0)),
 	}
 }
+
+// atFDCWD is AT_FDCWD as a system call's argument.
+const atFDCWD = ^uintptr(99) // -100
 
 // fastOpenSetUp runs before confinement: it makes the socket fastOpenProbe
 // needs, and returns the probe, for a process whose descriptor 3 is a
@@ -98,17 +115,21 @@ func fastOpenProbe(held, fresh int, service string) map[string]string {
 
 func checkSyscallProbe(t *testing.T, got map[string]string) {
 	t.Helper()
-	eperm := unix.EPERM.Error()
+	// Calls off the list fail with ENOSYS, calls on it with refused
+	// arguments with EPERM.
+	eperm, enosys := unix.EPERM.Error(), unix.ENOSYS.Error()
 	for call, want := range map[string]string{
-		"socket": eperm, "connect": eperm, "sendto addressed": eperm,
-		"sendto": unix.EBADF.Error(), "kill other": eperm, "kill self": "", "kill parent": eperm, "unix socket": eperm,
-		"tgkill other": eperm, "ptrace": eperm, "io_uring_setup": eperm,
+		"socket": enosys, "connect": enosys, "sendto addressed": eperm,
+		"sendto": unix.EBADF.Error(), "kill other": eperm, "kill self": "", "kill parent": eperm, "unix socket": enosys,
+		"tgkill other": eperm, "ptrace": enosys, "io_uring_setup": enosys,
 		"sendto fastopen": eperm, "shutdown write": unix.EBADF.Error(),
 		"setsockopt fastopen connect": eperm, "setsockopt nodelay": unix.EBADF.Error(),
-		"clone newuser": eperm, "clone3": unix.ENOSYS.Error(), "unshare": eperm, "setns": eperm,
-		"userfaultfd": eperm, "perf_event_open": eperm, "bpf": eperm, "keyctl": eperm,
-		"process_madvise": eperm,
+		"clone newuser": eperm, "clone3": enosys, "unshare": enosys, "setns": enosys,
+		"userfaultfd": enosys, "perf_event_open": enosys, "bpf": enosys, "keyctl": enosys,
+		"process_madvise": enosys,
 		"shutdown read":   eperm, "sendmsg fastopen": eperm, "sendmsg fastopen fresh": eperm,
+		"openat": enosys, "openat2": enosys, "stat": enosys, "statx": enosys, "execve": enosys, "execveat": enosys,
+		"memfd_create": enosys, "ioctl": enosys, "fork": eperm,
 	} {
 		if got[call] != want {
 			t.Errorf("%s in the confined process: %q, want %q", call, got[call], want)
@@ -130,7 +151,7 @@ func TestSeccompFilterJumps(t *testing.T) {
 			}
 		}
 	}
-	if last := f[len(f)-1]; last.Code != unix.BPF_RET|unix.BPF_K || last.K != unix.SECCOMP_RET_ALLOW {
+	if last := f[len(f)-1]; last.Code != unix.BPF_RET|unix.BPF_K || last.K != refused {
 		t.Errorf("the program ends %+v", last)
 	}
 }
@@ -191,9 +212,30 @@ func TestSeccompFilterDecisions(t *testing.T) {
 	}
 	deny := unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 	allow := uint32(unix.SECCOMP_RET_ALLOW)
-	for _, nr := range deniedSyscalls {
-		if got := runFilter(t, f, arch, nr); got != deny {
-			t.Errorf("call %d: %#x", nr, got)
+	for _, nr := range allowedSyscalls {
+		if got := runFilter(t, f, arch, nr); got != allow {
+			t.Errorf("listed call %d: %#x", nr, got)
+		}
+	}
+	// Calls the child must never make: files, programs, sockets, other
+	// processes, namespaces, mounts and kernel facilities.
+	for _, nr := range append([]uint32{
+		unix.SYS_OPENAT, unix.SYS_OPENAT2, fstatatNR, unix.SYS_STATX, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2,
+		unix.SYS_READLINKAT, unix.SYS_GETDENTS64, unix.SYS_CHDIR, unix.SYS_FCHDIR, unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
+		unix.SYS_UNLINKAT, unix.SYS_RENAMEAT2, unix.SYS_MKDIRAT, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_EXECVE, unix.SYS_EXECVEAT, unix.SYS_MEMFD_CREATE, unix.SYS_IOCTL, unix.SYS_DUP3,
+		unix.SYS_SOCKET, unix.SYS_SOCKETPAIR, unix.SYS_CONNECT, unix.SYS_BIND, unix.SYS_LISTEN, unix.SYS_SENDMMSG,
+		unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV, unix.SYS_PIDFD_OPEN, unix.SYS_PIDFD_GETFD,
+		unix.SYS_PIDFD_SEND_SIGNAL, unix.SYS_TKILL, unix.SYS_RT_SIGQUEUEINFO, unix.SYS_RT_TGSIGQUEUEINFO,
+		unix.SYS_IO_URING_SETUP, unix.SYS_IO_URING_ENTER, unix.SYS_IO_URING_REGISTER,
+		unix.SYS_UNSHARE, unix.SYS_SETNS, unix.SYS_MOUNT, unix.SYS_UMOUNT2, unix.SYS_PIVOT_ROOT, unix.SYS_CHROOT,
+		unix.SYS_FSOPEN, unix.SYS_FSMOUNT, unix.SYS_MOVE_MOUNT, unix.SYS_OPEN_TREE, unix.SYS_OPEN_BY_HANDLE_AT,
+		unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY, unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN,
+		unix.SYS_USERFAULTFD, unix.SYS_PROCESS_MADVISE, unix.SYS_KEXEC_LOAD, unix.SYS_FINIT_MODULE,
+		unix.SYS_PRCTL, unix.SYS_SECCOMP, unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_WAIT4,
+	}, archRefused...) {
+		if got := runFilter(t, f, arch, nr); got != refused {
+			t.Errorf("call %d: %#x, want refused", nr, got)
 		}
 	}
 	const threadFlags = unix.CLONE_VM | unix.CLONE_FS | unix.CLONE_FILES | unix.CLONE_SIGHAND |
@@ -209,6 +251,8 @@ func TestSeccompFilterDecisions(t *testing.T) {
 		{"clone into a new user namespace", unix.SYS_CLONE, []uint64{unix.CLONE_NEWUSER}, deny},
 		{"clone into a new network namespace", unix.SYS_CLONE, []uint64{uint64(unix.SIGCHLD) | unix.CLONE_NEWNET}, deny},
 		{"clone into a new mount namespace", unix.SYS_CLONE, []uint64{unix.CLONE_NEWNS}, deny},
+		{"clone of a process", unix.SYS_CLONE, []uint64{uint64(unix.SIGCHLD)}, deny},
+		{"clone of a thread in a new namespace", unix.SYS_CLONE, []uint64{threadFlags | unix.CLONE_NEWNET}, deny},
 		{"clone3", unix.SYS_CLONE3, nil, unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)},
 		{"sendto", unix.SYS_SENDTO, []uint64{3, 0, 1, unix.MSG_NOSIGNAL, 0, 0}, allow},
 		{"sendto addressed", unix.SYS_SENDTO, []uint64{3, 0, 1, 0, 0x1000, 16}, deny},

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -16,18 +17,22 @@ import (
 func landlockABI() (int, error) {
 	v, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, unix.LANDLOCK_CREATE_RULESET_VERSION)
 	if errno != 0 {
-		return 0, fmt.Errorf("%w: Landlock: %v", ErrNoConfinement, errno) //nolint:errorlint // one wrapped error
+		return 0, fmt.Errorf("landlock: %w", errno)
 	}
 	return int(v), nil //nolint:gosec // a small version number
 }
 
-// ConfinementAvailable reports the mechanism Confine would use.
+// ConfinementAvailable reports what Confine would apply: the seccomp
+// allowlist, which it requires, and Landlock where the kernel has it.
 func ConfinementAvailable() (string, error) {
-	abi, err := landlockABI()
-	if err != nil {
+	if err := seccompAvailable(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("landlock (ABI %d)", abi), nil
+	how := seccompLayer
+	if abi, err := landlockABI(); err == nil {
+		how += fmt.Sprintf(" + landlock (ABI %d)", abi)
+	}
+	return how, nil
 }
 
 // landlockAttr handles every access right the ABI knows and allows none: no
@@ -56,31 +61,28 @@ func landlockAttr(abi int) unix.LandlockRulesetAttr {
 	return a
 }
 
-// errNoSeccomp reports that there is no seccomp filter for this
-// architecture.
-var errNoSeccomp = errors.New("no seccomp filter")
+// seccompLayer names the seccomp filter in what Confine reports.
+const seccompLayer = "seccomp allowlist"
 
-// Confine puts every thread of the process in a Landlock domain that allows
-// nothing (landlockAttr), then, on amd64 and arm64, under a seccomp filter
-// (seccompFilter). Neither can be lifted.
-func Confine() (string, error) {
+// Confine confines every thread of the process for good: under the seccomp
+// allowlist (seccompFilter), which it requires, and, where the kernel has
+// Landlock, in a Landlock domain that allows nothing (landlockAttr). It
+// returns the layers applied. Without the seccomp filter (a kernel without
+// seccomp, or an architecture it has no filter for) it applies Landlock
+// alone if it can and returns an error wrapping ErrNoConfinement.
+func Confine() (string, error) { return confine(false) }
+
+// confine is Confine, with Landlock left out when skipLandlock is set:
+// how the child runs on a kernel without it, which tests use.
+func confine(skipLandlock bool) (string, error) {
 	// Where a step applies to the calling thread only (no_new_privs under
 	// cgo, which the TSYNC steps after it need), every step must run on it.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	abi, err := landlockABI()
-	if err != nil {
-		return "", err
-	}
-	attr := landlockAttr(abi)
-	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
-	if errno != 0 {
-		return "", fmt.Errorf("landlock_create_ruleset: %w", errno)
-	}
-	defer func() { _ = unix.Close(int(fd)) }() //nolint:gosec // a descriptor
+	seccompErr := seccompAvailable()
 	// Go makes a call on every thread only in a program without cgo; with
 	// cgo, a kernel that has TSYNC does it itself.
-	err = allThreads(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1, 0)
+	err := allThreads(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1, 0)
 	tsync := errors.Is(err, syscall.ENOTSUP)
 	if tsync {
 		err = unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
@@ -88,23 +90,46 @@ func Confine() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", err)
 	}
+	var layers []string
+	if !skipLandlock {
+		// Without Landlock in the kernel (before 5.13, or not in lsm=),
+		// the seccomp allowlist and the account split confine the child.
+		if abi, err := landlockABI(); err == nil {
+			if err := restrictLandlock(abi, tsync); err != nil {
+				layers = append(layers, "landlock not applied: "+err.Error())
+			} else {
+				layers = append(layers, fmt.Sprintf("landlock (ABI %d)", abi))
+			}
+		}
+	}
+	if seccompErr != nil {
+		return strings.Join(layers, " + "), seccompErr
+	}
+	if err := restrictSyscalls(); err != nil {
+		return strings.Join(layers, " + "), err
+	}
+	return strings.Join(append([]string{seccompLayer}, layers...), " + "), nil
+}
+
+// restrictLandlock puts every thread in a Landlock domain that allows
+// nothing the ABI governs.
+func restrictLandlock(abi int, tsync bool) error {
+	attr := landlockAttr(abi)
+	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return fmt.Errorf("landlock_create_ruleset: %w", errno)
+	}
+	defer func() { _ = unix.Close(int(fd)) }() //nolint:gosec // a descriptor
 	if tsync {
 		if _, _, errno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, unix.LANDLOCK_RESTRICT_SELF_TSYNC, 0); errno != 0 {
-			return "", fmt.Errorf("landlock_restrict_self: %w", errno)
+			return fmt.Errorf("landlock_restrict_self: %w", errno)
 		}
-	} else if err := allThreads(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0); err != nil {
-		return "", fmt.Errorf("landlock_restrict_self: %w", err)
+		return nil
 	}
-	how := fmt.Sprintf("landlock (ABI %d)", abi)
-	switch filter, err := restrictSyscalls(); {
-	case err == nil:
-		how += " and " + filter
-	case errors.Is(err, errNoSeccomp):
-		how += "; " + err.Error()
-	default:
-		return "", err
+	if err := allThreads(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0); err != nil {
+		return fmt.Errorf("landlock_restrict_self: %w", err)
 	}
-	return how, nil
+	return nil
 }
 
 func allThreads(trap, a1, a2, a3 uintptr) error {

@@ -102,17 +102,19 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   in the child, which holds no credentials, has no environment from the broker,
   runs with real, effective and saved ids of an unprivileged account
   (`CCB_JOB_PROXY_USER`), and before it reads any input gives up all file access
-  and outgoing connections: Landlock on Linux, `sandbox_init` with a deny-all
-  profile on macOS. Landlock also keeps it from tracing the broker. On Linux
-  amd64 and arm64 a seccomp filter also refuses `socket`, `socketpair`,
-  `connect`, `bind`, `sendto` with an address, `sendto` and `sendmsg` with
-  `MSG_FASTOPEN`, `setsockopt(TCP_FASTOPEN_CONNECT)`, `shutdown` other than
-  `SHUT_WR`, `sendmmsg`, `ptrace`, `process_vm_readv`/`writev`,
-  `process_madvise`, `pidfd_getfd`, `pidfd_send_signal`, `tkill`, signal
-  queueing, `io_uring`, `kill` and `tgkill` to other processes, `unshare`,
-  `setns`, `clone` with a `CLONE_NEW*` flag, the mount calls, `pivot_root`,
-  `chroot`, file handles, keys, `bpf`, `perf_event_open`, `userfaultfd`,
-  `kexec` and modules; `clone3` fails with `ENOSYS`. A
+  and outgoing connections. On Linux amd64 and arm64 a seccomp allowlist
+  admits only the calls the child needs: reading and writing descriptors it
+  holds, `accept4` on its listener, `recvmsg`, memory, signals, timers and
+  futexes, and threads. It refuses every call that names a path (`open`,
+  `openat`, `openat2`, `creat`, the `stat` family), `execve`, `socket`,
+  `connect` and `bind`; unlisted calls fail with `ENOSYS`. Of the calls it
+  admits, it refuses with `EPERM` `sendto` with an address or `MSG_FASTOPEN`,
+  `sendmsg` with `MSG_FASTOPEN`, `setsockopt(TCP_FASTOPEN_CONNECT)`, `shutdown`
+  other than `SHUT_WR`, `kill` and `tgkill` to other processes, `clone` of a
+  process or with a `CLONE_NEW*` flag, and `prlimit64` on another process or
+  to set a limit. Where the kernel has Landlock, it adds a layer that also
+  keeps the child from tracing the broker. On macOS `sandbox_init` applies a
+  deny-all profile. A
   broker not run as root cannot clear its supplementary groups; the child keeps
   them and logs a warning. The broker
   checks each frame the child sends (§4), and that a socket handed over is a TCP
@@ -217,7 +219,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_USERS` | the accounts that may register: names, or `*` for every account but root. Unset, the accounts `DEDICATED_EXECUTE_ACCOUNT_REGEXP` matches and those named by `SLOT<N>_USER` |
 | `CCB_JOB_PROXY_NEXT_HOP` | one next hop for job streams: a sinful, or a `wss://`, `ws://`, `wts://`, `https://`, `http://` or `tcp://` carrier. Unset, the broker's own next hops |
 | `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, `nobody` when the broker's real or effective user is root, otherwise the broker's own. Where jobs run as `nobody`, set it to an account of its own: a job running as the child's user can signal it |
-| `CCB_JOB_PROXY_REQUIRE_CONFINEMENT` | refuse to run the child without Landlock or Seatbelt (`true`) |
+| `CCB_JOB_PROXY_REQUIRE_CONFINEMENT` | refuse to run the child without the seccomp allowlist on Linux or Seatbelt on macOS (`true`) |
 | `CCB_JOB_PROXY_IDLE_TIMEOUT` | seconds the child stays with nothing to do (60) |
 | `CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT` | seconds the jobs' carrier stays without streams (120) |
 | `CCB_JOB_PROXY_HANDSHAKE_TIMEOUT` | seconds a client has to finish its request, and the broker to be handed a socket after a connect (10) |
@@ -303,11 +305,11 @@ broker is down receives the secret.
 ## 7. Platforms
 
 The proxy runs where the child can be handed a socket: Linux and macOS, and
-other Unix systems without confinement. Landlock needs Linux 5.13; it blocks the
-child's outgoing TCP connections from Linux 6.7 (ABI 4), and its signals to the
-broker and connections to abstract Unix sockets from 6.12 (ABI 6). On amd64 and
-arm64 the seccomp filter refuses new sockets, `connect` and TCP Fast Open on
-every kernel. On
-other architectures there is no filter: before ABI 4 the child can still open
-TCP connections, and it can connect to Unix sockets by path; it holds no
-credentials to use on them. On Windows the proxy is not available.
+other Unix systems without confinement. On Linux amd64 and arm64 the seccomp
+allowlist and the separate account confine the child from Linux 3.17, RHEL 8
+and 9 included. Landlock adds a layer where the kernel has it (Linux 5.13 and
+later, with `landlock` in `lsm=`); the log line names the layers applied, for
+example `seccomp allowlist + landlock (ABI 8)`. On other Linux architectures
+there is no filter, so the child does not start unless
+`CCB_JOB_PROXY_REQUIRE_CONFINEMENT = false`. On Windows the proxy is not
+available.

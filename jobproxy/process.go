@@ -25,10 +25,14 @@ const (
 type ChildOptions struct {
 	// UID and GID are the ids the child takes; -1 keeps the process's own.
 	UID, GID int
-	// RequireConfinement refuses to serve without Landlock or Seatbelt.
+	// RequireConfinement refuses to serve without the seccomp allowlist on
+	// Linux or Seatbelt on macOS.
 	RequireConfinement bool
-	IdleTimeout        time.Duration
-	HandshakeTimeout   time.Duration
+	// SkipLandlock leaves Landlock out on Linux, as on a kernel without it,
+	// leaving the seccomp allowlist alone. It is for testing that case.
+	SkipLandlock     bool
+	IdleTimeout      time.Duration
+	HandshakeTimeout time.Duration
 	// MaxAuthenticatedPerSecret is ChildConfig's.
 	MaxAuthenticatedPerSecret int
 	Logger                    *slog.Logger
@@ -67,18 +71,20 @@ func RunChildProcess(ctx context.Context, opts ChildOptions) error {
 			return fmt.Errorf("jobproxy: giving up the broker's identity: %w", err)
 		}
 	} else if err := dropGroups(); err != nil {
-		// Run without root, the child keeps the broker's groups; Landlock or
-		// Seatbelt still refuses it every file.
+		// Run without root, the child keeps the broker's groups; the seccomp
+		// allowlist or Seatbelt still refuses it every file.
 		log.Warn("job proxy child runs with the broker's supplementary groups", "error", err)
 	}
-	how, err := Confine()
+	// The listener and connection above start the runtime's poller, which
+	// the seccomp allowlist would refuse to create afterwards.
+	how, err := confine(opts.SkipLandlock)
 	switch {
 	case err == nil:
-		log.Debug("job proxy child confined", "by", how)
+		log.Info("job proxy child confined", "by", how)
 	case opts.RequireConfinement:
 		return fmt.Errorf("jobproxy: confining the child: %w", err)
 	default:
-		log.Warn("job proxy child runs unconfined", "error", err)
+		log.Warn("job proxy child runs without the seccomp allowlist or Seatbelt", "error", err, "by", how)
 	}
 	return RunChild(ctx, ChildConfig{Listener: ln, Control: ctrl, IdleTimeout: opts.IdleTimeout,
 		HandshakeTimeout: opts.HandshakeTimeout, MaxAuthenticatedPerSecret: opts.MaxAuthenticatedPerSecret, Logger: log})
