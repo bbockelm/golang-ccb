@@ -89,7 +89,7 @@ func TestJobProxyKnobs(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	sock := &jobProxySocket{ln: ln}
-	local := t.TempDir()
+	local := localDir(t)
 	jc, err := configureJobProxy(proxyConfig(t, strings.Join([]string{
 		"LOCAL_DIR = " + local,
 		"SLOT1_USER = slot1",
@@ -176,7 +176,7 @@ func TestJobProxyChildMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	jc, err := configureJobProxy(proxyConfig(t, "LOCAL_DIR = "+t.TempDir()+"\nCCB_JOB_PROXY_REQUIRE_CONFINEMENT = false\nCCB_JOB_PROXY_IDLE_TIMEOUT = 1"),
+	jc, err := configureJobProxy(proxyConfig(t, "LOCAL_DIR = "+localDir(t)+"\nCCB_JOB_PROXY_REQUIRE_CONFINEMENT = false\nCCB_JOB_PROXY_IDLE_TIMEOUT = 1"),
 		&jobProxySocket{ln: ln}, testLogger(t), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -219,4 +219,15 @@ func TestJobProxyChildMode(t *testing.T) {
 	if sup.Spawned() != 1 {
 		t.Errorf("%d children started, want 1", sup.Spawned())
 	}
+}
+
+// localDir is a new directory only its owner may write, whatever the
+// umask: t.TempDir's are made with it.
+func localDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // as a LOCAL_DIR is
+		t.Fatal(err)
+	}
+	return dir
 }

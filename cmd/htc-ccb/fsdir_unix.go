@@ -14,7 +14,7 @@ import (
 // prepareFSDir makes dir ready for FS authentication, for a broker whose
 // effective user id is brokerUID: a directory, not a symlink, owned by root
 // or brokerUID, world-writable with the sticky bit, in a parent owned by
-// root or brokerUID that others may write to only if it too is sticky. A
+// root or brokerUID that group or others may write to only if it too is sticky. A
 // missing dir is made in its parent. Everything is checked and changed
 // through descriptors, not by path.
 func prepareFSDir(dir string, brokerUID int) error {
@@ -36,7 +36,7 @@ func prepareFSDir(dir string, brokerUID int) error {
 		return fmt.Errorf("%s is owned by user %d, not root or this broker", parent, st.Uid)
 	}
 	if st.Mode&0o022 != 0 && st.Mode&unix.S_ISVTX == 0 {
-		return fmt.Errorf("%s may be written by others and has no sticky bit", parent)
+		return fmt.Errorf("%s may be written by group or others and has no sticky bit", parent)
 	}
 	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Openat(pfd, base, flags, 0)

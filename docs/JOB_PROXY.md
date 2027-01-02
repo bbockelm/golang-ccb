@@ -223,7 +223,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS_PER_ACCOUNT` | registrations one account holds at once (64) |
 | `CCB_JOB_PROXY_MAX_REGISTRATIONS` | registrations of all accounts at once (1024) |
 | `CCB_JOB_PROXY_SKIP_OWNER_CHECK` | accept clients whatever account owns their connection (`false`). Needed where the broker cannot find a connection's owner: platforms other than Linux and macOS |
-| `CCB_JOB_PROXY_FS_DIR` | the directory `FS` authentication of a registration makes its marker in. Unset, `FS_LOCAL_DIR`, else `$(LOCAL_DIR)/job_proxy_fs`. The broker makes it world-writable with the sticky bit. It must not be a symlink; it and its parent must be owned by root or the broker's user, and the parent may be writable by others only with the sticky bit. It must not be under a `MOUNT_UNDER_SCRATCH` entry: the wrapper must see it as the broker does |
+| `CCB_JOB_PROXY_FS_DIR` | the directory `FS` authentication of a registration makes its marker in. Unset, `FS_LOCAL_DIR`, else `$(LOCAL_DIR)/job_proxy_fs`. The broker makes it world-writable with the sticky bit. It must not be a symlink; it and its parent must be owned by root or the broker's user, and the parent may be writable by group or others only with the sticky bit. It must not be under a `MOUNT_UNDER_SCRATCH` entry: the wrapper must see it as the broker does |
 | `CCB_JOB_PROXY_BANDWIDTH_PER_JOB` | bytes per second of one secret, both directions together (no limit) |
 | `CCB_JOB_PROXY_BANDWIDTH_TOTAL` | the same for all jobs (no limit) |
 | `CCB_JOB_PROXY_AUTH_FAILURE_RATE`, `CCB_JOB_PROXY_AUTH_FAILURE_BURST` | refused secrets per second (5, burst 20) past which a warning is logged |

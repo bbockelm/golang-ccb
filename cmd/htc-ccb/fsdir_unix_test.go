@@ -22,14 +22,14 @@ func TestPrepareFSDir(t *testing.T) {
 		}
 	}
 	t.Run("missing", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "fs")
+		dir := filepath.Join(localDir(t), "fs")
 		if err := prepareFSDir(dir, me); err != nil {
 			t.Fatal(err)
 		}
 		sticky(t, dir)
 	})
 	t.Run("too narrow", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "fs")
+		dir := filepath.Join(localDir(t), "fs")
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -39,7 +39,7 @@ func TestPrepareFSDir(t *testing.T) {
 		sticky(t, dir)
 	})
 	t.Run("symlink", func(t *testing.T) {
-		parent := t.TempDir()
+		parent := localDir(t)
 		target := filepath.Join(parent, "elsewhere")
 		if err := os.Mkdir(target, 0o700); err != nil {
 			t.Fatal(err)
@@ -56,7 +56,7 @@ func TestPrepareFSDir(t *testing.T) {
 		}
 	})
 	t.Run("a file", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "fs")
+		dir := filepath.Join(localDir(t), "fs")
 		if err := os.WriteFile(dir, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +65,7 @@ func TestPrepareFSDir(t *testing.T) {
 		}
 	})
 	t.Run("open parent", func(t *testing.T) {
-		parent := filepath.Join(t.TempDir(), "p")
+		parent := filepath.Join(localDir(t), "p")
 		if err := os.Mkdir(parent, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestPrepareFSDirOwner(t *testing.T) {
 		if me == 0 {
 			t.Skip("every directory here is root's")
 		}
-		parent := t.TempDir()
+		parent := localDir(t)
 		dir := filepath.Join(parent, "fs")
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -108,7 +108,7 @@ func TestPrepareFSDirOwner(t *testing.T) {
 		if me != 0 {
 			t.Skip("needs root to give the directory away")
 		}
-		dir := filepath.Join(t.TempDir(), "fs")
+		dir := filepath.Join(localDir(t), "fs")
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
