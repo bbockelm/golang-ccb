@@ -658,17 +658,26 @@ func TestJobProxyPolicyWithoutAllowlist(t *testing.T) {
 		"deny.test":    {netip.MustParseAddr("203.0.113.5")},
 		"mixed.test":   {netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("9.9.9.8")},
 	}
+	// Addresses that are loopback, unspecified, link-local or a cloud's
+	// metadata service written another way; refused as literals and as what
+	// a name resolves to.
+	special := []string{"::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe", "0.0.0.0", "::", "fe80::1%eth0",
+		"fd00:ec2::254", "100.100.100.200"}
+	for _, a := range special {
+		names["special-"+a+".test"] = []netip.Addr{netip.MustParseAddr(a)}
+	}
 	p := &jobProxyPolicy{all: true, exit: exit, lookup: func(_ context.Context, h string) ([]netip.Addr, error) {
 		if as, ok := names[strings.TrimSuffix(h, ".")]; ok {
 			return as, nil
 		}
 		return nil, errors.New("no such host")
 	}}
-	for _, tc := range []struct {
+	type resolveCase struct {
 		host string
 		port uint16
 		want string // the one address reached, or "" for a refusal
-	}{
+	}
+	cases := []resolveCase{
 		{"public.test", 443, "9.9.9.9"},
 		{"private.test", 22, "10.9.9.8"},
 		{"ula.test", 80, "fd00::1"},
@@ -684,7 +693,11 @@ func TestJobProxyPolicyWithoutAllowlist(t *testing.T) {
 		{"198.51.100.7", 80, ""},
 		{"unknown.test", 443, ""},
 		{"not a name", 443, ""},
-	} {
+	}
+	for _, a := range special {
+		cases = append(cases, resolveCase{a, 80, ""}, resolveCase{"special-" + a + ".test", 443, ""})
+	}
+	for _, tc := range cases {
 		got, err := p.resolve(t.Context(), tc.host, tc.port)
 		switch {
 		case tc.want == "" && err == nil:

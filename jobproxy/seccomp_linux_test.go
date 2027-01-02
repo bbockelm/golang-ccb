@@ -331,6 +331,14 @@ func TestSeccompFilterDecisions(t *testing.T) {
 		{"prctl set no_new_privs", unix.SYS_PRCTL, []uint64{unix.PR_SET_NO_NEW_PRIVS, 1}, einval},
 		{"prctl set dumpable", unix.SYS_PRCTL, []uint64{unix.PR_SET_DUMPABLE, 1}, einval},
 		{"prctl set ptracer", unix.SYS_PRCTL, []uint64{unix.PR_SET_PTRACER, 1}, einval},
+		// prlimit64(pid, resource, new, old): only reading the process's
+		// own limits.
+		{"prlimit64 reading its own", unix.SYS_PRLIMIT64, []uint64{0, unix.RLIMIT_NOFILE, 0, 0x1000}, allow},
+		{"prlimit64 setting its own", unix.SYS_PRLIMIT64, []uint64{0, unix.RLIMIT_NOFILE, 0x1000, 0}, deny},
+		{"prlimit64 setting its own, above 4G", unix.SYS_PRLIMIT64, []uint64{0, unix.RLIMIT_NOFILE, 1 << 32, 0}, deny},
+		{"prlimit64 reading another's", unix.SYS_PRLIMIT64, []uint64{1, unix.RLIMIT_NOFILE, 0, 0x1000}, deny},
+		{"prlimit64 reading its own by pid", unix.SYS_PRLIMIT64, []uint64{pid, unix.RLIMIT_NOFILE, 0, 0x1000}, deny},
+		{"prlimit64 setting another's", unix.SYS_PRLIMIT64, []uint64{1, unix.RLIMIT_NOFILE, 0x1000, 0}, deny},
 		{"kill self", unix.SYS_KILL, []uint64{pid, 0}, allow},
 		{"kill other", unix.SYS_KILL, []uint64{1, 0}, deny},
 		{"tgkill other", unix.SYS_TGKILL, []uint64{1, 1, 0}, deny},
@@ -342,6 +350,16 @@ func TestSeccompFilterDecisions(t *testing.T) {
 		}
 		if got := runFilter(t, f, a, tc.nr, tc.args...); got != tc.want {
 			t.Errorf("%s: %#x, want %#x", tc.name, got, tc.want)
+		}
+	}
+	// amd64's x32 convention: the same numbers with bit 30 set, refused
+	// even for listed calls.
+	if runtime.GOARCH == "amd64" {
+		for _, nr := range append([]uint32{unix.SYS_READ, unix.SYS_WRITE, unix.SYS_FUTEX, unix.SYS_KILL, unix.SYS_FCNTL,
+			unix.SYS_SOCKET, unix.SYS_OPENAT}, allowedSyscalls...) {
+			if got := runFilter(t, f, arch, 0x40000000|nr, pid, 0); got != deny {
+				t.Errorf("x32 call %d: %#x, want %#x", nr, got, deny)
+			}
 		}
 	}
 }
