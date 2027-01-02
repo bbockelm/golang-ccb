@@ -199,7 +199,7 @@ type vpnExit struct {
 
 // configureVPN reads the knobs of both ends of jobs' networks: the one that
 // serves jobs on v, and the one that dials for them.
-func configureVPN(d *daemon.Daemon, v *vpnSocket, outboundProxy bool, daemonTargets []string, log *logging.Logger) (vpnExit, error) {
+func configureVPN(d *daemon.Daemon, v *vpnSocket, outboundProxy, proxyExit bool, daemonTargets []string, log *logging.Logger) (vpnExit, error) {
 	cfg := d.Config()
 	if err := v.configure(cfg, log); err != nil {
 		return vpnExit{}, err
@@ -208,11 +208,11 @@ func configureVPN(d *daemon.Daemon, v *vpnSocket, outboundProxy bool, daemonTarg
 	if err := senders.load(cfg); err != nil {
 		return vpnExit{}, err
 	}
-	x, err := configureVPNExit(cfg, outboundProxy, log)
+	x, err := configureVPNExit(cfg, outboundProxy, proxyExit, log)
 	x.senders = senders
 	d.OnReconfig(senders.reconfig(log))
-	if x.on && senders.policy.Load() == nil {
-		log.Warn(logging.DestinationGeneral, "CCB_VPN_EXIT is on and CCB_VPN_ALLOW is not set: no broker may send jobs' traffic here")
+	if (x.on || proxyExit) && senders.policy.Load() == nil {
+		log.Warn(logging.DestinationGeneral, "this broker carries jobs' traffic and CCB_VPN_ALLOW is not set: no broker may send jobs' traffic here")
 	}
 	if x.on && len(daemonTargets) == 0 {
 		log.Warn(logging.DestinationGeneral, "CCB_VPN_EXIT is on and CCB_OUTBOUND_TARGET_ALLOWLIST is not set: "+
@@ -284,15 +284,21 @@ func (s *vpnSenders) reconfig(log *logging.Logger) func(*config.Config) {
 	}
 }
 
-// configureVPNExit reads the knobs of a broker that dials for jobs.
-func configureVPNExit(cfg *config.Config, outboundProxy bool, log *logging.Logger) (vpnExit, error) {
-	if !configBool(cfg, "CCB_VPN_EXIT", false) {
+// configureVPNExit reads the knobs of a broker that dials for jobs: for
+// their VPNs (CCB_VPN_EXIT) or their proxies (proxyExit, from
+// CCB_JOB_PROXY_EXIT). The deny-list and blocked ports apply to both.
+func configureVPNExit(cfg *config.Config, outboundProxy, proxyExit bool, log *logging.Logger) (vpnExit, error) {
+	on := configBool(cfg, "CCB_VPN_EXIT", false)
+	if !on && !proxyExit {
 		return vpnExit{}, nil
 	}
 	if !outboundProxy {
-		return vpnExit{}, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
+		if on {
+			return vpnExit{}, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
+		}
+		return vpnExit{}, errors.New("CCB_JOB_PROXY_EXIT needs CCB_OUTBOUND_PROXY = true")
 	}
-	x := vpnExit{on: true, blocked: ccbserver.DefaultVPNBlockedPorts}
+	x := vpnExit{on: on, blocked: ccbserver.DefaultVPNBlockedPorts}
 	// A knob set to nothing is an error here, not the default: an allow-list
 	// or a deny-list whose macro is missing must not open what it was to close.
 	for _, k := range []struct {
@@ -315,6 +321,11 @@ func configureVPNExit(cfg *config.Config, outboundProxy bool, log *logging.Logge
 	where := "every public address"
 	if len(x.allow) > 0 {
 		where = fmt.Sprint(x.allow)
+	}
+	if !on {
+		log.Info(logging.DestinationGeneral, "job proxy traffic is checked against",
+			"deny", fmt.Sprint(x.deny), "blocked_ports", fmt.Sprint(x.blocked))
+		return x, nil
 	}
 	log.Info(logging.DestinationGeneral, "carrying job traffic", "to", where,
 		"but_not", fmt.Sprint(x.deny), "blocked_ports", fmt.Sprint(x.blocked))

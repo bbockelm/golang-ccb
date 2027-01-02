@@ -93,6 +93,9 @@ type nextHopTransport struct {
 	timeout time.Duration
 	dial    ccb.BrokerDialer // non-nil ⇒ reach the next hop over a carrier, not TCP
 	jobs    *carrierClient   // if set, the carrier for jobs' traffic
+	// vpnOwn sends VPN flows over jobs too (Config.VPNOwnCarrier); a job
+	// proxy's connections always go over it when it is set.
+	vpnOwn bool
 }
 
 // nextHopSecurity is the security config for the CCB_PROXY_CONNECT handshake
@@ -122,7 +125,7 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 	var job net.Conn // the stream a job's flow is being opened on
 	if dial != nil && isJobTarget(target) {
 		through := t.dial
-		if t.jobs != nil {
+		if t.jobs != nil && (t.vpnOwn || isJobProxyTarget(target)) {
 			through = t.jobs.dial
 		}
 		dial = func(ctx context.Context, broker string) (net.Conn, error) {
@@ -134,9 +137,15 @@ func (t *nextHopTransport) connect(ctx context.Context, target string, ttl int) 
 			return c, err
 		}
 	}
+	// A job's connection goes under the name of the job it is for, which the
+	// exit records.
+	name := "ccb-inside-forwarder"
+	if n := jobNameFrom(ctx); n != "" && isJobTarget(target) {
+		name = n
+	}
 	conn, err := ccb.OutboundConnect(ctx, t.broker, target, ccb.OutboundOptions{
 		Security: t.sec,
-		Name:     "ccb-inside-forwarder",
+		Name:     name,
 		Timeout:  t.timeout,
 		Dial:     dial,
 		TTL:      ttl - 1, // next hop refuses once the originator's budget is spent
@@ -421,6 +430,15 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		if releaseSplice, err = s.limits.acquire(kindSplices, reqEp); err != nil {
 			rt.limited(err)
 			return s.replyFailure(ctx, c, err.Error())
+		}
+		ctx = withJobName(ctx, name)
+		if _, direct := s.outbound.(*tcpDirectTransport); direct && isJobProxyTarget(target) {
+			releasePipe, err := s.jobProxyPipes.take(pipeKey(c), s.cfg.JobProxyMaxStreamsPerPipe)
+			if err != nil {
+				rt.limited(err)
+				return s.replyFailure(ctx, c, err.Error())
+			}
+			defer releasePipe()
 		}
 	}
 

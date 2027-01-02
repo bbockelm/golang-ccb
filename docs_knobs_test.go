@@ -48,6 +48,8 @@ var notAKnob = map[string]bool{
 	// HTCondor's CCBListener retry interval, read by the daemons that
 	// register with the broker.
 	"CCB_RECONNECT_TIME": true,
+	// The name of the job wrapper's registration command, not a setting.
+	"CCB_JOB_PROXY_REGISTER": true,
 	// condor_master's per-daemon knobs, named <SUBSYS>_ARGS and so on. The
 	// master reads them and htc-ccb receives the result as flags.
 	"CCB_ARGS":  true,

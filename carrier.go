@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/htcondor/cedar/addresses"
@@ -210,6 +211,9 @@ type carrierClient struct {
 	md       *carrier.MuxDialer
 	lastPipe net.Conn
 	done     bool
+
+	// dialing counts dials under way, which closeWhenIdle waits out.
+	dialing atomic.Int32
 
 	// notBefore is when the broker's most recent Retry-After, with jitter,
 	// lets a new pipe be dialed.
@@ -587,6 +591,8 @@ func (c *carrierClient) markExhausted() {
 // establishing the pipe first if needed. brokerAddr is ignored -- the carrier is
 // point-to-point.
 func (c *carrierClient) dial(ctx context.Context, brokerAddr string) (net.Conn, error) {
+	c.dialing.Add(1)
+	defer c.dialing.Add(-1)
 	md, err := c.session(ctx)
 	if err != nil {
 		return nil, err
@@ -803,14 +809,17 @@ func (s *Server) carrierFor(addr string) *carrierClient {
 }
 
 // jobCarrier returns a second carrier to ref's broker for jobs' traffic, or nil
-// when that is to share the first (Config.VPNOwnCarrier). It is not one of
-// hopCarriers: nothing registers over it.
+// when that is to share the first. A job proxy's connections always have one
+// (Config.JobProxy, when it has no NextHop of its own); a VPN's flows use it
+// with Config.VPNOwnCarrier. It is not one of hopCarriers: nothing registers
+// over it.
 func (s *Server) jobCarrier(ref carrierRef) (*carrierClient, error) {
-	if !s.cfg.VPNOwnCarrier {
+	proxy := s.cfg.JobProxy != nil && s.cfg.JobProxy.NextHop == ""
+	if !s.cfg.VPNOwnCarrier && !proxy {
 		return nil, nil
 	}
 	switch ref.scheme {
-	case "ws", "https", "tcp":
+	case "ws", "https", "tcp", wtcarrier.Scheme:
 		cc, err := newCarrierClient(ref, s.cfg, s.log.With("for", "jobs"), &carrier.HumanGate{})
 		if err == nil {
 			s.jobCarriers = append(s.jobCarriers, cc)
@@ -818,8 +827,40 @@ func (s *Server) jobCarrier(ref carrierRef) (*carrierClient, error) {
 		return cc, err
 	}
 	s.log.Warn("jobs' traffic shares the tunnel of the broker's other connections: "+
-		"only ws, wss, http, https and tcp tunnels can be opened twice", "carrier", ref.describe())
+		"only ws, wss, wts, http, https and tcp tunnels can be opened twice", "carrier", ref.describe())
 	return nil, nil
+}
+
+// closeWhenIdle closes the carrier's session once it has carried no stream,
+// and no dial has been under way, for idle; the next dial opens another. It
+// runs until ctx ends or the carrier is closed.
+func (c *carrierClient) closeWhenIdle(ctx context.Context, idle time.Duration) {
+	t := time.NewTicker(min(max(idle/4, 10*time.Millisecond), 15*time.Second))
+	defer t.Stop()
+	var seen *carrier.MuxDialer
+	var since time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.closed:
+			return
+		case <-t.C:
+		}
+		c.mu.Lock()
+		md := c.md
+		if md == nil || md != seen || md.Closed() || md.NumStreams() > 0 || c.dialing.Load() > 0 {
+			seen, since = md, time.Now()
+			c.mu.Unlock()
+			continue
+		}
+		if time.Since(since) >= idle {
+			_ = md.Close()
+			c.md, seen = nil, nil
+			c.log.Info("carrier session closed: idle", "carrier", c.describe(), "idle", idle)
+		}
+		c.mu.Unlock()
+	}
 }
 
 // startCarrierListener runs an outside CCB's acceptor for inside CCBs arriving

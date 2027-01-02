@@ -27,6 +27,7 @@ someone wants to reach it the broker tells it to dial *back*.
 | Worker nodes with no network path at all, but a shared filesystem | **this** — see [docs/TRANSPORTS.md](docs/TRANSPORTS.md) |
 | A cluster you can `ssh` **in** to, whose nodes dial nothing | **this** — the broker reaches in and serves the cluster from its login host, see [docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md) |
 | Jobs that should have the Internet through the tunnel and nothing of the network their machine is on | **this** — see [docs/JOB_VPN.md](docs/JOB_VPN.md) |
+| Sandboxed jobs that may use one loopback port, and should reach only listed hosts through the tunnel | **this** — see [docs/JOB_PROXY.md](docs/JOB_PROXY.md) |
 | Nodes that may `ssh` **out** to a bastion and nothing else | **this** — the carrier can be `ssh` itself, see [docs/ADMIN_TUNNELING.md §4.5](docs/ADMIN_TUNNELING.md) |
 | Either of those, and you cannot install anything on the far host | **this** — the broker stages itself over SSH, see [docs/ADMIN_TUNNELING.md §4.6](docs/ADMIN_TUNNELING.md) |
 
@@ -379,6 +380,9 @@ carrier wss://ccb.example.org/ccb/tunnel (via http://squid.site.example:3128)
   administrators.
 - [docs/JOB_VPN.md](docs/JOB_VPN.md) — giving jobs a network through the
   tunnel, in Docker containers or without. For administrators.
+- [docs/JOB_PROXY.md](docs/JOB_PROXY.md) — a SOCKS5 and HTTP `CONNECT` proxy
+  for jobs through the tunnel, with a credential per job. For administrators
+  and job-wrapper authors.
 - [docs/MONITORING.md](docs/MONITORING.md) — the broker's collector ad and
   its statistics. For administrators.
 - [docs/TRANSPORTS.md](docs/TRANSPORTS.md) — how the carriers work, including
