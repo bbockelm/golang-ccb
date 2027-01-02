@@ -679,11 +679,11 @@ func TestJobProxyPolicyWithoutAllowlist(t *testing.T) {
 	}
 	cases := []resolveCase{
 		{"public.test", 443, "9.9.9.9"},
-		{"private.test", 22, "10.9.9.8"},
-		{"ula.test", 80, "fd00::1"},
+		{"private.test", 22, ""},
+		{"ula.test", 80, ""},
 		{"mixed.test", 80, "9.9.9.8"},
 		{"8.8.8.8", 1, "8.8.8.8"},
-		{"10.2.2.3", 8080, "10.2.2.3"},
+		{"10.2.2.3", 8080, ""},
 		{"lo.test", 80, ""},
 		{"own.test", 80, ""},
 		{"deny.test", 80, ""},
@@ -697,17 +697,32 @@ func TestJobProxyPolicyWithoutAllowlist(t *testing.T) {
 	for _, a := range special {
 		cases = append(cases, resolveCase{a, 80, ""}, resolveCase{"special-" + a + ".test", 443, ""})
 	}
-	for _, tc := range cases {
-		got, err := p.resolve(t.Context(), tc.host, tc.port)
-		switch {
-		case tc.want == "" && err == nil:
-			t.Errorf("%s:%d reached %v, want a refusal", tc.host, tc.port, got)
-		case tc.want != "" && err != nil:
-			t.Errorf("%s:%d refused: %v", tc.host, tc.port, err)
-		case tc.want != "" && (len(got) != 1 || asIPv4(got[0].Addr()).String() != tc.want):
-			t.Errorf("%s:%d reached %v, want %s", tc.host, tc.port, got, tc.want)
+	check := func(p *jobProxyPolicy, cases []resolveCase) {
+		t.Helper()
+		for _, tc := range cases {
+			got, err := p.resolve(t.Context(), tc.host, tc.port)
+			switch {
+			case tc.want == "" && err == nil:
+				t.Errorf("%s:%d reached %v, want a refusal", tc.host, tc.port, got)
+			case tc.want != "" && err != nil:
+				t.Errorf("%s:%d refused: %v", tc.host, tc.port, err)
+			case tc.want != "" && (len(got) != 1 || asIPv4(got[0].Addr()).String() != tc.want):
+				t.Errorf("%s:%d reached %v, want %s", tc.host, tc.port, got, tc.want)
+			}
 		}
 	}
+	check(p, cases)
+
+	// With a VPN allow-list, proxy connections follow it as VPN traffic does.
+	exit.allow = prefixes("10.9.9.0/24")
+	check(p, []resolveCase{
+		{"private.test", 22, "10.9.9.8"},
+		{"10.9.9.1", 80, "10.9.9.1"},
+		{"public.test", 443, ""},
+		{"10.2.2.3", 8080, ""},
+		{"lo.test", 80, ""},
+		{"public.test", 25, ""},
+	})
 }
 
 // An exit without CCB_JOB_PROXY_EXIT carries no job proxy traffic; with it

@@ -73,8 +73,8 @@ privileges, no tun device and no Docker, and carries TCP only.
 
 A job holding its secret can open TCP connections to the destinations the
 exit allows, within the limits of §5: those its
-`CCB_JOB_PROXY_TARGET_ALLOWLIST` names, or, without that list, anything the
-exit can reach except the classes below that are always refused. It cannot:
+`CCB_JOB_PROXY_TARGET_ALLOWLIST` names, or, without that list, what the exit
+allows the jobs' VPN traffic ([JOB_VPN.md](JOB_VPN.md)). It cannot:
 
 - **register a secret.** The registration command is on the broker's
   shared-port endpoint, which a sandbox that allows one loopback port does not
@@ -128,8 +128,8 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   allow-list, if set, does not name, and, after resolving a name, loopback,
   link-local, multicast, cloud metadata and the exit's own addresses, those on
   `CCB_VPN_TARGET_DENYLIST`, and ports on `CCB_VPN_BLOCKED_PORTS`. Without an
-  allow-list, jobs reach every other destination the exit can reach, private
-  networks included. It dials the
+  allow-list, the exit applies `CCB_VPN_TARGET_ALLOWLIST`, or allows every
+  public address when that is unset, as for VPN traffic. It dials the
   address it checked. `CCB_OUTBOUND_TARGET_ALLOWLIST`, what daemons may reach, is
   not consulted for job streams.
 - **delay the daemons' traffic.** Job streams take a carrier session of their
@@ -252,7 +252,7 @@ On the exit, which has `CCB_OUTBOUND_PROXY = true` (it does not need
 | Knob | Meaning |
 |---|---|
 | `CCB_JOB_PROXY_EXIT` | carry job streams (`false`). Setting `CCB_JOB_PROXY_TARGET_ALLOWLIST` without it is an error; setting `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` or `CCB_JOB_PROXY_WILDCARD_PRIVATE` without it logs a warning |
-| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset or blank, every destination but loopback, link-local, multicast, cloud metadata and the exit's own addresses, `CCB_VPN_TARGET_DENYLIST` and `CCB_VPN_BLOCKED_PORTS`. A value with no entry, such as `,`, is an error |
+| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset or blank, what `CCB_VPN_TARGET_ALLOWLIST` allows, or every public address when that is unset. A value with no entry, such as `,`, is an error |
 | `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` | job streams at once over one carrier pipe, or from one sender over TCP (1024) |
 | `CCB_JOB_PROXY_WILDCARD_PRIVATE` | let `*.DOMAIN` entries reach addresses that are not public (`false`) |
 | `CCB_VPN_ALLOW`, `CCB_VPN_DENY` | which brokers may send jobs' traffic ([JOB_VPN.md §1](JOB_VPN.md#1-the-exit)) |

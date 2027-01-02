@@ -299,11 +299,6 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 	if j.proxyExit, err = configureJobProxyExit(d.Config()); err != nil {
 		return j, err
 	}
-	if j.proxyExit.on && len(j.proxyExit.targets) == 0 {
-		log.Warn(logging.DestinationGeneral, "CCB_JOB_PROXY_EXIT is on and CCB_JOB_PROXY_TARGET_ALLOWLIST is not set: "+
-			"jobs' proxy connections may reach any destination but loopback, link-local, multicast, cloud metadata and "+
-			"this broker's own addresses, and those CCB_VPN_TARGET_DENYLIST and CCB_VPN_BLOCKED_PORTS refuse")
-	}
 	for _, k := range j.proxyExit.ignored {
 		log.Warn(logging.DestinationGeneral, k+" is set, but CCB_JOB_PROXY_EXIT is not true: "+k+" has no effect")
 	}
@@ -315,9 +310,9 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 }
 
 // configureJobProxyExit reads an exit's job proxy knobs. CCB_JOB_PROXY_EXIT
-// turns it on; CCB_JOB_PROXY_TARGET_ALLOWLIST, unset, lets jobs reach every
-// destination but the classes the exit always refuses. A list that is set
-// and names nothing is an error, not that.
+// turns it on; CCB_JOB_PROXY_TARGET_ALLOWLIST, unset, holds jobs' proxy
+// connections to the exit's VPN policy (CCB_VPN_TARGET_ALLOWLIST, or every
+// public address). A list that is set and names nothing is an error, not that.
 func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
 	v, listed := cfg.Get("CCB_JOB_PROXY_TARGET_ALLOWLIST")
 	listed = listed && strings.TrimSpace(v) != ""

@@ -159,10 +159,9 @@ func validName(s string) bool {
 //     entry that is exactly it, by a name or an address.
 type jobProxyPolicy struct {
 	allow []JobProxyTarget
-	// all, with no allow-list, lets a job reach every destination the exit
-	// screens through: every address but loopback, link-local, multicast and
-	// cloud metadata ones, this broker's own, and those the deny-list and
-	// blocked ports refuse.
+	// all, with no allow-list, holds a job's proxy connections to the
+	// policy of the exit's VPN traffic (jobExitPolicy.check): its allow-list,
+	// or every public address when it has none.
 	all  bool
 	exit *jobExitPolicy
 	// wildcardPrivate lets *.DOMAIN entries reach addresses that are not
@@ -222,10 +221,7 @@ func (p *jobProxyPolicy) checkAddr(ctx context.Context, dst netip.AddrPort, how 
 		return err
 	}
 	if p.all {
-		if own {
-			return fmt.Errorf("job traffic to %s refused: it is this broker's own address", a)
-		}
-		return nil
+		return allowedBy(a, own, p.exit.allow, len(p.exit.allow) == 0, "CCB_VPN_TARGET_ALLOWLIST")
 	}
 	entries := p.prefixesFor(dst.Port())
 	switch how {
