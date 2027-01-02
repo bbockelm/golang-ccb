@@ -24,7 +24,7 @@ import (
 var allowedSyscalls = []uint32{
 	unix.SYS_READ, unix.SYS_PREAD64, unix.SYS_WRITE, unix.SYS_READV, unix.SYS_WRITEV, unix.SYS_CLOSE,
 	unix.SYS_ACCEPT4, unix.SYS_RECVMSG, unix.SYS_RECVFROM,
-	unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, unix.SYS_GETSOCKOPT, unix.SYS_FCNTL,
+	unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, unix.SYS_GETSOCKOPT,
 	unix.SYS_EPOLL_CTL, unix.SYS_EPOLL_PWAIT, unix.SYS_EPOLL_PWAIT2,
 	unix.SYS_FUTEX, unix.SYS_MMAP, unix.SYS_MUNMAP, unix.SYS_MPROTECT, unix.SYS_MADVISE, unix.SYS_BRK,
 	unix.SYS_RT_SIGACTION, unix.SYS_RT_SIGPROCMASK, unix.SYS_RT_SIGRETURN, unix.SYS_SIGALTSTACK,
@@ -66,9 +66,31 @@ func bpfRet(k uint32) unix.SockFilter {
 
 // on is the block that decides calls to nr: a jump past body for other
 // calls, then body, which ends every path in a return.
-func on(nr uint32, body ...unix.SockFilter) []unix.SockFilter {
-	return append([]unix.SockFilter{bpfJump(unix.BPF_JEQ, nr, 0, uint8(len(body)))}, body...) //nolint:gosec // short blocks
+func on(nr uint32, body ...unix.SockFilter) []unix.SockFilter { return when(nr, body...) }
+
+// when is the block for an accumulator equal to k: a jump past body for
+// other values, which leaves the accumulator as it was, then body, which
+// ends every path in a return.
+func when(k uint32, body ...unix.SockFilter) []unix.SockFilter {
+	return append([]unix.SockFilter{bpfJump(unix.BPF_JEQ, k, 0, uint8(len(body)))}, body...) //nolint:gosec // short blocks
 }
+
+// oneOf returns allow for an accumulator equal to one of ks and deny for
+// any other value.
+func oneOf(allow, deny uint32, ks ...uint32) []unix.SockFilter {
+	f := make([]unix.SockFilter, 0, len(ks)+2)
+	for i, k := range ks {
+		f = append(f, bpfJump(unix.BPF_JEQ, k, uint8(len(ks)-i), 0)) //nolint:gosec // short lists
+	}
+	return append(f, bpfRet(deny), bpfRet(allow))
+}
+
+// fcntlCmds are the fcntl commands the child may use, beside F_SETFL: the
+// runtime and the os and net packages read and set close-on-exec and the
+// status flags, and duplicate a descriptor with F_DUPFD_CLOEXEC. Owner and
+// signal commands (F_SETOWN, F_SETOWN_EX, F_SETSIG), leases, locks and
+// notifications are refused.
+var fcntlCmds = []uint32{unix.F_GETFD, unix.F_SETFD, unix.F_GETFL, unix.F_DUPFD_CLOEXEC}
 
 // refused is the answer to a call that is not on the list: ENOSYS, as if
 // the kernel did not have it, so that code that probes for a newer call
@@ -86,6 +108,7 @@ const refused = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
 //   - clone is allowed for a thread (CLONE_THREAD) without a CLONE_NEW*
 //     flag; clone3 is refused, so callers fall back to clone, whose flags a
 //     filter can read;
+//   - fcntl is allowed for fcntlCmds, and for F_SETFL without O_ASYNC;
 //   - sendto is allowed without a destination address or MSG_FASTOPEN, and
 //     sendmsg without MSG_FASTOPEN;
 //   - shutdown is allowed only for SHUT_WR: SHUT_RD on the listener would
@@ -138,6 +161,15 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 		bpfRet(deny),
 		bpfRet(allow),
 	)...)
+	// fcntl(fd, cmd, arg): the kernel reads cmd as an unsigned int, and
+	// F_SETFL's flags as an int.
+	fcntl := append([]unix.SockFilter{bpfLoad(argLow(1))}, when(unix.F_SETFL,
+		bpfLoad(argLow(2)),
+		bpfJump(unix.BPF_JSET, unix.O_ASYNC, 0, 1),
+		bpfRet(deny),
+		bpfRet(allow),
+	)...)
+	f = append(f, on(unix.SYS_FCNTL, append(fcntl, oneOf(allow, deny, fcntlCmds...)...)...)...)
 	// sendto(fd, buf, len, flags, dest_addr, addrlen).
 	f = append(f, on(unix.SYS_SENDTO,
 		bpfLoad(argLow(4)),
