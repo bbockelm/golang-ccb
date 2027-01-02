@@ -38,11 +38,15 @@ func syscallProbe() map[string]string {
 		"kill self":        errOf(unix.Syscall(unix.SYS_KILL, self, 0, 0)),
 		"kill parent":      errOf(unix.Syscall(unix.SYS_KILL, uintptr(os.Getppid()), 0, 0)),
 		"unix socket":      errOf(unix.Syscall(unix.SYS_SOCKET, unix.AF_UNIX, unix.SOCK_STREAM, 0)),
-		"tgkill other":     errOf(unix.Syscall(unix.SYS_TGKILL, nobody, nobody, 0)),
-		"ptrace":           errOf(unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_PEEKDATA, nobody, 0, 0, 0, 0)),
-		"io_uring_setup":   errOf(unix.Syscall(unix.SYS_IO_URING_SETUP, 0, 0, 0)),
-		"sendto fastopen":  errOf(unix.Syscall6(unix.SYS_SENDTO, ^uintptr(0), 0, 0, unix.MSG_FASTOPEN, 0, 0)),
-		"shutdown write":   errOf(unix.Syscall(unix.SYS_SHUTDOWN, ^uintptr(0), unix.SHUT_WR, 0)),
+		// Both succeed unconfined.
+		"prctl get dumpable": errOf(unix.Syscall(unix.SYS_PRCTL, unix.PR_GET_DUMPABLE, 0, 0)),
+		"prctl set vma": errOf(unix.Syscall6(unix.SYS_PRCTL, unix.PR_SET_VMA, unix.PR_SET_VMA_ANON_NAME,
+			0, 0, 0, 0)),
+		"tgkill other":    errOf(unix.Syscall(unix.SYS_TGKILL, nobody, nobody, 0)),
+		"ptrace":          errOf(unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_PEEKDATA, nobody, 0, 0, 0, 0)),
+		"io_uring_setup":  errOf(unix.Syscall(unix.SYS_IO_URING_SETUP, 0, 0, 0)),
+		"sendto fastopen": errOf(unix.Syscall6(unix.SYS_SENDTO, ^uintptr(0), 0, 0, unix.MSG_FASTOPEN, 0, 0)),
+		"shutdown write":  errOf(unix.Syscall(unix.SYS_SHUTDOWN, ^uintptr(0), unix.SHUT_WR, 0)),
 		"setsockopt fastopen connect": errOf(unix.Syscall6(unix.SYS_SETSOCKOPT, ^uintptr(0),
 			unix.IPPROTO_TCP, unix.TCP_FASTOPEN_CONNECT, 0, 0, 0)),
 		"setsockopt nodelay":   errOf(unix.Syscall6(unix.SYS_SETSOCKOPT, ^uintptr(0), unix.IPPROTO_TCP, unix.TCP_NODELAY, 0, 0, 0)),
@@ -142,6 +146,7 @@ func checkSyscallProbe(t *testing.T, got map[string]string) {
 		"setsockopt fastopen connect": eperm, "setsockopt nodelay": unix.EBADF.Error(),
 		"setsockopt keepalive": unix.EBADF.Error(), "setsockopt keepidle": unix.EBADF.Error(),
 		"setsockopt bindtodevice": eperm, "setsockopt ip transparent": eperm, "setsockopt tcp repair": eperm,
+		"prctl get dumpable": unix.EINVAL.Error(), "prctl set vma": unix.EINVAL.Error(),
 		"fcntl getfd": unix.EBADF.Error(), "fcntl setfl": unix.EBADF.Error(), "fcntl setfl async": eperm,
 		"fcntl dupfd cloexec": unix.EBADF.Error(), "fcntl setown": eperm, "fcntl setown_ex": eperm, "fcntl setsig": eperm,
 		"clone newuser": eperm, "clone3": enosys, "unshare": enosys, "setns": enosys,
@@ -232,6 +237,7 @@ func TestSeccompFilterDecisions(t *testing.T) {
 	}
 	deny := unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
 	allow := uint32(unix.SECCOMP_RET_ALLOW)
+	einval := unix.SECCOMP_RET_ERRNO | uint32(unix.EINVAL)
 	for _, nr := range allowedSyscalls {
 		if got := runFilter(t, f, arch, nr); got != allow {
 			t.Errorf("listed call %d: %#x", nr, got)
@@ -252,7 +258,7 @@ func TestSeccompFilterDecisions(t *testing.T) {
 		unix.SYS_FSOPEN, unix.SYS_FSMOUNT, unix.SYS_MOVE_MOUNT, unix.SYS_OPEN_TREE, unix.SYS_OPEN_BY_HANDLE_AT,
 		unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY, unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN,
 		unix.SYS_USERFAULTFD, unix.SYS_PROCESS_MADVISE, unix.SYS_KEXEC_LOAD, unix.SYS_FINIT_MODULE,
-		unix.SYS_PRCTL, unix.SYS_SECCOMP, unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_WAIT4,
+		unix.SYS_SECCOMP, unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_WAIT4,
 	}, archRefused...) {
 		if got := runFilter(t, f, arch, nr); got != refused {
 			t.Errorf("call %d: %#x, want refused", nr, got)
@@ -321,6 +327,10 @@ func TestSeccompFilterDecisions(t *testing.T) {
 		{"fcntl notify", unix.SYS_FCNTL, []uint64{3, unix.F_NOTIFY, 0}, deny},
 		{"fcntl setlk", unix.SYS_FCNTL, []uint64{3, unix.F_SETLK, 0x1000}, deny},
 		{"fcntl setpipe_sz", unix.SYS_FCNTL, []uint64{3, unix.F_SETPIPE_SZ, 4096}, deny},
+		{"prctl set vma", unix.SYS_PRCTL, []uint64{unix.PR_SET_VMA, unix.PR_SET_VMA_ANON_NAME, 0x1000, 0x1000, 0x2000}, einval},
+		{"prctl set no_new_privs", unix.SYS_PRCTL, []uint64{unix.PR_SET_NO_NEW_PRIVS, 1}, einval},
+		{"prctl set dumpable", unix.SYS_PRCTL, []uint64{unix.PR_SET_DUMPABLE, 1}, einval},
+		{"prctl set ptracer", unix.SYS_PRCTL, []uint64{unix.PR_SET_PTRACER, 1}, einval},
 		{"kill self", unix.SYS_KILL, []uint64{pid, 0}, allow},
 		{"kill other", unix.SYS_KILL, []uint64{1, 0}, deny},
 		{"tgkill other", unix.SYS_TGKILL, []uint64{1, 1, 0}, deny},

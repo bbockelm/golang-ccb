@@ -111,12 +111,13 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   admits, it refuses with `EPERM` `sendto` with an address or `MSG_FASTOPEN`,
   `sendmsg` with `MSG_FASTOPEN`, `fcntl` but for `F_GETFD`, `F_SETFD`,
   `F_GETFL`, `F_DUPFD_CLOEXEC` and `F_SETFL` without `O_ASYNC` (so no
-  `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`), `setsockopt` but for `TCP_NODELAY`, `SO_KEEPALIVE`,
-  `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` (so no
-  `TCP_FASTOPEN_CONNECT`), `shutdown`
-  other than `SHUT_WR`, `kill` and `tgkill` to other processes, `clone` of a
-  process or with a `CLONE_NEW*` flag, and `prlimit64` on another process or
-  to set a limit. Where the kernel has Landlock, it adds a layer that also
+  `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`), `setsockopt` but for
+  `TCP_NODELAY`, `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and
+  `TCP_KEEPCNT` (so no `TCP_FASTOPEN_CONNECT`), `shutdown` other than
+  `SHUT_WR`, `kill` and `tgkill` to other processes, `clone` of a process or
+  with a `CLONE_NEW*` flag, and `prlimit64` on another process or to set a
+  limit. `prctl` fails with `EINVAL`, as for an option the kernel does not
+  have. Where the kernel has Landlock, it adds a layer that also
   keeps the child from tracing the broker. On macOS `sandbox_init` applies a
   deny-all profile. A
   broker not run as root cannot clear its supplementary groups; the child keeps

@@ -117,6 +117,7 @@ const refused = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
 //   - clone is allowed for a thread (CLONE_THREAD) without a CLONE_NEW*
 //     flag; clone3 is refused, so callers fall back to clone, whose flags a
 //     filter can read;
+//   - prctl fails with EINVAL, as for an option the kernel does not have;
 //   - fcntl is allowed for fcntlCmds, and for F_SETFL without O_ASYNC;
 //   - sendto is allowed without a destination address or MSG_FASTOPEN, and
 //     sendmsg without MSG_FASTOPEN;
@@ -162,6 +163,10 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 		f = append(f, bpfJump(unix.BPF_JEQ, nr, 0, 1), bpfRet(allow))
 	}
 	f = append(f, on(unix.SYS_CLONE3, bpfRet(refused))...)
+	// prctl: the runtime names its mappings with PR_SET_VMA until a call
+	// fails with EINVAL, which the kernel answers for an option it does not
+	// know. Every option gets that answer.
+	f = append(f, on(unix.SYS_PRCTL, bpfRet(unix.SECCOMP_RET_ERRNO|uint32(unix.EINVAL)))...)
 	// Every block below loads an argument and so ends in returns.
 	// clone(flags, ...) on both architectures.
 	f = append(f, on(unix.SYS_CLONE,
