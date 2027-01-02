@@ -1153,6 +1153,13 @@ alone: at an exit each `CCB_PROXY_CONNECT` that opens one, and on the jobs'
 host each flow its VPN carries. A reconfig applies them from the next
 registration or request.
 
+A job's flow, or job proxy stream, recorded at the broker that dials its
+destination (the exit, or a broker with no next hop) has a second record when
+it closes, `app.ccb.flow`, under the same knob as its `app.ccb.request`. The
+two share a `FlowID`. A flow refused, or that never opened, has no
+`app.ccb.flow` record. So that broker writes two records for each flow that
+opens.
+
 A command refused in the security handshake, by the `ALLOW_`/`DENY_` policy,
 is never dispatched and has no record here; cedar's `authz.denied` record
 covers it. So do `handshake.failed` for a connection that never sent a
@@ -1161,7 +1168,8 @@ command, and the lockout records for a source refused at accept.
 | `Type` | Fields |
 |---|---|
 | `app.ccb.register` | `Subject`: the ccbid assigned. `Actor`: the identity the registrant authenticated as, empty if it did not. `Peer`: its address. `Reason` on success: `new` or `reconnect`. `Details`: `Name` (the name it registered under), `Contact` (the contact handed out), `ClaimedCCBID` (the prior contact it asked to keep), `ReconnectRefused` (why it did not keep it: `unknown_ccbid`, `no_cookie`, `cookie_mismatch`, `peer_ip_mismatch`, `bad_ccbid`), `Carrier`, `Authenticated`, `AuthMethod`. |
-| `app.ccb.request` | `Subject`: the ccbid asked for, as sent; for `CCB_PROXY_CONNECT` the address to dial, for a relay hop the next ccbid on its route, for a job's flow its destination. `Target`: the name the target registered under. `Actor`, `Peer`: as above; for a relay hop `Peer` is the broker that forwarded it. `Details`: `Op` (`CCB_REQUEST`, `CCB_PROXY_CONNECT`, `inbound_relay`, `job_flow`), `Mode` (`standard` or `proxy`), `Name` (the name the requester gave), `ReturnAddress`, `StreamingRequired`, `Route`, `CCBID` (the target's ccbid once resolved), `CarrierHop`, `TargetCarrier`, `Transport` (`direct` or `next_hop`), `OriginalRequester` and `PriorHop` (relay hops), `Authenticated`, `AuthMethod`. |
+| `app.ccb.request` | `Subject`: the ccbid asked for, as sent; for `CCB_PROXY_CONNECT` the address to dial, for a relay hop the next ccbid on its route, for a job's flow its destination. `Target`: the name the target registered under. `Actor`, `Peer`: as above; for a relay hop `Peer` is the broker that forwarded it. `Details`: `Op` (`CCB_REQUEST`, `CCB_PROXY_CONNECT`, `inbound_relay`, `job_flow`), `Mode` (`standard` or `proxy`), `Name` (the name the requester gave), `ReturnAddress`, `StreamingRequired`, `Route`, `CCBID` (the target's ccbid once resolved), `CarrierHop`, `TargetCarrier`, `Transport` (`direct` or `next_hop`), `OriginalRequester` and `PriorHop` (relay hops), `Authenticated`, `AuthMethod`. For a job's flow at the broker that dials it: `DestinationAddress` (the address connected to, or refused; an IPv4-mapped or NAT64 address as its IPv4 one), `DestinationASNs` (its origin AS numbers, when a prefix-to-AS table is loaded and lists it), `DestinationOrg` (their holders, when the AS organizations file names them, as `AS64496 Example Networks (US)`), `FlowID` (when the flow opened). |
+| `app.ccb.flow` | A job's flow closed. `Subject`, `Actor`, `Peer`, `Details.Op`, `Name`, `Authenticated`, `AuthMethod` and the `Destination` fields: as its `app.ccb.request`. `Details`: `FlowID`, `BytesToTarget`, `BytesToRequester`, `Duration` (seconds). `Outcome`: `success` for a clean close, `failure` otherwise, with the reason in `Error`. `Reason`: `eof`, `cut` (an end was reset or lost, or the flow was ended), `error` (a copy failed), `half_open` (nothing moved for long with one direction open), `drain_timeout`. |
 
 | `Outcome` | `Reason` |
 |---|---|
@@ -1195,7 +1203,7 @@ read `CCB_LIMIT_TARGET_REQUEST_RATE` as its own, so htc-ccb refuses it.
 | `CCB_LIMIT_<CLASS>_ASNS` | | The class's origin AS numbers, `AS64496` or `64496`. An AS may be in one class only. |
 | `CCB_LIMIT_ASN_FILES` | | RouteViews prefix-to-AS files of your own, IPv4 and IPv6, gzip-compressed or not. `_ASNS` needs these or the download. |
 | `CCB_LIMIT_ASN_DOWNLOAD` | | Download the prefix-to-AS files from CAIDA and keep them current. Default `true`, unless `CCB_LIMIT_ASN_FILES` is set or `CCB_OUTBOUND_NEXT_HOP` is. |
-| `CCB_LIMIT_ASN_ORG_DOWNLOAD` | | Download CAIDA's AS Organizations file, to name ASNs' holders in log lines. Default: as `CCB_LIMIT_ASN_DOWNLOAD`. |
+| `CCB_LIMIT_ASN_ORG_DOWNLOAD` | | Download CAIDA's AS Organizations file, to name ASNs' holders in log lines and in the records of jobs' flows. Default: as `CCB_LIMIT_ASN_DOWNLOAD`. |
 | `CCB_LIMIT_ASN_DOWNLOAD_DIR` | | Where the downloads are kept: an absolute path. Default `$(SPOOL)/htc-ccb-asn`. |
 | `CCB_LIMIT_ASN_DOWNLOAD_URL_V4`, `CCB_LIMIT_ASN_DOWNLOAD_URL_V6` | | The prefix-to-AS dataset directories. Default CAIDA's `routeviews-prefix2as` and `routeviews6-prefix2as`. |
 | `CCB_LIMIT_ASN_ORG_DOWNLOAD_URL` | | The AS Organizations dataset directory. Default CAIDA's `as-organizations`. |

@@ -941,7 +941,7 @@ func (r *reputation) startEffect(b *ban, reasons, details map[string]int) func()
 // withASN adds a source's origin ASNs to a log line's attributes, when the
 // prefix-to-AS table lists it, and the organizations that hold them, when
 // the AS organizations table names them. Only log lines name the
-// organizations; journal records carry the ASNs alone.
+// organizations; lockout records carry the ASNs alone.
 func withASN(attrs []any, asns []uint32, orgs *ASNOrgTable) []any {
 	if len(asns) == 0 {
 		return attrs

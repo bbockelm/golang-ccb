@@ -119,6 +119,9 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 	start := time.Now()
 	target, err := s.outbound.connect(ctx, jobTarget(f.Network, f.Dst), s.outboundTTL())
 	rt.result().Dial = time.Since(start)
+	if direct {
+		s.jobDialed(&rt, target, err)
+	}
 	if err != nil {
 		rt.result().targetRefused = errors.As(err, new(targetRefused))
 		rt.end(TraceUnreachable)
@@ -148,10 +151,14 @@ func (j *JobNetwork) Relay(ctx context.Context, f JobFlow, accept func() (net.Co
 	if err != nil {
 		return err
 	}
+	if direct {
+		rt.flowOpened()
+	}
 	rt.end(TraceOK)
 	relaying = true
 	st := s.spliceJob(ctx, TracedRelay{Op: OpJobFlow}, ep, s.limits.endpointFor(target.RemoteAddr()),
 		inside, target, s.limits.bandwidthFor(eps...)...)
+	rt.flowClosed(st)
 	if log.Enabled(ctx, slog.LevelDebug) {
 		log.Debug("job flow closed", st.LogArgs()...)
 	}
@@ -173,5 +180,66 @@ func (rt *requestTrace) jobFlow(f JobFlow) {
 	if a := rt.audit; a != nil {
 		a.actor = "uid " + strconv.FormatUint(uint64(f.UID), 10)
 		a.requested, a.name = jobTarget(f.Network, f.Dst), clip(f.Label)
+	}
+}
+
+// jobDialed records where the broker dialed a job's flow, which conn and err
+// are the outbound transport's answer for: the address it connected to, or
+// the one refused or last dialed, and that address's origin ASNs and their
+// holders. It does nothing unless the request is recorded.
+func (s *Server) jobDialed(rt *requestTrace, conn net.Conn, err error) {
+	if rt == nil || rt.audit == nil {
+		return
+	}
+	a := dialedAddr(conn, err)
+	if !a.IsValid() {
+		return
+	}
+	rt.audit.dst = a
+	// The policy and the AS organizations table are swapped whole on a
+	// reload, so neither lookup waits for one.
+	if asns := s.limits.policy().origins(a); len(asns) > 0 {
+		rt.audit.dstASNs = originList(asns)
+		rt.audit.dstOrg = clip(s.limits.rep.orgs.Load().Describe(asns))
+	}
+}
+
+// dialedAddr is the address a job's flow reached, from conn, or failed at,
+// from err; invalid if neither says.
+func dialedAddr(conn net.Conn, err error) netip.Addr {
+	if err != nil {
+		var at *jobDstError
+		if errors.As(err, &at) {
+			return at.addr
+		}
+		return netip.Addr{}
+	}
+	if conn == nil {
+		return netip.Addr{}
+	}
+	var ap netip.AddrPort
+	switch ra := conn.RemoteAddr().(type) {
+	case *net.TCPAddr:
+		ap = ra.AddrPort()
+	case *net.UDPAddr:
+		ap = ra.AddrPort()
+	default:
+		return netip.Addr{}
+	}
+	return asIPv4(ap.Addr())
+}
+
+// flowOpened gives a job's flow the broker dialed, and is about to relay,
+// the id its close record is found by.
+func (rt *requestTrace) flowOpened() {
+	if rt != nil && rt.audit != nil && rt.res.jobFlow {
+		rt.audit.flowID = newFlowID()
+	}
+}
+
+// flowClosed records the close of a flow flowOpened named.
+func (rt *requestTrace) flowClosed(st spliceStats) {
+	if rt != nil && rt.audit != nil && rt.audit.flowID != "" {
+		rt.audit.recordClose(st)
 	}
 }

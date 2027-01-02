@@ -2,9 +2,13 @@ package ccbserver
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/htcondor/golang-htcondor/audit"
@@ -12,10 +16,12 @@ import (
 	cedarserver "github.com/htcondor/cedar/server"
 )
 
-// Journal record types for registrations and requests.
+// Journal record types for registrations, requests, and the close of a job's
+// flow.
 const (
 	recordRegister = "app.ccb.register"
 	recordRequest  = "app.ccb.request"
+	recordFlow     = "app.ccb.flow"
 )
 
 // AuditEvents selects which registrations and requests Config.AuditJournal
@@ -30,6 +36,9 @@ type AuditEvents struct {
 	// JobFlows records the flows of jobs alone, as Requests would: each
 	// CCB_PROXY_CONNECT that opens one, and each flow through this broker's
 	// VPN.
+	//
+	// With either, a job's flow that the broker dials itself also has an
+	// app.ccb.flow record when it closes.
 	JobFlows bool
 }
 
@@ -170,6 +179,76 @@ type requestAudit struct {
 	// An inbound relay hop's requester authenticated to another broker.
 	origRequester string
 	priorHop      string
+
+	// For a job's flow at the broker that dials its destination: the
+	// address dialed, or refused, as the policy judges it (asIPv4); its
+	// origin ASNs and their holders; and the id its app.ccb.flow record
+	// shares with this one.
+	dst     netip.Addr
+	dstASNs []any
+	dstOrg  string
+	flowID  string
+}
+
+// destination adds the destination a job's flow was dialed at to d.
+func (a *requestAudit) destination(d map[string]any) {
+	if !a.dst.IsValid() {
+		return
+	}
+	d["DestinationAddress"] = a.dst.String()
+	if len(a.dstASNs) > 0 {
+		d["DestinationASNs"] = a.dstASNs
+	}
+	setNonEmpty(d, "DestinationOrg", a.dstOrg)
+}
+
+// newFlowID returns an id for a job's flow: 16 hex digits.
+func newFlowID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Reasons a job's flow closed, for its app.ccb.flow record.
+const (
+	flowClosedEOF   = "eof"           // both ends finished
+	flowClosedCut   = "cut"           // an end was reset or lost, or the flow was ended
+	flowClosedError = "error"         // a copy failed
+	flowHalfOpen    = "half_open"     // nothing moved for long with one direction open
+	flowDrainExpiry = "drain_timeout" // the drain grace expired with a direction copying
+)
+
+func flowCloseReason(st spliceStats) string {
+	switch {
+	case errors.Is(st.Err, errJobFlowCut):
+		return flowClosedCut
+	case st.Err != nil:
+		return flowClosedError
+	case st.HalfOpen:
+		return flowHalfOpen
+	case st.Truncated:
+		return flowDrainExpiry
+	}
+	return flowClosedEOF
+}
+
+// recordClose records the close of the job's flow whose request a recorded.
+func (a *requestAudit) recordClose(st spliceStats) {
+	e := audit.NewAppEvent(recordFlow, "")
+	e.Outcome, e.Reason = audit.OutcomeSuccess, flowCloseReason(st)
+	if !st.OK() {
+		e.Outcome, e.Error = audit.OutcomeFailure, clip(st.Reason())
+	}
+	e.Subject = a.requested
+	e.Details = map[string]any{"Op": a.op, "FlowID": a.flowID}
+	a.fill(&e)
+	d := e.Details
+	setNonEmpty(d, "Name", a.name)
+	a.destination(d)
+	d["BytesToTarget"] = st.ToTarget
+	d["BytesToRequester"] = st.ToRequester
+	d["Duration"] = st.Duration.Round(time.Millisecond).Seconds()
+	a.j.RecordApp(context.Background(), e)
 }
 
 func (a *requestAudit) record(res RequestResult) {
@@ -187,6 +266,8 @@ func (a *requestAudit) record(res RequestResult) {
 	setNonEmpty(d, "Transport", res.Transport)
 	setNonEmpty(d, "OriginalRequester", a.origRequester)
 	setNonEmpty(d, "PriorHop", a.priorHop)
+	a.destination(d)
+	setNonEmpty(d, "FlowID", a.flowID)
 	if a.streaming {
 		d["StreamingRequired"] = true
 	}
