@@ -38,7 +38,12 @@ func TestSocketOwner(t *testing.T) {
 	client := unmapAP(c.LocalAddr().(*net.TCPAddr).AddrPort())
 	server := unmapAP(ln.Addr().(*net.TCPAddr).AddrPort())
 	uid, err := SocketOwner(client, server)
-	if err != nil || uid != os.Getuid() {
+	switch {
+	case os.Getuid() == 0:
+		if err == nil {
+			t.Errorf("SocketOwner(%v, %v) = %d, want a refusal of root", client, server, uid)
+		}
+	case err != nil || uid != os.Getuid():
 		t.Fatalf("SocketOwner(%v, %v) = %d, %v, want %d", client, server, uid, err, os.Getuid())
 	}
 	// No socket has these addresses.
@@ -137,6 +142,7 @@ func TestPCBOwner(t *testing.T) {
 		"a short xsocket_n":      withRecordLen(whole, xinpgenLen+104, 40),
 		"no trailer":             whole[:len(whole)-xinpgenLen],
 		"an xsocket_n in a pair": pcbFixture(mine, pcbSocket{pcb: 0xb1, socketPCB: 0xa1, local: client, remote: server, uid: 0, proto: ipprotoTCP}),
+		"root's":                 pcbFixture(pcbSocket{pcb: 0xa1, local: client, remote: server, uid: 0, proto: ipprotoTCP}),
 	} {
 		if uid, err := pcbOwner(buf, client, server); err == nil {
 			t.Errorf("%s: owner %d, want a refusal", name, uid)
@@ -161,7 +167,7 @@ func TestInetDiag(t *testing.T) {
 		t.Errorf("request %x", req)
 	}
 	msg := make([]byte, inetDiagMsgLen)
-	msg[0] = afINET
+	msg[0], msg[1] = afINET, tcpEstablished
 	copy(msg[4:], req[8:56]) // the kernel answers with the socket's id
 	binary.NativeEndian.PutUint32(msg[64:], 501)
 	if uid, err := inetDiagOwner(msg, client, server); err != nil || uid != 501 {
@@ -177,6 +183,18 @@ func TestInetDiag(t *testing.T) {
 	bad[0] = 99
 	if _, err := inetDiagOwner(bad, client, server); err == nil {
 		t.Error("an unknown family was taken")
+	}
+	for _, state := range []byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} { // SYN_SENT to NEW_SYN_RECV
+		bad := append([]byte(nil), msg...)
+		bad[1] = state
+		if uid, err := inetDiagOwner(bad, client, server); err == nil {
+			t.Errorf("a socket in TCP state %d: owner %d", state, uid)
+		}
+	}
+	root := append([]byte(nil), msg...)
+	binary.NativeEndian.PutUint32(root[64:], 0)
+	if _, err := inetDiagOwner(root, client, server); err == nil {
+		t.Error("a socket of root's was taken")
 	}
 }
 
@@ -275,9 +293,48 @@ func FuzzPCBOwner(f *testing.F) {
 	f.Add(pcbFixture(pcbSocket{pcb: 1, local: client, remote: server, uid: 7, proto: ipprotoTCP}))
 	f.Add(pcbFixture())
 	f.Fuzz(func(t *testing.T, b []byte) {
-		_, _ = pcbOwner(b, client, server)
+		if uid, err := pcbOwner(b, client, server); err == nil && (uid == 0 || !pcbHasTuple(b, client, server)) {
+			t.Fatalf("pcbOwner found owner %d without a socket from %v to %v in %x", uid, client, server, b)
+		}
 		if len(b) >= inetDiagMsgLen {
-			_, _ = inetDiagOwner(b, client, server)
+			if uid, err := inetDiagOwner(b, client, server); err == nil && (uid == 0 || b[1] != tcpEstablished ||
+				!diagHasTuple(b, client, server)) {
+				t.Fatalf("inetDiagOwner found owner %d without an established socket from %v to %v in %x", uid, client, server, b)
+			}
 		}
 	})
+}
+
+// pcbHasTuple reports whether, at any offset, b holds an xinpcb_n for a
+// socket from client to server: a superset of the records pcbOwner walks.
+func pcbHasTuple(b []byte, client, server netip.AddrPort) bool {
+	for o := 0; o+xinpcbNLen <= len(b); o++ {
+		r := b[o:]
+		if binary.LittleEndian.Uint32(r[4:]) != xsoInpcb ||
+			binary.BigEndian.Uint16(r[18:]) != client.Port() || binary.BigEndian.Uint16(r[16:]) != server.Port() {
+			continue
+		}
+		v4 := netip.AddrFrom4([4]byte(r[76:80])) == client.Addr() && netip.AddrFrom4([4]byte(r[60:64])) == server.Addr()
+		v6 := netip.AddrFrom16([16]byte(r[64:80])).Unmap() == client.Addr() && netip.AddrFrom16([16]byte(r[48:64])).Unmap() == server.Addr()
+		if v4 || v6 {
+			return true
+		}
+	}
+	return false
+}
+
+// diagHasTuple reports whether the inet_diag_msg b names the socket from
+// client to server.
+func diagHasTuple(b []byte, client, server netip.AddrPort) bool {
+	id := b[4:52]
+	if binary.BigEndian.Uint16(id[0:]) != client.Port() || binary.BigEndian.Uint16(id[2:]) != server.Port() {
+		return false
+	}
+	switch b[0] {
+	case afINET:
+		return netip.AddrFrom4([4]byte(id[4:8])) == client.Addr() && netip.AddrFrom4([4]byte(id[20:24])) == server.Addr()
+	case afINET6:
+		return netip.AddrFrom16([16]byte(id[4:20])).Unmap() == client.Addr() && netip.AddrFrom16([16]byte(id[20:36])).Unmap() == server.Addr()
+	}
+	return false
 }

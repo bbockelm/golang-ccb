@@ -86,14 +86,16 @@ On a machine that does not sandbox its jobs, a job runs as the account that
 registered its secret and knows the secret: it can register that secret again,
 or one of its own, and keep it after its wrapper ends, within the caps of §5.
 - **use another job's secret** without being given it. Secrets are compared in
-  constant time, looked up by their SHA-256, and never logged. Failed attempts
-  are rate-limited, and past the limit each is answered late.
+  constant time, looked up by their SHA-256, and never logged. A wrong secret
+  is refused at once; past `CCB_JOB_PROXY_AUTH_FAILURE_RATE` the broker logs a
+  warning.
 - **use a secret from another account.** The broker finds the local account
   that owns each client's connection, with `sock_diag` on Linux and the
   `net.inet.tcp.pcblist_n` sysctl on macOS, and accepts a request only if it is
   the account that registered the secret. It looks again, on the socket itself,
-  when the child hands the client over. A refusal counts as a failed attempt
-  and is logged without the secret. Where the owner cannot be found, the
+  when the child hands the client over. Only an established connection has an
+  owner, and a connection of root's is refused. A refusal counts as a failed
+  attempt and is logged without the secret. Where the owner cannot be found, the
   broker refuses unless `CCB_JOB_PROXY_SKIP_OWNER_CHECK = true`.
 - **reach the broker's credentials through a parsing fault.** Parsing happens
   in the child, which holds no credentials, has no environment from the broker,
@@ -211,7 +213,7 @@ On the jobs' machine:
 | `CCB_JOB_PROXY_PORT` | the loopback port of the proxy. Unset, the default, turns all of this off |
 | `CCB_JOB_PROXY_USERS` | the accounts that may register: names, or `*` for every account but root. Unset, the accounts `DEDICATED_EXECUTE_ACCOUNT_REGEXP` matches and those named by `SLOT<N>_USER` |
 | `CCB_JOB_PROXY_NEXT_HOP` | one next hop for job streams: a sinful, or a `wss://`, `ws://`, `wts://`, `https://`, `http://` or `tcp://` carrier. Unset, the broker's own next hops |
-| `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, `nobody` when the broker's real or effective user is root, otherwise the broker's own |
+| `CCB_JOB_PROXY_USER` | the account the parsing child runs as. Unset, `nobody` when the broker's real or effective user is root, otherwise the broker's own. Where jobs run as `nobody`, set it to an account of its own: a job running as the child's user can signal it |
 | `CCB_JOB_PROXY_REQUIRE_CONFINEMENT` | refuse to run the child without Landlock or Seatbelt (`true`) |
 | `CCB_JOB_PROXY_IDLE_TIMEOUT` | seconds the child stays with nothing to do (60) |
 | `CCB_JOB_PROXY_TUNNEL_IDLE_TIMEOUT` | seconds the jobs' carrier stays without streams (120) |
@@ -229,7 +231,7 @@ On the jobs' machine:
 `DEDICATED_EXECUTE_ACCOUNT_REGEXP` and `SLOT<N>_USER` are the default because
 they name the accounts HTCondor runs jobs as on that machine, and so the
 accounts job wrappers run as; the daemons' accounts are not among them. Root
-may never register. A machine that runs jobs as their owners
+may never register, nor any account with user id 0. A machine that runs jobs as their owners
 (`STARTER_ALLOW_RUNAS_OWNER`) or as `nobody` sets `CCB_JOB_PROXY_USERS`; the
 broker logs a warning when no account may register. `CCB_LIMIT_JOB_*` ([RATE_LIMITS.md](RATE_LIMITS.md#jobs-flows))
 applies to job streams as to the VPN's flows.

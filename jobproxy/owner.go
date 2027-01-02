@@ -99,7 +99,7 @@ func pcbOwner(buf []byte, client, server netip.AddrPort) (int, error) {
 		return 0, fmt.Errorf("%w: %d sockets from %v to %v", errOwner, len(pcbs), client, server)
 	}
 	if u := uids[pcbs[0]]; len(u) == 1 {
-		return int(u[0]), nil
+		return ownerUID(u[0])
 	}
 	return 0, fmt.Errorf("%w: the socket from %v to %v has %d socket records", errOwner, client, server, len(uids[pcbs[0]]))
 }
@@ -166,7 +166,24 @@ func inetDiagOwner(msg []byte, client, server netip.AddrPort) (int, error) {
 	if got != [2]netip.AddrPort{unmapAP(client), unmapAP(server)} {
 		return 0, fmt.Errorf("%w: asked for %v to %v, told of %v to %v", errOwner, client, server, got[0], got[1])
 	}
-	return int(binary.NativeEndian.Uint32(msg[64:])), nil
+	// Only an established connection is a client's: a socket in another
+	// state, such as a TIME_WAIT remnant (reported as root's), is not.
+	if msg[1] != tcpEstablished {
+		return 0, fmt.Errorf("%w: the socket from %v to %v is in TCP state %d", errOwner, client, server, msg[1])
+	}
+	return ownerUID(binary.NativeEndian.Uint32(msg[64:]))
+}
+
+// tcpEstablished is TCP_ESTABLISHED, idiag_state of an established socket.
+const tcpEstablished = 1
+
+// ownerUID refuses root as a client's owner: a job never runs as root, and
+// sockets the kernel holds for no process are reported as root's.
+func ownerUID(uid uint32) (int, error) {
+	if uid == 0 {
+		return 0, fmt.Errorf("%w: the socket is root's", errOwner)
+	}
+	return int(uid), nil
 }
 
 func unmapAP(a netip.AddrPort) netip.AddrPort {

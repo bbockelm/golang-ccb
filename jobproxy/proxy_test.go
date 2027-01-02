@@ -43,6 +43,8 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case os.Getenv(envProbe) != "":
 		os.Exit(runProbe())
+	case os.Getenv(envDialer) != "":
+		os.Exit(runDialer(os.Getenv(envDialer)))
 	}
 	os.Exit(m.Run())
 }
@@ -154,6 +156,11 @@ func proxyWith(t *testing.T, cfg SupervisorConfig) (*Supervisor, string) {
 		t.Fatal(err)
 	}
 	cfg.Listener = ln
+	if cfg.Owner == nil && os.Geteuid() == 0 {
+		// Run as root, the tests' clients are root's, which the owner
+		// lookup refuses; TestSocketOwnerOfAnotherUser tests the lookup.
+		cfg.Owner = ownerIs(os.Getuid)
+	}
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = 5 * time.Second
 	}

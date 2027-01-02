@@ -268,10 +268,17 @@ func (s *Server) handleJobProxyRegister(ctx context.Context, c *cedarserver.Conn
 			"account", account, "length", len(jobID))
 		return s.replyFailure(ctx, c, "GlobalJobId must be printable ASCII, without spaces, of at most 256 bytes")
 	}
+	// cedar's FS authentication gives the marker owner's name, not its id;
+	// the id is looked up again here.
 	uid, err := accountUID(account)
 	if err != nil {
 		s.log.Warn("job proxy registration refused: the account has no user id", "account", account, "error", err)
 		return s.replyFailure(ctx, c, "account "+account+" has no user id on this host")
+	}
+	if uid == 0 {
+		// The owner check refuses every connection of root's.
+		s.log.Warn("job proxy registration refused: the account is root's", "account", account)
+		return s.replyFailure(ctx, c, "account "+account+" has user id 0")
 	}
 	cred, release, err := jp.registry.Register([]byte(ccb.AdString(ad, registration.AttrSecret)), account, uid, jobID)
 	if err != nil {
