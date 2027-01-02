@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -130,6 +131,14 @@ func startProxyRig(t *testing.T, o rigOptions) *proxyRig {
 		idle = time.Minute
 	}
 	spawn := jobproxy.UnconfinedSpawner(jobproxy.ChildConfig{IdleTimeout: idle, HandshakeTimeout: 5 * time.Second})
+	if os.Getenv(envExecJobProxyChild) != "" {
+		// The child as the broker runs it: a process of its own, confined.
+		env := []string{envJobProxyChild + "=" + idle.String()}
+		if v := os.Getenv(envJobProxyNoLandlock); v != "" {
+			env = append(env, envJobProxyNoLandlock+"="+v)
+		}
+		spawn = jobproxy.ExecSpawner(os.Args[0], nil, env, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	}
 	r.fsDir = t.TempDir()
 	jc := &JobProxyConfig{
 		Listener:    proxyLn,

@@ -34,6 +34,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runStdioBrokerChild(os.Getenv(envStdioBroker)))
 	case os.Getenv(envRelayTo) != "":
 		os.Exit(runRelayChild(os.Getenv(envRelayTo)))
+	case os.Getenv(envJobProxyChild) != "":
+		os.Exit(runJobProxyChild(os.Getenv(envJobProxyChild)))
 	}
 	// Go's own resolver makes its state the first time it is used. Made in a
 	// synctest bubble, it cannot be used outside it, which is fatal.
