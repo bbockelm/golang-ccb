@@ -84,67 +84,85 @@ func TestAuditJobFlowDestination(t *testing.T) {
 			}
 			jobFlowTo(t, local, dst, "hello")
 
-			var req htaudit.AppEvent
-			waitFor(t, "the exit's request record", func() bool {
-				for _, e := range exitAudit.of(recordRequest) {
-					if detail(e, "Op") == OpProxyConnect && e.Subject == jobTarget("tcp", dst) {
-						req = e
-						return true
-					}
-				}
-				return false
-			})
-			if req.Outcome != htaudit.OutcomeSuccess || detail(req, "DestinationAddress") != host {
-				t.Errorf("request record = %+v", req)
-			}
-			id, _ := detail(req, "FlowID").(string)
-			if len(id) != 16 {
-				t.Errorf("FlowID = %q", id)
-			}
-			wantASNs, wantOrg := any(nil), any(nil)
-			if withTable {
-				wantASNs, wantOrg = []any{int64(64500)}, "AS64500 Example Networks (US)"
-			}
-			if got := detail(req, "DestinationASNs"); !reflect.DeepEqual(got, wantASNs) {
-				t.Errorf("DestinationASNs = %#v, want %#v", got, wantASNs)
-			}
-			if got := detail(req, "DestinationOrg"); got != wantOrg {
-				t.Errorf("DestinationOrg = %#v, want %#v", got, wantOrg)
-			}
-
-			flows := waitEvents(t, exitAudit, recordFlow, 1)
-			f := flows[0]
-			if len(flows) != 1 || detail(f, "FlowID") != id || f.Subject != req.Subject || f.Actor != req.Actor ||
-				f.Peer != req.Peer || detail(f, "Name") != detail(req, "Name") {
-				t.Errorf("flow records = %+v\nfor request %+v", flows, req)
-			}
-			if f.Outcome != htaudit.OutcomeSuccess || f.Reason != flowClosedEOF || f.Error != "" {
-				t.Errorf("flow closed: %s %s %q", f.Outcome, f.Reason, f.Error)
-			}
-			if detail(f, "BytesToTarget") != int64(5) || detail(f, "BytesToRequester") != int64(5) {
-				t.Errorf("flow bytes: %v to the target, %v back", detail(f, "BytesToTarget"), detail(f, "BytesToRequester"))
-			}
-			if d, ok := detail(f, "Duration").(float64); !ok || d < 0 {
-				t.Errorf("Duration = %#v", detail(f, "Duration"))
-			}
-			if !reflect.DeepEqual(detail(f, "DestinationASNs"), wantASNs) || detail(f, "DestinationAddress") != host {
-				t.Errorf("flow record's destination = %v %v", detail(f, "DestinationAddress"), detail(f, "DestinationASNs"))
-			}
-
-			// The broker that handed the flow on records it, but not where it
-			// was dialed, and no close.
-			waitFor(t, "the local record", func() bool { return len(localAudit.of(recordRequest)) >= 1 })
-			for _, e := range localAudit.of(recordRequest) {
-				for _, k := range []string{"DestinationAddress", "DestinationASNs", "FlowID"} {
-					if _, ok := e.Details[k]; ok {
-						t.Errorf("the local broker's record has %s: %+v", k, e)
-					}
-				}
-			}
-			if n := len(localAudit.of(recordFlow)); n != 0 {
-				t.Errorf("the local broker wrote %d close records", n)
-			}
+			req, wantASNs := checkFlowRequest(t, exitAudit, dst, host, withTable)
+			checkFlowClose(t, exitAudit, req, host, wantASNs)
+			checkNoDestinationAtLocal(t, localAudit)
 		})
+	}
+}
+
+// checkFlowRequest waits for the exit's request record of a flow to dst and
+// checks its destination fields and FlowID. It returns the record and the AS
+// list the record should carry.
+func checkFlowRequest(t *testing.T, exitAudit *fakeJournal, dst netip.AddrPort, host string, withTable bool) (htaudit.AppEvent, any) {
+	t.Helper()
+	var req htaudit.AppEvent
+	waitFor(t, "the exit's request record", func() bool {
+		for _, e := range exitAudit.of(recordRequest) {
+			if detail(e, "Op") == OpProxyConnect && e.Subject == jobTarget("tcp", dst) {
+				req = e
+				return true
+			}
+		}
+		return false
+	})
+	if req.Outcome != htaudit.OutcomeSuccess || detail(req, "DestinationAddress") != host {
+		t.Errorf("request record = %+v", req)
+	}
+	if id, _ := detail(req, "FlowID").(string); len(id) != 16 {
+		t.Errorf("FlowID = %q", id)
+	}
+	wantASNs, wantOrg := any(nil), any(nil)
+	if withTable {
+		wantASNs, wantOrg = []any{int64(64500)}, "AS64500 Example Networks (US)"
+	}
+	if got := detail(req, "DestinationASNs"); !reflect.DeepEqual(got, wantASNs) {
+		t.Errorf("DestinationASNs = %#v, want %#v", got, wantASNs)
+	}
+	if got := detail(req, "DestinationOrg"); got != wantOrg {
+		t.Errorf("DestinationOrg = %#v, want %#v", got, wantOrg)
+	}
+	return req, wantASNs
+}
+
+// checkFlowClose waits for the exit's close record of the flow req opened and
+// checks that it matches req and counts the five bytes each way.
+func checkFlowClose(t *testing.T, exitAudit *fakeJournal, req htaudit.AppEvent, host string, wantASNs any) {
+	t.Helper()
+	flows := waitEvents(t, exitAudit, recordFlow, 1)
+	f := flows[0]
+	if len(flows) != 1 || detail(f, "FlowID") != detail(req, "FlowID") || f.Subject != req.Subject || f.Actor != req.Actor ||
+		f.Peer != req.Peer || detail(f, "Name") != detail(req, "Name") {
+		t.Errorf("flow records = %+v\nfor request %+v", flows, req)
+	}
+	if f.Outcome != htaudit.OutcomeSuccess || f.Reason != flowClosedEOF || f.Error != "" {
+		t.Errorf("flow closed: %s %s %q", f.Outcome, f.Reason, f.Error)
+	}
+	if detail(f, "BytesToTarget") != int64(5) || detail(f, "BytesToRequester") != int64(5) {
+		t.Errorf("flow bytes: %v to the target, %v back", detail(f, "BytesToTarget"), detail(f, "BytesToRequester"))
+	}
+	if d, ok := detail(f, "Duration").(float64); !ok || d < 0 {
+		t.Errorf("Duration = %#v", detail(f, "Duration"))
+	}
+	if !reflect.DeepEqual(detail(f, "DestinationASNs"), wantASNs) || detail(f, "DestinationAddress") != host {
+		t.Errorf("flow record's destination = %v %v", detail(f, "DestinationAddress"), detail(f, "DestinationASNs"))
+	}
+}
+
+// checkNoDestinationAtLocal checks that the broker that handed a flow on
+// records it, but not where it was dialed, and no close.
+func checkNoDestinationAtLocal(t *testing.T, localAudit *fakeJournal) {
+	t.Helper()
+	waitFor(t, "the local record", func() bool { return len(localAudit.of(recordRequest)) >= 1 })
+	for _, e := range localAudit.of(recordRequest) {
+		for _, k := range []string{"DestinationAddress", "DestinationASNs", "FlowID"} {
+			if _, ok := e.Details[k]; ok {
+				t.Errorf("the local broker's record has %s: %+v", k, e)
+			}
+		}
+	}
+	if n := len(localAudit.of(recordFlow)); n != 0 {
+		t.Errorf("the local broker wrote %d close records", n)
 	}
 }
 
