@@ -251,8 +251,8 @@ On the exit, which has `CCB_OUTBOUND_PROXY = true` (it does not need
 
 | Knob | Meaning |
 |---|---|
-| `CCB_JOB_PROXY_EXIT` | carry job streams (`false`). Setting `CCB_JOB_PROXY_TARGET_ALLOWLIST` without it is an error |
-| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset, every destination but loopback, link-local, multicast, cloud metadata and the exit's own addresses, `CCB_VPN_TARGET_DENYLIST` and `CCB_VPN_BLOCKED_PORTS` |
+| `CCB_JOB_PROXY_EXIT` | carry job streams (`false`). Setting `CCB_JOB_PROXY_TARGET_ALLOWLIST` without it is an error; setting `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` or `CCB_JOB_PROXY_WILDCARD_PRIVATE` without it logs a warning |
+| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset or blank, every destination but loopback, link-local, multicast, cloud metadata and the exit's own addresses, `CCB_VPN_TARGET_DENYLIST` and `CCB_VPN_BLOCKED_PORTS`. A value with no entry, such as `,`, is an error |
 | `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` | job streams at once over one carrier pipe, or from one sender over TCP (1024) |
 | `CCB_JOB_PROXY_WILDCARD_PRIVATE` | let `*.DOMAIN` entries reach addresses that are not public (`false`) |
 | `CCB_VPN_ALLOW`, `CCB_VPN_DENY` | which brokers may send jobs' traffic ([JOB_VPN.md §1](JOB_VPN.md#1-the-exit)) |

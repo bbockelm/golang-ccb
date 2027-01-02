@@ -70,10 +70,27 @@ func TestJobProxyExitKnobs(t *testing.T) {
 		// A list does not turn the exit on.
 		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443", false, 0, 0, true, false},
 		{"CCB_JOB_PROXY_EXIT = false", false, 0, 0, false, false},
+		// Set, a list that names nothing does not mean every destination.
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = ,", false, 0, 0, true, false},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = $(EMPTY), $(EMPTY)", false, 0, 0, true, false},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = , example.org:443", true, 1, 1024, false, false},
+		// Blank is unset.
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST =", true, 0, 1024, false, false},
 	} {
 		x, err := configureJobProxyExit(proxyConfig(t, tc.knobs))
 		if x.on != tc.on || len(x.targets) != tc.targets || x.perPipe != tc.perPipe || x.wildcardPrivate != tc.wild || (err != nil) != tc.fails {
 			t.Errorf("%q: %+v %v", tc.knobs, x, err)
+		}
+	}
+	// Knobs of the exit set with the exit off are reported, to be logged.
+	for knobs, want := range map[string]string{
+		"": "[]",
+		"CCB_JOB_PROXY_WILDCARD_PRIVATE = true\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7":      "[CCB_JOB_PROXY_WILDCARD_PRIVATE CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE]",
+		"CCB_JOB_PROXY_EXIT = false\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7":                 "[CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE]",
+		on + "CCB_JOB_PROXY_WILDCARD_PRIVATE = true\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7": "[]",
+	} {
+		if x, err := configureJobProxyExit(proxyConfig(t, knobs)); err != nil || fmt.Sprint(x.ignored) != want {
+			t.Errorf("%q: ignored %v, want %s (%v)", knobs, x.ignored, want, err)
 		}
 	}
 	// The job proxy's exit reads the deny-list and blocked ports without

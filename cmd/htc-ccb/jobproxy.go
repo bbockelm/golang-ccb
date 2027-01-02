@@ -304,6 +304,9 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 			"jobs' proxy connections may reach any destination but loopback, link-local, multicast, cloud metadata and "+
 			"this broker's own addresses, and those CCB_VPN_TARGET_DENYLIST and CCB_VPN_BLOCKED_PORTS refuse")
 	}
+	for _, k := range j.proxyExit.ignored {
+		log.Warn(logging.DestinationGeneral, k+" is set, but CCB_JOB_PROXY_EXIT is not true: "+k+" has no effect")
+	}
 	if j.exit, err = configureVPN(d, v, outboundProxy, j.proxyExit.on, daemonTargets, log); err != nil {
 		return j, err
 	}
@@ -313,7 +316,8 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 
 // configureJobProxyExit reads an exit's job proxy knobs. CCB_JOB_PROXY_EXIT
 // turns it on; CCB_JOB_PROXY_TARGET_ALLOWLIST, unset, lets jobs reach every
-// destination but the classes the exit always refuses.
+// destination but the classes the exit always refuses. A list that is set
+// and names nothing is an error, not that.
 func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
 	v, listed := cfg.Get("CCB_JOB_PROXY_TARGET_ALLOWLIST")
 	listed = listed && strings.TrimSpace(v) != ""
@@ -321,13 +325,23 @@ func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
 		if listed {
 			return jobProxyExit{}, errors.New("CCB_JOB_PROXY_TARGET_ALLOWLIST is set and CCB_JOB_PROXY_EXIT is not true: set CCB_JOB_PROXY_EXIT = true to carry job proxy traffic")
 		}
-		return jobProxyExit{}, nil
+		var x jobProxyExit
+		for _, k := range []string{"CCB_JOB_PROXY_WILDCARD_PRIVATE", "CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE"} {
+			if w, ok := cfg.Get(k); ok && strings.TrimSpace(w) != "" {
+				x.ignored = append(x.ignored, k)
+			}
+		}
+		return x, nil
 	}
 	var allow []ccbserver.JobProxyTarget
 	if listed {
 		var err error
 		if allow, err = ccbserver.ParseJobProxyTargets(v); err != nil {
 			return jobProxyExit{}, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %w", err)
+		}
+		if len(allow) == 0 {
+			return jobProxyExit{}, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %q names no destination: "+
+				"list HOST:PORT entries, or leave it unset to let jobs reach every destination the exit does not refuse", v)
 		}
 	}
 	return jobProxyExit{
@@ -344,4 +358,6 @@ type jobProxyExit struct {
 	targets         []ccbserver.JobProxyTarget
 	perPipe         int
 	wildcardPrivate bool
+	// ignored are the knobs set that have no effect with the exit off.
+	ignored []string
 }
