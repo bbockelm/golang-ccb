@@ -66,14 +66,18 @@ jobs:
       # Go CCB; give it room. Unit tests run under the race detector.
       run: gotestsum --junitfile=test-results.xml -- -race -timeout=15m -coverprofile=coverage.out -covermode=atomic ./...
 
-    # RHEL 9 kernels have no Landlock: confine the job proxy with seccomp alone.
-    - name: Run job proxy tests without Landlock
+    # The release is built with CGO_ENABLED=0, which -race cannot be: run the
+    # job proxy's confined child as it ships, with Landlock where the kernel
+    # has it and, as on RHEL 9, whose kernels have none, with seccomp alone.
+    - name: Run job proxy tests without cgo, with and without Landlock
       env:
-        JOBPROXY_TEST_NO_LANDLOCK: "1"
+        CGO_ENABLED: "0"
         JOBPROXY_TEST_EXEC_CHILD: "1"
       run: |
-        go test -race -count=1 ./jobproxy/...
-        go test -race -count=1 -run 'JobProxy' .
+        go test -count=1 ./jobproxy/...
+        go test -count=1 -run 'JobProxy' .
+        JOBPROXY_TEST_NO_LANDLOCK=1 go test -count=1 ./jobproxy/...
+        JOBPROXY_TEST_NO_LANDLOCK=1 go test -count=1 -run 'JobProxy' .
 
     - name: Upload coverage to Codecov
       if: matrix.go-version == '1.27'
@@ -337,6 +341,34 @@ jobs:
             exit 1
             ;;
         esac
+
+  jobproxy-arm64:
+    name: Job proxy (arm64)
+    runs-on: ubuntu-24.04-arm
+    # The job proxy child's seccomp allowlist differs by architecture; the
+    # test job runs it on amd64. Built as the release is, without cgo.
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: "0"
+      JOBPROXY_TEST_EXEC_CHILD: "1"
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        check-latest: true
+        go-version: '1.27'
+        cache: true
+
+    - name: Run job proxy tests with and without Landlock
+      run: |
+        go test -count=1 ./jobproxy/...
+        go test -count=1 -run 'JobProxy' .
+        JOBPROXY_TEST_NO_LANDLOCK=1 go test -count=1 ./jobproxy/...
+        JOBPROXY_TEST_NO_LANDLOCK=1 go test -count=1 -run 'JobProxy' .
 
   vpn-e2e:
     name: Jobs' network end-to-end (${{ matrix.arch }})
