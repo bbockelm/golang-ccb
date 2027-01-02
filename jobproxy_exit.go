@@ -253,7 +253,7 @@ func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) 
 	if a, err := netip.ParseAddr(host); err == nil {
 		dst := netip.AddrPortFrom(a, port)
 		if err := p.checkAddr(ctx, dst, byAddress); err != nil {
-			return nil, err
+			return nil, atJobDst(dst, err)
 		}
 		return []netip.AddrPort{dst}, nil
 	}
@@ -282,7 +282,7 @@ func (p *jobProxyPolicy) resolve(ctx context.Context, host string, port uint16) 
 	for _, a := range as {
 		dst := netip.AddrPortFrom(a.Unmap(), port)
 		if err := p.checkAddr(ctx, dst, how); err != nil {
-			first = cmpErr(first, err)
+			first = cmpErr(first, atJobDst(dst, err))
 			continue
 		}
 		out = append(out, dst)
@@ -335,7 +335,7 @@ func (s *Server) connectJobProxyTarget(ctx context.Context, target string) (net.
 		if err == nil {
 			return conn, nil
 		}
-		last = err
+		last = atJobDst(dst, err)
 		if dctx.Err() != nil {
 			break
 		}

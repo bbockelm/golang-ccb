@@ -278,8 +278,14 @@ address. A job that asks for an address matches address entries only.
 The exit tells job streams from daemons' by their `vpn+` target and records
 the job, as `job GLOBALJOBID (ACCOUNT)` or `job of ACCOUNT` when the wrapper
 sent no `GlobalJobId`, as the request's name in its audit journal
-(`CCB_AUDIT_JOB_FLOWS`) and debug log. An exit that predates the proxy refuses
-`vpn+name://` targets.
+(`CCB_AUDIT_JOB_FLOWS`) and debug log. Its `app.ccb.request` record has the
+address the name resolved to and was connected to, or the one refused
+(`DestinationAddress`), with its origin AS numbers and their holders
+(`DestinationASNs`, `DestinationOrg`) when the exit has the AS data. An
+`app.ccb.flow` record with the same `FlowID` follows when the stream closes,
+with the bytes each way, the duration and why it ended
+([RATE_LIMITS.md](RATE_LIMITS.md#registrations-and-requests-in-the-audit-journal)).
+An exit that predates the proxy refuses `vpn+name://` targets.
 
 ## 6. For wrapper authors
 

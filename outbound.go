@@ -464,6 +464,11 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 	targetConn, err := s.outbound.connect(ctx, target, ttl)
 	s.stats.gaugeAdd(gaugeStreamingHandshakesActive, -1)
 	rt.result().Dial = time.Since(dialStart)
+	// The broker that dials a job's flow records where it went.
+	jobFlow := job && direct && target != jobTargetCheck
+	if jobFlow {
+		s.jobDialed(rt, targetConn, err)
+	}
 	// Jobs choose where their flows go and how many there are, so each one
 	// is not worth a line in an ordinary log.
 	info, warn := slog.LevelInfo, slog.LevelWarn
@@ -518,12 +523,16 @@ func (s *Server) handleProxyConnect(ctx context.Context, c *cedarserver.Conn) er
 		hangUp(targetConn)
 		return err
 	}
+	if jobFlow {
+		rt.flowOpened()
+	}
 	rt.end(TraceOK)
 	c.FinishTrace() // the handler returns only when the relay closes
 	s.log.Log(ctx, info, "proxy-connect splice established", "remote", c.RemoteAddr, "target", target,
 		"via", s.outbound.describe(), "name", name)
 	st := splice(ctx, TracedRelay{Op: OpProxyConnect}, reqEp, s.limits.endpointFor(targetConn.RemoteAddr()),
 		c.Stream.GetConnection(), targetConn, s.limits.bandwidthFor(eps...)...)
+	rt.flowClosed(st)
 	// A relay that only ever logs its start cannot be used to tell a transport
 	// failure from an application one. The counterpart carries how much crossed
 	// in each direction, how long it lasted, and why it stopped.

@@ -75,14 +75,14 @@ func (s *Server) connectJobTarget(ctx context.Context, target string) (net.Conn,
 		return nil, targetRefused{fmt.Errorf("bad job target %q", target)}
 	}
 	if err := s.jobExit.check(ctx, dst); err != nil {
-		return nil, targetRefused{err}
+		return nil, targetRefused{atJobDst(dst, err)}
 	}
 	dctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer cancel()
 	d := net.Dialer{Control: chainDialControl(s.jobExit.dialControl(dctx), s.cfg.DialControl)}
 	conn, err := d.DialContext(dctx, network, dst.String())
 	if err != nil {
-		return nil, fmt.Errorf("failed to dial target: %w", err)
+		return nil, fmt.Errorf("failed to dial target: %w", atJobDst(dst, err))
 	}
 	if network == "udp" {
 		return vpnwire.NewDatagramStream(conn), nil
@@ -464,4 +464,20 @@ func ParseJobPorts(entries []string) ([]uint16, error) {
 		out = append(out, uint16(n))
 	}
 	return out, nil
+}
+
+// jobDstError is a job flow's failure at one address of its destination: the
+// one refused, or the last one dialed. The address is as the policy judges
+// it (asIPv4).
+type jobDstError struct {
+	addr netip.Addr
+	err  error
+}
+
+func (e *jobDstError) Error() string { return e.err.Error() }
+func (e *jobDstError) Unwrap() error { return e.err }
+
+// atJobDst returns err as a failure at dst.
+func atJobDst(dst netip.AddrPort, err error) error {
+	return &jobDstError{addr: asIPv4(dst.Addr()), err: err}
 }
