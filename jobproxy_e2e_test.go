@@ -106,7 +106,7 @@ func startProxyRig(t *testing.T, o rigOptions) *proxyRig {
 	_, r.exit, r.exitAudit = startAuditServer(t, AuditEvents{JobFlows: true}, func(c *Config) {
 		c.OutboundProxy, c.VPNAuthorizer = true, anySender
 		c.CarrierListen, c.CarrierInner, c.CarrierUnauthenticated = carrierURL, carrierLn, true
-		c.JobProxyTargetAllowlist = allow
+		c.JobProxyExit, c.JobProxyTargetAllowlist = true, allow
 		c.OutboundTargetAllowlist = []string{r.host}
 		if o.exit != nil {
 			o.exit(c)
@@ -629,6 +629,105 @@ func TestParseJobProxyTargets(t *testing.T) {
 	ts, err := ParseJobProxyTargets("a.example:1, *.b.example:*  192.0.2.0/24:5")
 	if err != nil || len(ts) != 3 {
 		t.Fatalf("a list: %v %v", ts, err)
+	}
+}
+
+// With no allow-list, a job reaches every destination but those the exit
+// always refuses: loopback, link-local and metadata addresses, this
+// broker's own, and the deny-list and blocked ports.
+func TestJobProxyPolicyWithoutAllowlist(t *testing.T) {
+	exit := &jobExitPolicy{deny: prefixes("203.0.113.0/24"), blocked: []uint16{25},
+		ownAddresses: func(context.Context, string) (map[netip.Addr]bool, error) {
+			return map[netip.Addr]bool{netip.MustParseAddr("198.51.100.7"): true}, nil
+		}}
+	names := map[string][]netip.Addr{
+		"public.test":  {netip.MustParseAddr("9.9.9.9")},
+		"private.test": {netip.MustParseAddr("10.9.9.8")},
+		"ula.test":     {netip.MustParseAddr("fd00::1")},
+		"lo.test":      {netip.MustParseAddr("127.0.0.1")},
+		"own.test":     {netip.MustParseAddr("198.51.100.7")},
+		"deny.test":    {netip.MustParseAddr("203.0.113.5")},
+		"mixed.test":   {netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("9.9.9.8")},
+	}
+	p := &jobProxyPolicy{all: true, exit: exit, lookup: func(_ context.Context, h string) ([]netip.Addr, error) {
+		if as, ok := names[strings.TrimSuffix(h, ".")]; ok {
+			return as, nil
+		}
+		return nil, errors.New("no such host")
+	}}
+	for _, tc := range []struct {
+		host string
+		port uint16
+		want string // the one address reached, or "" for a refusal
+	}{
+		{"public.test", 443, "9.9.9.9"},
+		{"private.test", 22, "10.9.9.8"},
+		{"ula.test", 80, "fd00::1"},
+		{"mixed.test", 80, "9.9.9.8"},
+		{"8.8.8.8", 1, "8.8.8.8"},
+		{"10.2.2.3", 8080, "10.2.2.3"},
+		{"lo.test", 80, ""},
+		{"own.test", 80, ""},
+		{"deny.test", 80, ""},
+		{"public.test", 25, ""},
+		{"127.0.0.1", 80, ""},
+		{"169.254.169.254", 80, ""},
+		{"198.51.100.7", 80, ""},
+		{"unknown.test", 443, ""},
+		{"not a name", 443, ""},
+	} {
+		got, err := p.resolve(t.Context(), tc.host, tc.port)
+		switch {
+		case tc.want == "" && err == nil:
+			t.Errorf("%s:%d reached %v, want a refusal", tc.host, tc.port, got)
+		case tc.want != "" && err != nil:
+			t.Errorf("%s:%d refused: %v", tc.host, tc.port, err)
+		case tc.want != "" && (len(got) != 1 || asIPv4(got[0].Addr()).String() != tc.want):
+			t.Errorf("%s:%d reached %v, want %s", tc.host, tc.port, got, tc.want)
+		}
+	}
+}
+
+// An exit without CCB_JOB_PROXY_EXIT carries no job proxy traffic; with it
+// and no list, the classes the exit always refuses stay refused.
+func TestJobProxyExitKnob(t *testing.T) {
+	r := startProxyRig(t, rigOptions{exit: func(c *Config) { c.JobProxyTargetAllowlist = nil }})
+	if p := r.exit.jobProxyExit; p == nil || !p.all {
+		t.Fatalf("an exit with no list: %+v", p)
+	}
+	noList := r.exit.jobProxyExit
+	host, port, _ := net.SplitHostPort(r.echo)
+	n, _ := strconv.Atoi(port)
+	r.exit.jobProxyExit = nil // as with CCB_JOB_PROXY_EXIT unset
+	if _, err := r.exit.connectJobProxyTarget(t.Context(), jobProxyTarget(host, uint16(n))); err == nil ||
+		!errors.As(err, new(targetRefused)) || !strings.Contains(err.Error(), "CCB_JOB_PROXY_EXIT") {
+		t.Errorf("an exit that is off: %v", err)
+	}
+	reg := r.register("")
+	if c, err := r.socks(reg.Secret(), r.echo); err == nil {
+		_ = c.Close()
+		t.Error("SOCKS5 through an exit that is off was let through")
+	}
+	r.exit.jobProxyExit = noList
+	for target, why := range map[string]string{
+		r.echo:                       "this broker's own address",
+		"127.0.0.1:" + port:          "not an address jobs may reach",
+		"169.254.169.254:80":         "not an address jobs may reach",
+		net.JoinHostPort(host, "25"): "CCB_VPN_BLOCKED_PORTS",
+	} {
+		h, p, _ := net.SplitHostPort(target)
+		n, _ := strconv.Atoi(p)
+		if _, err := r.exit.connectJobProxyTarget(t.Context(), jobProxyTarget(h, uint16(n))); err == nil ||
+			!strings.Contains(err.Error(), why) {
+			t.Errorf("no list, %s: %v, want %q", target, err, why)
+		}
+	}
+	if err := (&Config{PublicAddress: "x", Security: plaintextSec(), JobProxyExit: true}).check(); err == nil {
+		t.Error("JobProxyExit without OutboundProxy was taken")
+	}
+	if err := (&Config{PublicAddress: "x", Security: plaintextSec(), OutboundProxy: true,
+		JobProxyTargetAllowlist: []JobProxyTarget{{}}}).check(); err == nil {
+		t.Error("JobProxyTargetAllowlist without JobProxyExit was taken")
 	}
 }
 

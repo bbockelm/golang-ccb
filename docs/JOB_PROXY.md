@@ -72,8 +72,9 @@ privileges, no tun device and no Docker, and carries TCP only.
 ## 2. What a job can and cannot do
 
 A job holding its secret can open TCP connections to the destinations the
-exit's `CCB_JOB_PROXY_TARGET_ALLOWLIST` names, within the limits of §5. It
-cannot:
+exit allows, within the limits of §5: those its
+`CCB_JOB_PROXY_TARGET_ALLOWLIST` names, or, without that list, anything the
+exit can reach except the classes below that are always refused. It cannot:
 
 - **register a secret.** The registration command is on the broker's
   shared-port endpoint, which a sandbox that allows one loopback port does not
@@ -117,9 +118,11 @@ or one of its own, and keep it after its wrapper ends, within the caps of §5.
   checks each frame the child sends (§4), and that a socket handed over is a TCP
   connection to the proxy's port from the loopback address its request named.
 - **reach a destination the exit does not allow.** The exit refuses what the
-  allow-list does not name, and, after resolving a name, loopback, link-local,
-  multicast, cloud metadata and the exit's own addresses, those on
-  `CCB_VPN_TARGET_DENYLIST`, and ports on `CCB_VPN_BLOCKED_PORTS`. It dials the
+  allow-list, if set, does not name, and, after resolving a name, loopback,
+  link-local, multicast, cloud metadata and the exit's own addresses, those on
+  `CCB_VPN_TARGET_DENYLIST`, and ports on `CCB_VPN_BLOCKED_PORTS`. Without an
+  allow-list, jobs reach every other destination the exit can reach, private
+  networks included. It dials the
   address it checked. `CCB_OUTBOUND_TARGET_ALLOWLIST`, what daemons may reach, is
   not consulted for job streams.
 - **delay the daemons' traffic.** Job streams take a carrier session of their
@@ -241,7 +244,8 @@ On the exit, which has `CCB_OUTBOUND_PROXY = true` (it does not need
 
 | Knob | Meaning |
 |---|---|
-| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset, the default, refuses them all |
+| `CCB_JOB_PROXY_EXIT` | carry job streams (`false`). Setting `CCB_JOB_PROXY_TARGET_ALLOWLIST` without it is an error |
+| `CCB_JOB_PROXY_TARGET_ALLOWLIST` | where job streams may go, as `HOST:PORT` entries. Unset, every destination but loopback, link-local, multicast, cloud metadata and the exit's own addresses, `CCB_VPN_TARGET_DENYLIST` and `CCB_VPN_BLOCKED_PORTS` |
 | `CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE` | job streams at once over one carrier pipe, or from one sender over TCP (1024) |
 | `CCB_JOB_PROXY_WILDCARD_PRIVATE` | let `*.DOMAIN` entries reach addresses that are not public (`false`) |
 | `CCB_VPN_ALLOW`, `CCB_VPN_DENY` | which brokers may send jobs' traffic ([JOB_VPN.md §1](JOB_VPN.md#1-the-exit)) |
@@ -252,6 +256,7 @@ An allow-list entry's host is a name (`api.example.org`), a name under a domain
 block (`192.0.2.10`, `[2001:db8::/32]`); its port is a number or `*`:
 
 ```
+CCB_JOB_PROXY_EXIT = true
 CCB_JOB_PROXY_TARGET_ALLOWLIST = api.example.org:443, *.hf.example.org:443, 192.0.2.0/24:8000
 ```
 

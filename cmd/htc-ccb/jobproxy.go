@@ -299,24 +299,39 @@ func configureJobs(d *daemon.Daemon, v *vpnSocket, proxySock *jobProxySocket, ou
 	if j.proxyExit, err = configureJobProxyExit(d.Config()); err != nil {
 		return j, err
 	}
-	if j.exit, err = configureVPN(d, v, outboundProxy, len(j.proxyExit.targets) > 0, daemonTargets, log); err != nil {
+	if j.proxyExit.on && len(j.proxyExit.targets) == 0 {
+		log.Warn(logging.DestinationGeneral, "CCB_JOB_PROXY_EXIT is on and CCB_JOB_PROXY_TARGET_ALLOWLIST is not set: "+
+			"jobs' proxy connections may reach any destination but loopback, link-local, multicast, cloud metadata and "+
+			"this broker's own addresses, and those CCB_VPN_TARGET_DENYLIST and CCB_VPN_BLOCKED_PORTS refuse")
+	}
+	if j.exit, err = configureVPN(d, v, outboundProxy, j.proxyExit.on, daemonTargets, log); err != nil {
 		return j, err
 	}
 	j.proxy, err = configureJobProxy(d.Config(), proxySock, log, d.Slog())
 	return j, err
 }
 
-// configureJobProxyExit reads an exit's job proxy knobs.
+// configureJobProxyExit reads an exit's job proxy knobs. CCB_JOB_PROXY_EXIT
+// turns it on; CCB_JOB_PROXY_TARGET_ALLOWLIST, unset, lets jobs reach every
+// destination but the classes the exit always refuses.
 func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
-	v, ok := cfg.Get("CCB_JOB_PROXY_TARGET_ALLOWLIST")
-	if !ok || strings.TrimSpace(v) == "" {
+	v, listed := cfg.Get("CCB_JOB_PROXY_TARGET_ALLOWLIST")
+	listed = listed && strings.TrimSpace(v) != ""
+	if !configBool(cfg, "CCB_JOB_PROXY_EXIT", false) {
+		if listed {
+			return jobProxyExit{}, errors.New("CCB_JOB_PROXY_TARGET_ALLOWLIST is set and CCB_JOB_PROXY_EXIT is not true: set CCB_JOB_PROXY_EXIT = true to carry job proxy traffic")
+		}
 		return jobProxyExit{}, nil
 	}
-	allow, err := ccbserver.ParseJobProxyTargets(v)
-	if err != nil {
-		return jobProxyExit{}, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %w", err)
+	var allow []ccbserver.JobProxyTarget
+	if listed {
+		var err error
+		if allow, err = ccbserver.ParseJobProxyTargets(v); err != nil {
+			return jobProxyExit{}, fmt.Errorf("CCB_JOB_PROXY_TARGET_ALLOWLIST: %w", err)
+		}
 	}
 	return jobProxyExit{
+		on:              true,
 		targets:         allow,
 		perPipe:         configInt(cfg, "CCB_JOB_PROXY_MAX_STREAMS_PER_PIPE", 1024),
 		wildcardPrivate: configBool(cfg, "CCB_JOB_PROXY_WILDCARD_PRIVATE", false),
@@ -325,6 +340,7 @@ func configureJobProxyExit(cfg *config.Config) (jobProxyExit, error) {
 
 // jobProxyExit is an exit's job proxy knobs.
 type jobProxyExit struct {
+	on              bool
 	targets         []ccbserver.JobProxyTarget
 	perPipe         int
 	wildcardPrivate bool

@@ -286,8 +286,7 @@ func (s *vpnSenders) reconfig(log *logging.Logger) func(*config.Config) {
 
 // configureVPNExit reads the knobs of a broker that dials for jobs: for
 // their VPNs (CCB_VPN_EXIT) or their proxies (proxyExit, from
-// CCB_JOB_PROXY_TARGET_ALLOWLIST). The deny-list and blocked ports apply to
-// both.
+// CCB_JOB_PROXY_EXIT). The deny-list and blocked ports apply to both.
 func configureVPNExit(cfg *config.Config, outboundProxy, proxyExit bool, log *logging.Logger) (vpnExit, error) {
 	on := configBool(cfg, "CCB_VPN_EXIT", false)
 	if !on && !proxyExit {
@@ -297,7 +296,7 @@ func configureVPNExit(cfg *config.Config, outboundProxy, proxyExit bool, log *lo
 		if on {
 			return vpnExit{}, errors.New("CCB_VPN_EXIT needs CCB_OUTBOUND_PROXY = true")
 		}
-		return vpnExit{}, errors.New("CCB_JOB_PROXY_TARGET_ALLOWLIST needs CCB_OUTBOUND_PROXY = true")
+		return vpnExit{}, errors.New("CCB_JOB_PROXY_EXIT needs CCB_OUTBOUND_PROXY = true")
 	}
 	x := vpnExit{on: on, blocked: ccbserver.DefaultVPNBlockedPorts}
 	// A knob set to nothing is an error here, not the default: an allow-list

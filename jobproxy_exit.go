@@ -159,7 +159,12 @@ func validName(s string) bool {
 //     entry that is exactly it, by a name or an address.
 type jobProxyPolicy struct {
 	allow []JobProxyTarget
-	exit  *jobExitPolicy
+	// all, with no allow-list, lets a job reach every destination the exit
+	// screens through: every address but loopback, link-local, multicast and
+	// cloud metadata ones, this broker's own, and those the deny-list and
+	// blocked ports refuse.
+	all  bool
+	exit *jobExitPolicy
 	// wildcardPrivate lets *.DOMAIN entries reach addresses that are not
 	// public (Config.JobProxyWildcardPrivate).
 	wildcardPrivate bool
@@ -195,6 +200,9 @@ func (p *jobProxyPolicy) reachFor(host string, port uint16) reach {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return byAddress
 	}
+	if p.all {
+		return byName
+	}
 	how := notNamed
 	for _, t := range p.allow {
 		if t.portMatches(port) && t.matchesName(host) {
@@ -212,6 +220,12 @@ func (p *jobProxyPolicy) checkAddr(ctx context.Context, dst netip.AddrPort, how 
 	a, own, err := p.exit.screen(ctx, dst)
 	if err != nil {
 		return err
+	}
+	if p.all {
+		if own {
+			return fmt.Errorf("job traffic to %s refused: it is this broker's own address", a)
+		}
+		return nil
 	}
 	entries := p.prefixesFor(dst.Port())
 	switch how {
@@ -297,7 +311,7 @@ func cmpErr(first, err error) error {
 func (s *Server) connectJobProxyTarget(ctx context.Context, target string) (net.Conn, error) {
 	p := s.jobProxyExit
 	if p == nil {
-		return nil, targetRefused{errors.New("this broker does not carry job proxy traffic (CCB_JOB_PROXY_TARGET_ALLOWLIST)")}
+		return nil, targetRefused{errors.New("this broker does not carry job proxy traffic (CCB_JOB_PROXY_EXIT)")}
 	}
 	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(target, jobTargetName))
 	port, perr := strconv.ParseUint(portStr, 10, 16)

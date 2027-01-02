@@ -170,9 +170,9 @@ func (s *Server) newJobProxy(cfg JobProxyConfig) (*jobProxy, error) {
 // transport is chosen.
 func (s *Server) setUpJobProxy() error {
 	cfg := s.cfg
-	if len(cfg.JobProxyTargetAllowlist) > 0 {
-		s.jobProxyExit = &jobProxyPolicy{allow: cfg.JobProxyTargetAllowlist, exit: &s.jobExit,
-			wildcardPrivate: cfg.JobProxyWildcardPrivate}
+	if cfg.JobProxyExit {
+		s.jobProxyExit = &jobProxyPolicy{allow: cfg.JobProxyTargetAllowlist, all: len(cfg.JobProxyTargetAllowlist) == 0,
+			exit: &s.jobExit, wildcardPrivate: cfg.JobProxyWildcardPrivate}
 	}
 	if cfg.JobProxy == nil {
 		return nil

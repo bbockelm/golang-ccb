@@ -338,6 +338,7 @@ func run() error {
 		VPNBlockedPorts:                  jobExit.blocked,
 		VPNOwnCarrier:                    configBool(d.Config(), "CCB_VPN_OWN_TUNNEL", false),
 		JobProxy:                         forJobs.proxy,
+		JobProxyExit:                     forJobs.proxyExit.on,
 		JobProxyTargetAllowlist:          forJobs.proxyExit.targets,
 		JobProxyMaxStreamsPerPipe:        forJobs.proxyExit.perPipe,
 		JobProxyWildcardPrivate:          forJobs.proxyExit.wildcardPrivate,

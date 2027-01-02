@@ -51,21 +51,28 @@ func TestJobProxyAccounts(t *testing.T) {
 }
 
 func TestJobProxyExitKnobs(t *testing.T) {
+	const on = "CCB_JOB_PROXY_EXIT = true\n"
 	for _, tc := range []struct {
 		knobs   string
+		on      bool
 		targets int
 		perPipe int
 		fails   bool
 		wild    bool
 	}{
-		{"", 0, 0, false, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443, *.example.net:*", 2, 1024, false, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7", 1, 7, false, false},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = *.example.net:*\nCCB_JOB_PROXY_WILDCARD_PRIVATE = true", 1, 1024, false, true},
-		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org", 0, 0, true, false},
+		{"", false, 0, 0, false, false},
+		// On, with no list: every destination but the classes always refused.
+		{on, true, 0, 1024, false, false},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443, *.example.net:*", true, 2, 1024, false, false},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443\nCCB_JOB_PROXY_MAX_STREAMS_PER_PIPE = 7", true, 1, 7, false, false},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = *.example.net:*\nCCB_JOB_PROXY_WILDCARD_PRIVATE = true", true, 1, 1024, false, true},
+		{on + "CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org", false, 0, 0, true, false},
+		// A list does not turn the exit on.
+		{"CCB_JOB_PROXY_TARGET_ALLOWLIST = example.org:443", false, 0, 0, true, false},
+		{"CCB_JOB_PROXY_EXIT = false", false, 0, 0, false, false},
 	} {
 		x, err := configureJobProxyExit(proxyConfig(t, tc.knobs))
-		if len(x.targets) != tc.targets || x.perPipe != tc.perPipe || x.wildcardPrivate != tc.wild || (err != nil) != tc.fails {
+		if x.on != tc.on || len(x.targets) != tc.targets || x.perPipe != tc.perPipe || x.wildcardPrivate != tc.wild || (err != nil) != tc.fails {
 			t.Errorf("%q: %+v %v", tc.knobs, x, err)
 		}
 	}
@@ -76,7 +83,7 @@ func TestJobProxyExitKnobs(t *testing.T) {
 		t.Errorf("a job proxy exit: %+v %v", x, err)
 	}
 	if _, err := configureVPNExit(proxyConfig(t, ""), false, true, testLogger(t)); err == nil ||
-		!strings.Contains(err.Error(), "CCB_JOB_PROXY_TARGET_ALLOWLIST needs CCB_OUTBOUND_PROXY") {
+		!strings.Contains(err.Error(), "CCB_JOB_PROXY_EXIT needs CCB_OUTBOUND_PROXY") {
 		t.Errorf("a job proxy exit with no outbound proxy: %v", err)
 	}
 }

@@ -143,11 +143,16 @@ type Config struct {
 	// proxy whose connections leave through the exit (docs/JOB_PROXY.md).
 	JobProxy *JobProxyConfig
 
+	// JobProxyExit has this broker dial job proxies' connections, for the
+	// senders VPNAuthorizer lets in. It needs OutboundProxy. Mirrors config
+	// CCB_JOB_PROXY_EXIT.
+	JobProxyExit bool
+
 	// JobProxyTargetAllowlist is where job proxies' connections may go when
-	// this broker is their exit. Empty carries none. Their addresses are also
-	// subject to VPNTargetDenylist and VPNBlockedPorts. It needs
-	// OutboundProxy, and the senders VPNAuthorizer lets in. Mirrors config
-	// CCB_JOB_PROXY_TARGET_ALLOWLIST.
+	// JobProxyExit is set. Empty is every destination but loopback,
+	// link-local, multicast and cloud metadata addresses and this broker's
+	// own. Their addresses are also subject to VPNTargetDenylist and
+	// VPNBlockedPorts. Mirrors config CCB_JOB_PROXY_TARGET_ALLOWLIST.
 	JobProxyTargetAllowlist []JobProxyTarget
 
 	// JobProxyWildcardPrivate lets *.DOMAIN entries of
@@ -720,8 +725,10 @@ func (c *Config) check() error {
 		return fmt.Errorf("ccbserver: Security is required")
 	case c.VPNExit && !c.OutboundProxy:
 		return fmt.Errorf("ccbserver: VPNExit needs OutboundProxy")
-	case len(c.JobProxyTargetAllowlist) > 0 && !c.OutboundProxy:
-		return fmt.Errorf("ccbserver: JobProxyTargetAllowlist needs OutboundProxy")
+	case c.JobProxyExit && !c.OutboundProxy:
+		return fmt.Errorf("ccbserver: JobProxyExit needs OutboundProxy")
+	case len(c.JobProxyTargetAllowlist) > 0 && !c.JobProxyExit:
+		return fmt.Errorf("ccbserver: JobProxyTargetAllowlist needs JobProxyExit")
 	}
 	return nil
 }
