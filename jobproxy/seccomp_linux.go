@@ -85,6 +85,15 @@ func oneOf(allow, deny uint32, ks ...uint32) []unix.SockFilter {
 	return append(f, bpfRet(deny), bpfRet(allow))
 }
 
+// tcpSockopts and socketSockopts are the options the child may set, at
+// IPPROTO_TCP and SOL_SOCKET: the net package sets TCP_NODELAY and
+// keep-alives on each connection it accepts. The child sets no option on
+// its socket pair or its listener.
+var (
+	tcpSockopts    = []uint32{unix.TCP_NODELAY, unix.TCP_KEEPIDLE, unix.TCP_KEEPINTVL, unix.TCP_KEEPCNT}
+	socketSockopts = []uint32{unix.SO_KEEPALIVE}
+)
+
 // fcntlCmds are the fcntl commands the child may use, beside F_SETFL: the
 // runtime and the os and net packages read and set close-on-exec and the
 // status flags, and duplicate a descriptor with F_DUPFD_CLOEXEC. Owner and
@@ -113,7 +122,8 @@ const refused = unix.SECCOMP_RET_ERRNO | uint32(unix.ENOSYS)
 //     sendmsg without MSG_FASTOPEN;
 //   - shutdown is allowed only for SHUT_WR: SHUT_RD on the listener would
 //     return it to a state from which it can connect;
-//   - setsockopt is allowed but for TCP_FASTOPEN_CONNECT;
+//   - setsockopt is allowed for tcpSockopts and socketSockopts only, which
+//     leaves out TCP_FASTOPEN_CONNECT;
 //   - prlimit64 is allowed to read the process's own limits;
 //   - kill and tgkill are allowed only for the process itself.
 //
@@ -196,14 +206,12 @@ func seccompFilter(pid uint32) ([]unix.SockFilter, error) {
 		bpfRet(deny),
 	)...)
 	// setsockopt(fd, level, optname, ...): both ints.
-	f = append(f, on(unix.SYS_SETSOCKOPT,
-		bpfLoad(argLow(1)),
-		bpfJump(unix.BPF_JEQ, unix.IPPROTO_TCP, 0, 3),
-		bpfLoad(argLow(2)),
-		bpfJump(unix.BPF_JEQ, unix.TCP_FASTOPEN_CONNECT, 0, 1),
-		bpfRet(deny),
-		bpfRet(allow),
-	)...)
+	setsockopt := []unix.SockFilter{bpfLoad(argLow(1))}
+	setsockopt = append(setsockopt, when(unix.IPPROTO_TCP,
+		append([]unix.SockFilter{bpfLoad(argLow(2))}, oneOf(allow, deny, tcpSockopts...)...)...)...)
+	setsockopt = append(setsockopt, when(unix.SOL_SOCKET,
+		append([]unix.SockFilter{bpfLoad(argLow(2))}, oneOf(allow, deny, socketSockopts...)...)...)...)
+	f = append(f, on(unix.SYS_SETSOCKOPT, append(setsockopt, bpfRet(deny))...)...)
 	// prlimit64(pid, resource, new, old): reading the process's own limits
 	// (pid 0, no new limit), as descriptorLimit does.
 	f = append(f, on(unix.SYS_PRLIMIT64,
