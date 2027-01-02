@@ -66,6 +66,15 @@ jobs:
       # Go CCB; give it room. Unit tests run under the race detector.
       run: gotestsum --junitfile=test-results.xml -- -race -timeout=15m -coverprofile=coverage.out -covermode=atomic ./...
 
+    # RHEL 9 kernels have no Landlock: confine the job proxy with seccomp alone.
+    - name: Run job proxy tests without Landlock
+      env:
+        JOBPROXY_TEST_NO_LANDLOCK: "1"
+        JOBPROXY_TEST_EXEC_CHILD: "1"
+      run: |
+        go test -race -count=1 ./jobproxy/...
+        go test -race -count=1 -run 'JobProxy' .
+
     - name: Upload coverage to Codecov
       if: matrix.go-version == '1.27'
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
